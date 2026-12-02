@@ -1,6 +1,6 @@
 {
 	"name": "@urumi.ai/otta-store",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "The Otta storefront and admin as one Astro integration: EmDash on Cloudflare Workers with the Otta plugin registered trusted in-process. A site's whole config is otta({ template: 1 }).",
 	"keywords": [
 		"astro-integration",
