@@ -1345,7 +1345,10 @@ until 00:00 UTC, and the build does not finish. EmDash retries the build once pe
 process, so a store of 100,000 rows can hit the limit several days running. Since EmDash 1.5.0
 the first state-changing plugin request of a new Worker process (a cart change, a checkout, a
 payment webhook, an admin action) also starts the build if the tick has not, and answers 503
-`STORAGE_INDEXES_NOT_READY` while it fails, so those 503s can last past the first day. A Free
+`STORAGE_INDEXES_NOT_READY` while it fails, so those 503s can last past the first day. The held
+day below is the UTC day of the first tick that sees the layout, not of the build: a deploy just
+before 00:00 UTC can have a request start the build's expensive first pass that day and the first
+tick land after midnight, so the held day is the day after it. A Free
 store that size should move to Workers Paid before this deploy: the hold below covers only the
 first of those days, and from the second the three capped legs run beside the rest of the build.
 Every later plugin-row write then costs three index rows more (about 52 rows in all).

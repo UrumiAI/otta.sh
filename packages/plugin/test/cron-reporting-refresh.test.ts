@@ -424,7 +424,10 @@ describe("the backfill does not wedge on the Free preset (#660 review)", () => {
 		expect(errors.filter((l) => l.includes(edge.day))).toEqual([]);
 	}, 300_000);
 
-	test("a day that runs short behind a full set of kept entries still gets one: an unlisted day's makes room (#668)", async () => {
+	// Guards #682's own `keep()` eviction (an unlisted entry makes room when the set is
+	// full), not the bug #682 fixed: before it, entries the listing did not list were
+	// dropped each run, so the set was never full of them and this passed all the same.
+	test("keep(): a full set of unlisted entries makes room for a day that runs short (#682)", async () => {
 		const cursors = memoryCursors();
 		const edge = await orderDaysAgo("full-short", 20);
 		await cloneOrder(edge.id, 499);
