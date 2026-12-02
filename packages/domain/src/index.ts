@@ -527,6 +527,7 @@ export {
 	type CreateOrderCommand,
 	type CreateOrderDeps,
 	type CreateOrderFromCartResult,
+	type OfflineCap,
 } from "./orders/create-order-from-cart.js";
 export {
 	applyPaidSideEffects,
