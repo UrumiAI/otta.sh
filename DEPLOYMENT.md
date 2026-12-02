@@ -1302,8 +1302,12 @@ budget above 50) there is no daily cap (D1 bills rows written per million and ha
 ceiling). There the leg deletes at most 50 carts a cadence, counted in its cursor across every run
 since it was last stamped. The leg's share stops a run sooner (about 23 carts at the Paid preset,
 600); that run goes again on the tick's second pass or the next minute, with only what is left of
-the 50. So a backlog drains at most about 4,800 carts a day, roughly 500,000 rows written, idle or
-under load, until it clears. These figures are derived from the index model, not measured on
+the 50. So a backlog drains at most about 4,800 carts a day (96 fifteen-minute cadences of 50),
+roughly 500,000 rows written, idle or under load. In practice 4,200–4,500, because the cadence
+restarts from the run that reaches the cap, not from a fixed clock. The cap is fixed, not scaled to
+the budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
+abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100 days).
+Raising `ABANDONED_CARTS_PER_RUN` is the lever, at about 104 rows written a cart. These figures are derived from the index model, not measured on
 D1. Overlapping ticks can pass the day's cap, or a cadence's, by one run (50 carts) per overlapping
 tick.
 

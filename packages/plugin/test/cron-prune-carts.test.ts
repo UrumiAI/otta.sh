@@ -562,6 +562,83 @@ describe("prune-carts (#39)", () => {
 		},
 	);
 
+	test("a run that fails carries its deletes into the next cadence's count, which then deletes fewer, never more (Paid)", async () => {
+		const ids: string[] = [];
+		for (let i = 0; i < 5; i++) ids.push(await emptyCart(OLD));
+		// More active carts than a page (100), so the run walks to a second page; a
+		// per-cart failure is stepped past, but a page read that fails fails the run.
+		// The fresh carts are not abandoned, so the leg only judges them.
+		for (let i = 0; i < 98; i++) {
+			const fresh = `cart-fresh-${String(i).padStart(3, "0")}`;
+			await carts().put(fresh, newCartDoc(fresh, USD, NOW.toISOString()));
+		}
+		let secondPageReads = 0;
+		const failOnSecondPageRead: StorageAccess = {};
+		for (const [name, collection] of Object.entries(storage)) {
+			failOnSecondPageRead[name] = new Proxy(collection, {
+				get(target, prop, receiver) {
+					const value: unknown = Reflect.get(target, prop, receiver);
+					if (typeof value !== "function") return value;
+					return (...args: unknown[]) => {
+						const page = args[0] as { cursor?: string } | undefined;
+						if (name === CARTS_COLLECTION && prop === "query" && page?.cursor !== undefined) {
+							secondPageReads++;
+							throw new Error("storage went away");
+						}
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				},
+			});
+		}
+		const cursors = await onlyPruneCartsDue();
+		// Ten short of the cadence's cap before the run: it prunes its five, then fails.
+		await cursors.write(
+			"prune-carts",
+			JSON.stringify({ deletedSinceStamp: ABANDONED_CARTS_PER_RUN - 10 }),
+		);
+		const failedRun = await runCommerceSweeps(sweepContext(failOnSecondPageRead), SWEEP_TASK_NAME, {
+			cursors,
+			emailSender: recordingSender([]),
+			now: NOW,
+			queryBudget: 600,
+		});
+		expect(pruneLeg(failedRun)).toMatchObject({ ok: false });
+		expect(secondPageReads).toBe(1);
+		for (const id of ids) expect(await carts().get(id)).toBeNull();
+		// Its deletes are kept, not zeroed by the runner's stamp.
+		expect(JSON.parse((await cursors.read("prune-carts"))!)).toMatchObject({
+			deletedSinceStamp: ABANDONED_CARTS_PER_RUN - 5,
+		});
+		// The next cadence has five deletes left of its 50, not a fresh 50.
+		const more: string[] = [];
+		for (let i = 0; i < 10; i++) more.push(await emptyCart(OLD));
+		const next = new Date(NOW.getTime() + 16 * MINUTE_MS);
+		await othersRunAt(cursors, next);
+		expect(pruneLeg(await tick(cursors, { now: next, queryBudget: 600 })).count).toBe(5);
+		expect((await Promise.all(more.map((id) => carts().get(id)))).filter(Boolean)).toHaveLength(5);
+		expect(JSON.parse((await cursors.read("prune-carts"))!)).toMatchObject({
+			deletedSinceStamp: 0,
+		});
+	});
+
+	test("switching from Paid to Free zeroes a stored cadence count, and the day's count binds instead", async () => {
+		const id = await emptyCart(OLD);
+		const cursors = await onlyPruneCartsDue();
+		const today = NOW.toISOString().slice(0, 10);
+		// What a Paid store left: a cadence count mid-way, and today's deletes.
+		await cursors.write(
+			"prune-carts",
+			JSON.stringify({ day: today, deletedToday: 7, deletedSinceStamp: 30 }),
+		);
+		expect(pruneLeg(await tick(cursors, { queryBudget: 30 })).count).toBe(1);
+		expect(await carts().get(id)).toBeNull();
+		expect(JSON.parse((await cursors.read("prune-carts"))!)).toMatchObject({
+			day: today,
+			deletedToday: 8,
+			deletedSinceStamp: 0,
+		});
+	});
+
 	test("a real add-line landing between the prune's read and its delete keeps the cart and its line", async () => {
 		const s = adapters(storage, NOW);
 		await s.inventory.seedOnHand(toSku("SKU-RACE"), 5);
