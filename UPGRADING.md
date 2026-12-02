@@ -94,13 +94,19 @@ There is nothing to upgrade from: it is the first.
 
 ## EmDash 1.3.1 to 1.5.0
 
-The Otta release after `0.2.0` that moves EmDash (its release notes say so) needs `emdash` and
-`@emdash-cms/cloudflare` at exactly `1.5.0`, together. Since 1.5.0, `@emdash-cms/cloudflare`
-declares `emdash` as an exact peer, so npm refuses (`ERESOLVE`) a `package.json` where the two
-differ. Astro, `@astrojs/cloudflare`, `@astrojs/react`, React and wrangler do not move: 1.5.0
-asks for `astro >=6`, `@astrojs/cloudflare >=12`, `wrangler >=4.99.0` and React 18 or 19.
-`@emdash-cms/auth-atproto`, a new peer of `emdash`, is optional; a store does not need it. No
-repository file changes, so the template contract stays at 1.
+Otta `0.3.0` moves EmDash ([its release notes](./docs/release-notes/0.3.0.md)). It needs
+`emdash` and `@emdash-cms/cloudflare` at exactly `1.5.0`, together. Since 1.5.0,
+`@emdash-cms/cloudflare` declares `emdash` as an exact peer, so npm refuses (`ERESOLVE`) a
+`package.json` where the two differ.
+
+The same release also moves **Astro**, for its security fix: `@urumi.ai/otta-store` 0.3.0 needs
+`astro ~7.4.7` (the template pins `7.4.13`), and Astro 7.4 will not run on Node below `22.23.4`.
+So also set `engines.node` to `>=22.23.4` and `.node-version` to `22.23.5`, and use Node
+22.23.4 or later on your own machine for the steps below. `@astrojs/cloudflare`,
+`@astrojs/react`, React and wrangler do not move: EmDash 1.5.0 asks for `astro >=6`,
+`@astrojs/cloudflare >=12`, `wrangler >=4.99.0` and React 18 or 19.
+`@emdash-cms/auth-atproto`, a new peer of `emdash`, is optional; a store does not need it. The
+template contract stays at 1: `otta({ template: 1 })` does not check `.node-version`.
 
 ### The database migrations
 
