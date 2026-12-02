@@ -502,6 +502,225 @@ describe("issue #677: a failed send is recorded for Settings, without the recipi
 		);
 	});
 
+	// #693 item 2: a plain-letters local part is redacted when it touches an `@`
+	// or when the reason names the recipient's domain anywhere (position does
+	// not matter); a reason that does not refer to the recipient keeps the word.
+	test("a plain-letters local part is redacted next to @ or the domain, not as an ordinary word", () => {
+		const to = "account@x.com";
+		expect(sendFailureReason(new Error("daily quota exceeded for account"), to)).toBe(
+			"daily quota exceeded for account",
+		);
+		expect(sendFailureReason(new Error("daily quota exceeded for account@x.com"), to)).toBe(
+			"daily quota exceeded for [address]",
+		);
+		expect(sendFailureReason(new Error("rejected <account@x.com>"), to)).toBe(
+			"rejected <[address]>",
+		);
+		// Not the literal address, but still the local part by the `@` or the domain.
+		for (const message of [
+			"rejected account @ other.test",
+			"rejected account at x.com",
+			"rejected account (at) x.com",
+			"rejected account%40x.com",
+			"rejected @account",
+			"rejected account@",
+			'rejected "account"@x.com',
+		]) {
+			const reason = sendFailureReason(new Error(message), to);
+			expect(reason, message).not.toMatch(/account/i);
+			expect(reason, message).not.toBe("no reason given");
+		}
+		// The whole address never survives, however the provider quotes it.
+		for (const message of ["Account@X.COM bounced", "<ACCOUNT@x.com>", "to=account@x.com;"]) {
+			expect(sendFailureReason(new Error(message), to), message).not.toMatch(/account|x\.com/i);
+		}
+		// An identifier-like local part stays redacted as a whole word anywhere.
+		expect(sendFailureReason(new Error("daily quota for jane.doe"), "jane.doe@x.test")).toBe(
+			"daily quota for [address]",
+		);
+	});
+
+	// #693 review: whether the reason names the recipient is decided on the text
+	// BEFORE the address itself is replaced, so a provider that quotes the
+	// address and also names the mailbox elsewhere does not leak the local part.
+	test("once the reason names the recipient, its plain local part is redacted anywhere", () => {
+		const exact: [string, string, string][] = [
+			[
+				"jsmithson@gmail.com",
+				"550 jsmithson@gmail.com: user jsmithson unknown",
+				"550 [address]: user [address] unknown",
+			],
+			[
+				"jsmithson@gmail.com",
+				"<Jsmithson@Gmail.com> rejected; mailbox jsmithson full",
+				"<[address]> rejected; mailbox [address] full",
+			],
+			[
+				"johnsmith@gmail.com",
+				"Mailbox johnsmith full (johnsmith@gmail.com)",
+				"Mailbox [address] full ([address])",
+			],
+			// The domain alone names the recipient.
+			[
+				"johnsmith@gmail.com",
+				"mailbox johnsmith unknown at gmail.com",
+				"mailbox [address] unknown at gmail.com",
+			],
+		];
+		for (const [to, message, expected] of exact) {
+			expect(sendFailureReason(new Error(message), to), message).toBe(expected);
+		}
+		const to = "johnsmith@gmail.com";
+		for (const message of [
+			// Case variants of the address, the domain and the local part.
+			"JOHNSMITH@GMAIL.COM: mailbox JohnSmith full",
+			"Mailbox JOHNSMITH full at Gmail.Com",
+			// Quoting and angle brackets.
+			'"johnsmith"@gmail.com rejected; user "johnsmith" unknown',
+			"<johnsmith> at <gmail.com> rejected",
+			"rcpt 'johnsmith' unknown (gmail.com)",
+			// Spellings of @ that are not normalized.
+			"johnsmith<at>gmail.com unknown; johnsmith over quota",
+			"johnsmith at gmail.com unknown",
+			"johnsmith AT gmail DOT com via gmail.com",
+			// A subdomain or the parent domain of the recipient's.
+			"mx.gmail.com: user johnsmith unknown",
+			// A tagged or dotted variant of the local part.
+			"johnsmith+shop at gmail.com unknown",
+			"johnsmith.x rejected by gmail.com",
+			"johnsmith's mailbox at gmail.com is full",
+		]) {
+			const reason = sendFailureReason(new Error(message), to);
+			expect(reason, message).not.toMatch(/johnsmith/i);
+			expect(reason, message).not.toBe("no reason given");
+		}
+		// The recipient on a subdomain: the parent domain names it too.
+		expect(
+			sendFailureReason(
+				new Error("example.com: user johnsmith unknown"),
+				"johnsmith@mail.example.com",
+			),
+		).toBe("example.com: user [address] unknown");
+		// A domain that only ends in the recipient's is not the recipient's:
+		// "x.com" is not named by "box.com".
+		expect(
+			sendFailureReason(new Error("box.com daily quota exceeded for account"), "account@x.com"),
+		).toBe("box.com daily quota exceeded for account");
+		// No domain and no address: the plain word stays.
+		expect(sendFailureReason(new Error("daily quota exceeded for account"), "account@x.com")).toBe(
+			"daily quota exceeded for account",
+		);
+		// A spelled-out domain is not recognised as naming the recipient (by
+		// design): with no other mailbox signal the word is kept; with one
+		// ("mailbox johnsmith") it is redacted anyway.
+		expect(
+			sendFailureReason(new Error("over quota johnsmith at gmail dot com"), "johnsmith@gmail.com"),
+		).toBe("over quota johnsmith at gmail dot com");
+		expect(
+			sendFailureReason(new Error("mailbox johnsmith at gmail dot com"), "johnsmith@gmail.com"),
+		).toBe("mailbox [address] at gmail dot com");
+	});
+
+	// #693 review round 3: main redacted a 6+ letter local part anywhere, and is
+	// the privacy baseline. Without the address or domain in the reason, the
+	// local part is still redacted wherever it is used as a mailbox; only a
+	// reason that does not refer to the recipient keeps the word.
+	test("a plain local part used as a mailbox is redacted without the address or domain", () => {
+		const to = "johnsmith@gmail.com";
+		const cases: [string, string][] = [
+			["550 5.1.1 <johnsmith>: user unknown", "550 5.1.1 <[address]>: user unknown"],
+			["user 'johnsmith' not found", "user '[address]' not found"],
+			['mailbox "johnsmith" full', 'mailbox "[address]" full'],
+			["johnsmith's mailbox is full", "[address]'s mailbox is full"],
+			["johnsmith’s mailbox is full", "[address]’s mailbox is full"],
+			["mailbox johnsmith is full", "mailbox [address] is full"],
+			["quota for JOHNSMITH exceeded", "quota for [address] exceeded"],
+			[
+				"Recipient johnsmith rejected by mx.google.com",
+				"Recipient [address] rejected by mx.google.com",
+			],
+			["550 5.1.1 johnsmith: no such user", "550 5.1.1 [address]: no such user"],
+			["user johnsmith unknown", "user [address] unknown"],
+			["USER=JohnSmith unknown", "USER=[address] unknown"],
+			["RCPT TO:johnsmith failed", "RCPT TO:[address] failed"],
+			["550 johnsmith does not exist", "550 [address] does not exist"],
+			["johnsmith unknown", "[address] unknown"],
+			["the mailbox of johnsmith bounced", "the mailbox of [address] bounced"],
+			["no such user here: johnsmith: rejected", "no such user here: [address]: rejected"],
+		];
+		for (const [message, expected] of cases) {
+			expect(sendFailureReason(new Error(message), to), message).toBe(expected);
+		}
+		// A non-ASCII letter makes the local part an identifier: redacted anywhere.
+		expect(sendFailureReason(new Error("over quota jöhnsmith today"), "jöhnsmith@gmail.com")).toBe(
+			"over quota [address] today",
+		);
+		expect(sendFailureReason(new Error("user jöhnsmith unknown"), "jöhnsmith@gmail.com")).toBe(
+			"user [address] unknown",
+		);
+		// A reason that does not refer to the recipient keeps its words.
+		for (const [message, recipient] of [
+			["daily quota exceeded for account", "account@x.com"],
+			["daily quota exceeded for account.", "account@x.com"],
+			["too many orders today, slow down", "orders@x.com"],
+			["sender domain shopfront not verified yet", "shopfront@x.com"],
+		] as const) {
+			expect(sendFailureReason(new Error(message), recipient), message).toBe(
+				message.replace(/\.$/, ""),
+			);
+		}
+	});
+
+	test("a fullwidth or ideographic dot, a trailing dot or an IP literal still names the domain", () => {
+		expect(
+			sendFailureReason(new Error("johnsmith over quota at gmail．com"), "johnsmith@gmail.com"),
+		).not.toMatch(/johnsmith/i);
+		expect(
+			sendFailureReason(new Error("johnsmith over quota at gmail。com"), "johnsmith@gmail.com"),
+		).not.toMatch(/johnsmith/i);
+		expect(
+			sendFailureReason(new Error("over quota for johnsmith at gmail.com"), "johnsmith@gmail.com."),
+		).toBe("over quota for [address] at gmail.com");
+		expect(
+			sendFailureReason(
+				new Error("over quota johnsmith at host 192.0.2.1"),
+				"johnsmith@[192.0.2.1]",
+			),
+		).toBe("over quota [address] at host 192.0.2.1");
+	});
+
+	// #693 item 3: "author:" and "authority=" are ordinary words, not credentials.
+	test("the value after author:/authority= is kept; authorization/auth_token/x-auth are redacted", () => {
+		for (const message of [
+			"author: Jane rejected",
+			"authority=example rejected",
+			"authors: many",
+			"authorised: sender",
+			"authorized: sender",
+			"authored=x",
+			"authorities: many",
+			"authorship: Jane",
+		]) {
+			expect(sendFailureReason(new Error(message), "b@x.test"), message).toBe(message);
+		}
+		for (const [message, leak] of [
+			["authorization: abcd1234", /abcd1234/],
+			["Authorization=abcd1234", /abcd1234/],
+			["auth: abcd1234", /abcd1234/],
+			["auth_token=abcd1234", /abcd1234/],
+			["x-auth: abcd1234", /abcd1234/],
+			["x-auth-token: abcd1234", /abcd1234/],
+			["authentication: abcd1234", /abcd1234/],
+			["authorization_code=abcd1234", /abcd1234/],
+			["authcode=abcd1234", /abcd1234/],
+			["authid: abcd1234", /abcd1234/],
+			["oauth: abcd1234", /abcd1234/],
+			["OAuth=abcd1234", /abcd1234/],
+		] as const) {
+			expect(sendFailureReason(new Error(message), "b@x.test"), message).not.toMatch(leak);
+		}
+	});
+
 	test("=40, %40 and (at) become @ only between address-like text", () => {
 		for (const message of [
 			"rate limit=400 per day",
