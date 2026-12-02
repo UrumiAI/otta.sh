@@ -157,7 +157,7 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    needed. Apply the migrations from your machine, then deploy:
 
    ```bash
-   # in your store's repository, after bumping the versions in package.json
+   # in your store's repository, after bumping the versions in package.json and .node-version
    npm install
    npm run build                       # writes .emdash/migrations.json
    export CLOUDFLARE_API_TOKEN=...     # D1 Edit on the account
