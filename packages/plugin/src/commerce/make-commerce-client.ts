@@ -65,7 +65,7 @@ export async function makeCommerceClient(ctx: PluginContext): Promise<CommerceCl
 		// to COD off.
 		resolveOfflinePolicy: () => readCodCheckoutPolicy(ctx),
 		// #700: which open-order cap refused a COD placement, for the Settings line.
-		// One kv write per such refusal, fail-soft.
+		// Throttled to one kv write a minute per cap per isolate, fail-soft.
 		onOfflineCapRefusal: (caps) => recordCodCapRefusal(ctx, caps),
 		// ADR-0030: the site's registered calculator, if any (`createOttaPlugin`);
 		// absent ⇒ the built-in rate table.

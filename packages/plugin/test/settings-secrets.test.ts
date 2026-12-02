@@ -28,9 +28,12 @@ import {
 	emailStatusLine,
 } from "../src/admin/settings-form.js";
 import {
+	clearCodCapRefusal,
+	COD_CAP_REFUSAL_RECORD_MS,
 	COD_LAST_CAP_REFUSAL_KEY,
 	readCodLastCapRefusal,
 	recordCodCapRefusal,
+	resetCodCapRefusalThrottle,
 } from "../src/payments/cash-on-delivery.js";
 import { SEND_FAILURE_REASON_MAX } from "../src/email/ctx-email-sender.js";
 import { COMMERCE_STORAGE_COLLECTIONS } from "../src/commerce/commerce-storage.js";
@@ -487,6 +490,7 @@ describe("Settings: how a key field renders", () => {
 	});
 
 	test("#700: a cash-on-delivery cap refusal is recorded without the buyer or network, and Settings says which cap fired", async () => {
+		resetCodCapRefusalThrottle();
 		const { ctx, kv } = makeCtx();
 		const at = Date.parse("2026-12-02T10:15:42.000Z");
 		await recordCodCapRefusal(ctx, ["network"], at);
@@ -519,7 +523,70 @@ describe("Settings: how a key field renders", () => {
 		expect(codCapRefusalLine(both).length).toBeLessThanOrEqual(200);
 	});
 
+	test("#700 review: the record is throttled per isolate — the same cap(s) within a minute write nothing, another cap or a later refusal does, and a clear resets it", async () => {
+		resetCodCapRefusalThrottle();
+		const { ctx, kv } = makeCtx();
+		let writes = 0;
+		const counting: PluginContext = {
+			...ctx,
+			kv: {
+				...ctx.kv,
+				set: async (k: string, v: unknown) => {
+					writes++;
+					await ctx.kv.set(k, v);
+				},
+			},
+		};
+		const t0 = Date.parse("2026-12-02T10:00:00.000Z");
+		await recordCodCapRefusal(counting, ["network"], t0);
+		for (let i = 1; i <= 50; i++) await recordCodCapRefusal(counting, ["network"], t0 + i * 1000);
+		expect(writes).toBe(1);
+		expect(kv.get(COD_LAST_CAP_REFUSAL_KEY)).toEqual({
+			at: "2026-12-02T10:00:00.000Z",
+			caps: ["network"],
+		});
+		// Another cap: written at once.
+		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000);
+		expect(writes).toBe(2);
+		// The same cap again, a full window after its last write: written.
+		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000 + COD_CAP_REFUSAL_RECORD_MS - 1);
+		expect(writes).toBe(2);
+		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000 + COD_CAP_REFUSAL_RECORD_MS);
+		expect(writes).toBe(3);
+		// A clear (a saved Cash on delivery form) deletes it and forgets the memo.
+		await clearCodCapRefusal(counting);
+		expect(kv.has(COD_LAST_CAP_REFUSAL_KEY)).toBe(false);
+		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000 + COD_CAP_REFUSAL_RECORD_MS + 1);
+		expect(writes).toBe(4);
+		// A failed write is not remembered: the next refusal tries again.
+		resetCodCapRefusalThrottle();
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let fail = true;
+			const flaky: PluginContext = {
+				...counting,
+				kv: {
+					...counting.kv,
+					set: async (k: string, v: unknown) => {
+						if (fail) throw new Error("kv down");
+						await counting.kv.set(k, v);
+					},
+				},
+			};
+			await recordCodCapRefusal(flaky, ["network"], t0);
+			fail = false;
+			await recordCodCapRefusal(flaky, ["network"], t0 + 1000);
+			expect(kv.get(COD_LAST_CAP_REFUSAL_KEY)).toEqual({
+				at: "2026-12-02T10:00:01.000Z",
+				caps: ["network"],
+			});
+		} finally {
+			errors.mockRestore();
+		}
+	});
+
 	test("#700: a cap refusal that cannot be recorded never throws", async () => {
+		resetCodCapRefusalThrottle();
 		const { ctx } = makeCtx();
 		const failing: PluginContext = {
 			...ctx,

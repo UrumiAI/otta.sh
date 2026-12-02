@@ -77,7 +77,8 @@ export interface CreateOrderDeps {
 	 * `OFFLINE_ORDER_LIMIT`, so the caller can show the merchant which one to raise.
 	 * The buyer's reply stays neutral whatever this is told. Called synchronously,
 	 * before the refusal returns; the refusal is also logged (`logger.warn`). Absent
-	 * ⇒ the log alone.
+	 * ⇒ the log alone. It must not throw; a throw is logged (`logger.error`) and the
+	 * refusal returns as it would have.
 	 */
 	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => void;
 }
@@ -1008,7 +1009,14 @@ async function offlineRefusal(
 					perNetwork: perClient,
 				},
 			);
-			deps.onOfflineCapRefusal?.(caps);
+			try {
+				deps.onOfflineCapRefusal?.(caps);
+			} catch (err) {
+				// A reporting hook never turns the neutral refusal into an exception.
+				deps.logger.error("[domain] the cash-on-delivery cap refusal hook threw", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 			return "OFFLINE_ORDER_LIMIT";
 		}
 	}

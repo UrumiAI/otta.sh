@@ -628,8 +628,9 @@ export class EmdashOrderStore implements OrderStore {
 	 * purpose. With no `ANALYZE`, `offlineClientKey = ? AND state = ?` (or a
 	 * one-value `IN`) ties two equality-bound indexes and SQLite/D1 takes the one
 	 * created last — `[state, createdAt]` — reading every awaiting order in the store
-	 * (#619's trap); the two-value `IN` keeps the plan on `offlineClientKey`. Pinned
-	 * by `offline-network-count-index-plan.test.ts`. It also leaves out a `pending`
+	 * (#619's trap); the two-value `IN` keeps the plan on `offlineClientKey`, and the
+	 * buyer count's on `buyerRefLower`. Both counts' plans are pinned by
+	 * `offline-network-count-index-plan.test.ts` (#700). It also leaves out a `pending`
 	 * order still being placed under the key. A shipped order written before the key
 	 * was dropped on shipping still carries it and counts, as every open order did
 	 * before #678, until it is paid or cancelled.

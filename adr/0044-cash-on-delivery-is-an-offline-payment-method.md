@@ -255,6 +255,16 @@ orders on the next tick. The Settings copy says so.
        settings shows it as "last refused by the cap on unpaid orders per network at <time>".
        No storage collection and no counter: a timestamp and the cap answer "is a cap turning
        buyers away, and which", and the log has every refusal for anyone who needs more.
+     - The write is throttled, unlike the email-failure record (#677), which is written once
+       per change of outcome. Here every refusal could write: the site's per-IP limit keys an
+       IPv6 client by its /64 while the network cap counts its /48, so one /48 holds 65,536
+       rate-limit keys all refused by the same cap, about 60 writes a minute each, against D1
+       Free's 100,000 writes a day. A refusal naming the same cap(s) as the last write less
+       than a minute ago writes nothing. The memo is module scope, so the throttle is per
+       isolate and needs no read; a fresh isolate writes once more. The time shown can be up
+       to a minute old.
+     - Saving the Cash on delivery settings clears the record (fail-soft), so the line speaks
+       only of refusals under the caps as last saved.
      - DEPLOYMENT.md §3 says how to read both and how to raise a cap.
    - The caps are soft under a true race: two simultaneous placements may both pass. The per-IP
      write limit bounds that.

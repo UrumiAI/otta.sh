@@ -67,6 +67,7 @@ import {
 	type CodNumberField,
 	readCodEnabled,
 	readCodInstructions,
+	clearCodCapRefusal,
 	readCodNumber,
 	validateCodNumber,
 } from "../../payments/cash-on-delivery.js";
@@ -378,6 +379,10 @@ export async function saveCashOnDelivery(
 	if (instructions !== undefined) await ctx.kv.set(COD_INSTRUCTIONS_KEY, instructions);
 	// The toggle last: switching COD on is the write that makes the rest live.
 	await ctx.kv.set(COD_ENABLED_KEY, input.enabled);
+	// #700: the "last refused by the cap" line in Settings speaks of the caps as
+	// they were; once they are saved again it would point at a cap that may already
+	// be raised. Fail-soft: a stale line is never a failed save.
+	await clearCodCapRefusal(ctx);
 	return { kind: "saved", enabled: input.enabled };
 }
 

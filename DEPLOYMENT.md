@@ -1178,7 +1178,9 @@ neither counts as revenue, and neither expires at the checkout hold:
   never says they have orders open), so the store tells you instead. The **Cash on delivery**
   group in Store settings shows the last refusal: "Cash on delivery: last refused by the cap on
   unpaid orders per network at 2026-12-02 10:15 UTC" (or per buyer email, or both), from the
-  plugin kv record `state:codLastCapRefusal`. The worker log has a line for every refusal,
+  plugin kv record `state:codLastCapRefusal`. The record is rewritten at most once a minute for
+  the same cap, so its time can be up to a minute old, and saving the Cash on delivery settings
+  clears it. The worker log has a line for every refusal,
   `[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired`, with the
   open counts and the caps (`byBuyer`, `perBuyer`, `byNetwork`, `perNetwork`); in a Cloudflare
   deployment, find it in the worker's logs (`wrangler tail`, or Workers Logs). Neither records

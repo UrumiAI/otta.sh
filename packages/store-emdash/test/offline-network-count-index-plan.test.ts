@@ -16,8 +16,9 @@
  * The first case of each pair pins the plan the store's count gets: a SEARCH on
  * the `offlineClientKey` (or `buyerRefLower`) index. The second is the control:
  * the `state = ?` predicate, run against the same indexes, must plan onto the
- * composite here, or this suite could not tell the two apart. No index is added or changed for this — an index
- * change rebuilds every store's indexes on its first request under EmDash 1.5.0.
+ * composite here, or this suite could not tell the two apart. No index is added
+ * or changed for this — an index change rebuilds every store's indexes on its
+ * first request under EmDash 1.5.0.
  */
 import { cents, currency, idempotencyKey, orderId, productId, sku } from "@urumi.ai/otta-domain";
 import Database from "better-sqlite3";

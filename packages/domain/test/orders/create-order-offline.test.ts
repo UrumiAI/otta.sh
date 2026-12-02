@@ -341,6 +341,37 @@ describe("createOrderFromCart — an offline (cash-on-delivery) checkout", () =>
 		]);
 	});
 
+	test("#700 review: a cap-refusal hook that throws is logged, and the refusal stays the neutral OFFLINE_ORDER_LIMIT", async () => {
+		const netCap = { ...ON, maxOpenPerBuyer: 0, maxOpenPerClient: 1 };
+		expect((await place(await physicalCart(), { offline: netCap })).ok).toBe(true);
+		const cartId = await physicalCart();
+		const res = await createOrderFromCart(
+			{
+				...h.createDeps,
+				gateways: { ...h.createDeps.gateways, cod: offlineGateway },
+				onOfflineCapRefusal: () => {
+					throw new Error("recorder down");
+				},
+			},
+			{
+				cartId,
+				idempotencyKey: idempotencyKey(`checkout:${cartId}`),
+				buyerRef: "neighbour@example.com",
+				paymentMethod: "cod",
+				shippingAddress: ADDRESS,
+				offline: netCap,
+			},
+		);
+		expect(res).toEqual({ ok: false, reason: "OFFLINE_ORDER_LIMIT" });
+		expect(h.logger.entries.filter((e) => e.level === "error")).toEqual([
+			{
+				level: "error",
+				message: "[domain] the cash-on-delivery cap refusal hook threw",
+				fields: { error: "recorder down" },
+			},
+		]);
+	});
+
 	test("a card checkout in the same store enqueues no such email and is not parked unpaid", async () => {
 		const cartId = await h.cartWith([{ sku: "SKU-1", productId: "p1", qty: 1, kind: "physical" }]);
 		const res = await createOrderFromCart(h.createDeps, {
