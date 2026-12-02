@@ -36,7 +36,7 @@
  * The Settings page reads the raw values instead (it hides the form on a failure,
  * so a save cannot write a blank over them).
  */
-import { DEFAULT_OFFLINE_AUTO_CANCEL_DAYS } from "@urumi.ai/otta-domain";
+import { DEFAULT_OFFLINE_AUTO_CANCEL_DAYS, type OfflineCap } from "@urumi.ai/otta-domain";
 import { CashOnDeliveryGateway } from "@urumi.ai/otta-payments-cod";
 import type { PluginContext } from "../types.js";
 
@@ -226,4 +226,66 @@ export async function codGatewayFromCtx(
 		logCodReadFailure("payment gateways", err);
 	}
 	return undefined;
+}
+
+/**
+ * The last cash-on-delivery placement an OPEN-ORDER cap refused (#700): a JSON
+ * object `{ at, caps }` — an ISO time and which cap(s) fired, `"buyer"` (per
+ * buyer email) and/or `"network"` (per client network: an IPv4 address or an
+ * IPv6 /48). Never the buyer's email or the network key. The buyer is told only
+ * the neutral `OFFLINE_ORDER_LIMIT` copy, so without this the merchant could not
+ * tell that, say, a mobile carrier's shared /48 is turning honest buyers away, nor
+ * which cap to raise. Plain kv, written fail-soft on each such refusal (the site's
+ * per-IP write limit bounds how often); one small object, overwritten: bounded.
+ */
+export const COD_LAST_CAP_REFUSAL_KEY = "state:codLastCapRefusal";
+
+/** A recorded cap refusal: when, and which cap(s). */
+export interface CodCapRefusal {
+	at: string;
+	caps: readonly OfflineCap[];
+}
+
+const OFFLINE_CAPS: readonly OfflineCap[] = ["buyer", "network"];
+
+/** Record a cap refusal, now. Never throws: a lost record is a stale line in
+ *  Settings, never a failed checkout. */
+export async function recordCodCapRefusal(
+	ctx: PluginContext,
+	caps: readonly OfflineCap[],
+	nowMs: number = Date.now(),
+): Promise<void> {
+	try {
+		const refusal: CodCapRefusal = {
+			at: new Date(nowMs).toISOString(),
+			caps: OFFLINE_CAPS.filter((cap) => caps.includes(cap)),
+		};
+		await ctx.kv.set(COD_LAST_CAP_REFUSAL_KEY, refusal);
+	} catch (err) {
+		console.error(
+			"[otta] checkout: the cash-on-delivery cap refusal could not be recorded for Settings:",
+			err instanceof Error ? err.message : String(err),
+		);
+	}
+}
+
+/** The last recorded cap refusal, or `undefined` when none, malformed or
+ *  unreadable (fail-soft: the Settings line is left out). */
+export async function readCodLastCapRefusal(
+	ctx: PluginContext,
+): Promise<CodCapRefusal | undefined> {
+	let value: unknown;
+	try {
+		value = await ctx.kv.get<unknown>(COD_LAST_CAP_REFUSAL_KEY);
+	} catch {
+		return undefined;
+	}
+	if (typeof value !== "object" || value === null) return undefined;
+	const { at, caps } = value as { at?: unknown; caps?: unknown };
+	if (typeof at !== "string" || !Array.isArray(caps)) return undefined;
+	const ms = Date.parse(at);
+	if (!Number.isFinite(ms)) return undefined;
+	const known = OFFLINE_CAPS.filter((cap) => caps.includes(cap));
+	if (known.length === 0) return undefined;
+	return { at: new Date(ms).toISOString(), caps: known };
 }

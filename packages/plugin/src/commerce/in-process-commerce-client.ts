@@ -106,6 +106,7 @@ import {
 	type TaxCalculator,
 	type CartLine,
 	type CreateOrderDeps,
+	type OfflineCap,
 	type FulfillmentKind,
 	type LatePaymentStatus,
 	type Money,
@@ -267,6 +268,14 @@ export interface InProcessCommerceClientOptions extends InProcessCommerceStoresO
 	 * ⇒ COD off.
 	 */
 	resolveOfflinePolicy?: () => Promise<OfflinePolicy>;
+	/**
+	 * ADR-0044 (#700): told, after `createOrder` refused a COD placement
+	 * `OFFLINE_ORDER_LIMIT`, which open-order cap(s) fired, so the merchant can see
+	 * it (`makeCommerceClient` records it for Settings: `recordCodCapRefusal`).
+	 * Awaited; a throw is logged and swallowed, never the checkout's answer. The
+	 * reply to the buyer is the same neutral refusal either way.
+	 */
+	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => Promise<void>;
 	/** ADR-0030: an outside tax calculator for quotes and orders; absent ⇒ built-in. */
 	taxCalculator?: TaxCalculator;
 }
@@ -321,6 +330,7 @@ export class InProcessCommerceClient implements CommerceClient {
 		| undefined;
 	readonly #resolveAddressRequired: (() => Promise<boolean>) | undefined;
 	readonly #resolveOfflinePolicy: (() => Promise<OfflinePolicy>) | undefined;
+	readonly #onOfflineCapRefusal: ((caps: readonly OfflineCap[]) => Promise<void>) | undefined;
 	readonly #taxCalculator: TaxCalculator | undefined;
 
 	/**
@@ -339,6 +349,7 @@ export class InProcessCommerceClient implements CommerceClient {
 		this.#resolveWithdrawGateways = options.resolveWithdrawGateways;
 		this.#resolveAddressRequired = options.resolveAddressRequired;
 		this.#resolveOfflinePolicy = options.resolveOfflinePolicy;
+		this.#onOfflineCapRefusal = options.onOfflineCapRefusal;
 		this.#taxCalculator = options.taxCalculator;
 		this.#cartDeps = {
 			cartStore: this.#stores.cartStore,
@@ -1418,7 +1429,19 @@ export class InProcessCommerceClient implements CommerceClient {
 		// only for COD, so card checkout pays no extra kv read for it.
 		const offline =
 			input.paymentMethod === "cod" ? await this.#offlineCommand(input.clientKey) : undefined;
-		const result = await createOrderFromCart(this.#createOrderDeps, {
+		// #700: which open-order cap refused, if one did — the domain says so
+		// synchronously, before it returns the neutral refusal.
+		let refusedCaps: readonly OfflineCap[] | undefined;
+		const deps: CreateOrderDeps =
+			offline === undefined
+				? this.#createOrderDeps
+				: {
+						...this.#createOrderDeps,
+						onOfflineCapRefusal: (caps) => {
+							refusedCaps = caps;
+						},
+					};
+		const result = await createOrderFromCart(deps, {
 			cartId: input.cartId,
 			idempotencyKey: toIdempotencyKey(idempotencyKey),
 			buyerRef: input.buyerRef,
@@ -1438,7 +1461,19 @@ export class InProcessCommerceClient implements CommerceClient {
 					}
 				: {}),
 		});
-		if (!result.ok) return { ok: false, reason: result.reason };
+		if (!result.ok) {
+			if (refusedCaps !== undefined && this.#onOfflineCapRefusal !== undefined) {
+				try {
+					await this.#onOfflineCapRefusal(refusedCaps);
+				} catch (err) {
+					console.error(
+						"[otta] checkout: the cash-on-delivery cap refusal could not be recorded:",
+						err instanceof Error ? err.message : String(err),
+					);
+				}
+			}
+			return { ok: false, reason: result.reason };
+		}
 		return {
 			ok: true,
 			// A checkout's reply describes the order it just placed (or replayed);

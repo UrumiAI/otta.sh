@@ -47,8 +47,10 @@ import { STRIPE_PUBLISHABLE_KEY_KEY } from "../payments/stripe-publishable-key.j
 import {
 	COD_INSTRUCTIONS_MAX,
 	COD_NUMBER_SETTINGS,
+	type CodCapRefusal,
 	readCodEnabled,
 	readCodInstructions,
+	readCodLastCapRefusal,
 	readCodNumber,
 } from "../payments/cash-on-delivery.js";
 import {
@@ -497,17 +499,20 @@ async function readPageState(ctx: PluginContext, peekCountry = false): Promise<S
 		// #531: never throws; a failed read is its own state, never "never".
 		readStripeWebhookLastVerified(ctx),
 		// ADR-0044: fail-soft — an unread toggle leaves its form out, never "off".
+		// #700: and the last cap refusal, fail-soft on its own (never hides the form).
 		Promise.all([
 			readCodEnabled(ctx),
 			readCodInstructions(ctx),
 			Promise.all(COD_NUMBER_SETTINGS.map((spec) => readCodNumber(ctx, spec))),
+			readCodLastCapRefusal(ctx),
 		]).then(
-			([enabled, instructions, numbers]): CashOnDeliveryState => ({
+			([enabled, instructions, numbers, lastCapRefusal]): CashOnDeliveryState => ({
 				enabled,
 				instructions: instructions ?? "",
 				numbers: Object.fromEntries(
 					COD_NUMBER_SETTINGS.map((spec, i) => [spec.field, numbers[i] ?? spec.fallback]),
 				),
+				lastCapRefusal,
 			}),
 			() => null,
 		),
@@ -1507,6 +1512,8 @@ interface CashOnDeliveryState {
 	instructions: string;
 	/** The auto-cancel window and the three caps, by form field (`COD_NUMBER_SETTINGS`). */
 	numbers: Record<string, number>;
+	/** #700: the last placement an open-order cap refused, when one is recorded. */
+	lastCapRefusal: CodCapRefusal | undefined;
 }
 
 /**
@@ -1545,6 +1552,11 @@ function cashOnDeliveryGroup(state: CashOnDeliveryState | null): Block[] {
 				type: "context",
 				text: "The caps limit how many unpaid cash-on-delivery orders one buyer email, or one network, may have open at once, and how many items one order may hold (0 means no cap).",
 			},
+			// #700: buyers see a neutral refusal, so this is how the merchant learns
+			// which cap is turning them away.
+			...(state?.lastCapRefusal === undefined
+				? []
+				: [{ type: "context", text: codCapRefusalLine(state.lastCapRefusal) } satisfies Block]),
 			...(state === null
 				? [
 						{
@@ -1584,6 +1596,17 @@ function cashOnDeliveryGroup(state: CashOnDeliveryState | null): Block[] {
 					]),
 		],
 	});
+}
+
+/** #700 — the last cash-on-delivery placement an open-order cap refused: when,
+ *  and which cap, so the merchant knows which one to raise if honest buyers are
+ *  being turned away (a mobile carrier puts many behind one IPv6 /48). Within
+ *  the nested-context budget (200). */
+export function codCapRefusalLine(refusal: CodCapRefusal): string {
+	const caps = refusal.caps.map((cap) =>
+		cap === "buyer" ? "unpaid orders per buyer email" : "unpaid orders per network",
+	);
+	return `Cash on delivery: last refused by the cap on ${caps.join(" and the cap on ")} at ${refusal.at.slice(0, 10)} ${refusal.at.slice(11, 16)} UTC. If honest buyers are refused, raise ${caps.length > 1 ? "those caps" : "it"} below.`;
 }
 
 /** B flag 4: a COD save that lowers the auto-cancel window onto open orders. */

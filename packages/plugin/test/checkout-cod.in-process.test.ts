@@ -44,6 +44,9 @@ class CountingCodGateway extends CashOnDeliveryGateway {
 }
 
 let policy: OfflinePolicy | Error;
+/** #700: what the client told its cap-refusal hook; an Error makes the hook throw. */
+let capRefusals: (readonly string[])[] = [];
+let capRefusalFails: Error | undefined;
 let gateway: CountingCodGateway;
 let harness: InProcessCommerceHarness;
 
@@ -57,8 +60,14 @@ beforeEach(async () => {
 				if (policy instanceof Error) throw policy;
 				return policy;
 			},
+			onOfflineCapRefusal: async (caps) => {
+				if (capRefusalFails !== undefined) throw capRefusalFails;
+				capRefusals.push(caps);
+			},
 		});
 	} else await harness.reset();
+	capRefusals = [];
+	capRefusalFails = undefined;
 	gateway.intents = 0;
 });
 
@@ -175,6 +184,37 @@ describe("createOrder with cash on delivery", () => {
 		});
 		policy = { enabled: true, maxOpenPerBuyer: 0, maxOpenPerClient: 0, maxUnitsPerOrder: 0 };
 		expect((await placeCod(await physicalCart())).ok).toBe(true);
+	});
+
+	test("#700: a cap refusal tells the hook which cap fired; nothing else does, and a failing hook is not the buyer's answer", async () => {
+		policy = { enabled: true, maxOpenPerBuyer: 1, maxOpenPerClient: 0, maxUnitsPerOrder: 2 };
+		expect((await placeCod(await physicalCart())).ok).toBe(true);
+		// Not a cap refusal: nothing told.
+		expect((await placeCod(await physicalCart(3))).ok).toBe(false);
+		expect(capRefusals).toEqual([]);
+		expect(await placeCod(await physicalCart(), { clientKey: "198.51.100.1" })).toEqual({
+			ok: false,
+			reason: "OFFLINE_ORDER_LIMIT",
+		});
+		policy = { enabled: true, maxOpenPerBuyer: 0, maxOpenPerClient: 1, maxUnitsPerOrder: 0 };
+		expect(await placeCod(await physicalCart(), { buyerRef: "other@example.test" })).toEqual({
+			ok: false,
+			reason: "OFFLINE_ORDER_LIMIT",
+		});
+		expect(capRefusals).toEqual([["buyer"], ["network"]]);
+		const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+		const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
+		capRefusalFails = new Error("kv down");
+		try {
+			expect(await placeCod(await physicalCart(), { buyerRef: "third@example.test" })).toEqual({
+				ok: false,
+				reason: "OFFLINE_ORDER_LIMIT",
+			});
+			expect(errors).toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+			warns.mockRestore();
+		}
 	});
 
 	test("the policy's unit cap reaches the domain: an order over it is OFFLINE_ORDER_TOO_LARGE", async () => {
