@@ -54,7 +54,7 @@ import {
 	rateLimitClassFor as rateLimitClassForRequest,
 	resetRateLimitLogForTests,
 } from "../src/lib/rate-limit.js";
-import { resumeFormAction } from "../src/lib/checkout-resume.js";
+import { resumeEmailPath, resumeFormAction, resumeHref } from "../src/lib/checkout-resume.js";
 import { onRequest } from "../src/middleware.js";
 import { env } from "./helpers/virtual-emdash-env.js";
 import { SRC } from "./theme-views.js";
@@ -433,14 +433,19 @@ function exportPairs(text: string): [string, string][] {
 	});
 }
 
-/** The top-level `.ts`/`.js` files of a lib dir, with their source. */
+/** Every `.ts`/`.js` file under a lib dir, subdirectories included (#696), with
+ *  its source. `file` is the path relative to the lib dir, `/`-separated, so a
+ *  top-level file is just its name (what the pins below are keyed by). */
 function libFiles(lib: string): { file: string; source: string }[] {
-	return readdirSync(lib, { withFileTypes: true })
+	return readdirSync(lib, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile() && ENDPOINT_FILE.test(entry.name))
-		.map((entry) => ({
-			file: entry.name,
-			source: readFileSync(path.join(lib, entry.name), "utf8"),
-		}))
+		.map((entry) => {
+			const full = path.join(entry.parentPath, entry.name);
+			return {
+				file: path.relative(lib, full).split(path.sep).join("/"),
+				source: readFileSync(full, "utf8"),
+			};
+		})
 		.toSorted((a, b) => a.file.localeCompare(b.file));
 }
 
@@ -630,6 +635,31 @@ function pageCoverageViolations(
 	return problems;
 }
 
+/** Source files under `src` outside `lib/` and `pages/` (components, forms,
+ *  layouts, themes, the top-level modules…, at any depth, #696) whose code,
+ *  comments stripped, references a limited plugin route: by constant, literal,
+ *  lib helper or exported route table. A `.astro` file there that dispatches
+ *  during a GET render would hit a limited route with no SITE_ROUTES entry to
+ *  count it, so none may; the lib pin and the page scan only reach their own
+ *  dirs. Paths are relative to `src`, `/`-separated (sorted). */
+function strayDispatchers(
+	src = SRC,
+	lib = path.join(src, "lib"),
+	tables: LibPins = LIB_ROUTE_TABLES,
+): string[] {
+	const reference = limitedRouteReference([
+		...limitedRouteHelpers(lib, tables),
+		...exportedTableNames(lib, tables),
+	]);
+	return readdirSync(src, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile() && /\.(ts|mts|tsx|js|mjs|astro)$/.test(entry.name))
+		.map((entry) => path.relative(src, path.join(entry.parentPath, entry.name)))
+		.map((file) => file.split(path.sep).join("/"))
+		.filter((file) => !file.startsWith("lib/") && !file.startsWith("pages/"))
+		.filter((file) => reference.test(stripComments(readFileSync(path.join(src, file), "utf8"))))
+		.toSorted();
+}
+
 /** A temp dir for the scans' fixtures, removed after `body`. */
 function withTempDir(body: (dir: string) => void): void {
 	const dir = mkdtempSync(path.join(tmpdir(), "rl-scan-"));
@@ -658,6 +688,49 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 	test("each page (.ts or .astro) dispatching a limited plugin route is limited or exempt, anyMethod if it answers GET (#661)", () => {
 		expect(limitedPluginRouteConstants().length).toBe(PLUGIN_ROUTES.size);
 		expect(pageCoverageViolations()).toEqual([]);
+	});
+
+	test("nothing under src outside lib/ and pages/ dispatches a limited plugin route (#696)", () => {
+		expect(strayDispatchers()).toEqual([]);
+	});
+
+	test("the scans walk subdirectories: a nested lib file, component or form is seen (#696)", () => {
+		withTempDir((dir) => {
+			const lib = path.join(dir, "lib");
+			mkdirSync(path.join(lib, "deep", "deeper"), { recursive: true });
+			mkdirSync(path.join(dir, "components", "cart"), { recursive: true });
+			mkdirSync(path.join(dir, "forms"));
+			for (const { file, source } of libFiles(path.join(SRC, "lib"))) {
+				writeFileSync(path.join(lib, file), source);
+			}
+			expect(libDispatchViolations(lib)).toEqual([]);
+			expect(strayDispatchers(dir, lib)).toEqual([]);
+			writeFileSync(
+				path.join(lib, "deep", "deeper", "nested.ts"),
+				"export const nestedAdd = (h: never) => dispatchOttaRoute(h, STOREFRONT_CART_LINE_ADD_ROUTE, {});\n",
+			);
+			writeFileSync(
+				path.join(dir, "components", "cart", "Badge.astro"),
+				"---\nawait quickAdd(Astro.locals);\nawait nestedAdd(Astro.locals);\n---\n",
+			);
+			writeFileSync(
+				path.join(dir, "forms", "Quick.astro"),
+				"---\nawait dispatchOttaRoute(h, 'storefront/cart/create', {});\n---\n",
+			);
+			// A comment naming a route is not a dispatch.
+			writeFileSync(
+				path.join(dir, "forms", "Quiet.astro"),
+				"---\n// STOREFRONT_CART_LINE_ADD_ROUTE\n---\n",
+			);
+			expect(libDispatchViolations(lib)).toEqual([
+				"deep/deeper/nested.ts: nestedAdd names a limited route; not pinned",
+			]);
+			expect(limitedRouteHelpers(lib)).toContain("nestedAdd");
+			expect(strayDispatchers(dir, lib)).toEqual([
+				"components/cart/Badge.astro",
+				"forms/Quick.astro",
+			]);
+		});
 	});
 
 	test("lib code that names a limited route is pinned per declaration (guard for the page scan, #669)", () => {
@@ -1314,12 +1387,29 @@ describe("the middleware", () => {
 		expect(await post.text()).toContain('href="/cart"');
 	});
 
-	test("the email form's 429 goes back to the order page: its action carries the order (#669)", async () => {
+	test("the email form's 429 goes back to the email form: its action carries the order (#669, #696)", async () => {
 		env[RATE_LIMIT_BINDINGS.auth] = binding(false);
 		const action = resumeFormAction("ord/1");
 		const post = await runMiddleware(context("POST", action, "/checkout/resume"), endpoint());
 		expect(post.status).toBe(429);
-		expect(await post.text()).toContain('href="/orders/ord%2F1"');
+		// Back to the form, not the order page: "Complete payment" from there is a GET of
+		// the same limited route and would 429 again inside the window.
+		expect(await post.text()).toContain(`href="${resumeEmailPath("ord/1")}"`);
+	});
+
+	test("every other site 429 still goes where it did (#696)", async () => {
+		env[RATE_LIMIT_BINDINGS.auth] = binding(false);
+		env[RATE_LIMIT_BINDINGS.writes] = binding(false);
+		const back = async (method: string, target: string, pattern: string): Promise<string> =>
+			(await runMiddleware(context(method, target, pattern), endpoint())).text();
+		// A resume GET, as the order page's "Complete payment" link makes it: the order page.
+		expect(await back("GET", resumeHref("ord/1"), "/checkout/resume")).toContain(
+			'href="/orders/ord%2F1"',
+		);
+		expect(await back("POST", "/account/login/request", "/account/login/request")).toContain(
+			'href="/account/login"',
+		);
+		expect(await back("POST", "/cart/add", "/cart/add")).toContain('href="/cart"');
 	});
 
 	test("rateLimitedResponse escapes backTo in the href", async () => {
