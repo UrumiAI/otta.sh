@@ -99,8 +99,11 @@
  * `Authorization: Bearer …`); it needs `content:publish_own`/`publish_any` for
  * step 1 and `plugins:manage` with ADMIN scope for steps 2-3. With no token the
  * script falls back to `/_emdash/api/auth/dev-bypass`, which signs in as the dev
- * admin and does nothing else. That route IS registered in a production build —
- * it just returns 403 there — so a deployed site needs `EMDASH_TOKEN`.
+ * admin and does nothing else. This script alone ALSO finishes a fresh dev store's
+ * setup when that sign-in answers 409 (EmDash 1.5 refuses it until setup is
+ * done): it calls `setup/dev-bypass` (the sample content included, as the README
+ * quickstart does), then signs in again. That route IS registered in a production
+ * build — it just returns 403 there — so a deployed site needs `EMDASH_TOKEN`.
  *
  * Session-cookie auth additionally needs em-dash's CSRF header on every non-GET
  * (`X-EmDash-Request: 1`); bearer tokens are exempt from it. The script sends it
@@ -175,19 +178,37 @@ function trimUrl(value: string): string {
 
 /**
  * Why `/_emdash/api/auth/dev-bypass` gave no session, as a message. Since EmDash
- * 1.5.0 (emdash #4711) it answers 409 SETUP_REQUIRED until setup is complete, so a
- * fresh dev store must go through the SETUP bypass first (with `?content=0` to
- * skip the sample content).
+ * 1.5.0 (emdash #4711) it answers 409 SETUP_REQUIRED until setup is complete.
+ * Only a caller that opts in (`finishSetup`) finishes setup itself; for any other,
+ * or when that attempt failed, this message is the result. `setupStatus` is the
+ * attempt's HTTP status, when it was made.
  */
-export function devBypassRefusal(siteUrl: string, status: number): string {
+export function devBypassRefusal(siteUrl: string, status: number, setupStatus?: number): string {
 	const why =
 		status === 409
-			? ` — setup is not complete: on a store not yet claimed, open the setup link first (the [otta-setup] log line, or ${siteUrl}/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), then ${siteUrl}/_emdash/api/setup/dev-bypass (or ?content=0 to skip the sample content) in that browser`
+			? setupStatus === undefined
+				? ` — setup is not complete: on a store not yet claimed, open the setup link first (the [otta-setup] log line, or ${siteUrl}/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), then ${siteUrl}/_emdash/api/setup/dev-bypass (or ?content=0 to skip the sample content) in that browser`
+				: ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) answered HTTP ${String(setupStatus)}${setupStatus === 403 ? ": on a store not yet claimed, open the setup link first (the [otta-setup] log line, or " + siteUrl + "/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), or set OTTA_SETUP_TOKEN for this script" : ""}`
 			: status === 403
 				? " — that route is development-only"
 				: "";
 	return `no EMDASH_TOKEN set and the dev auth bypass at ${siteUrl} returned no session cookie (HTTP ${String(status)}${why}). On a deployed site, create an API token in the admin and set EMDASH_TOKEN.`;
 }
+
+/** Options for {@link cmsAuthHeaders}. */
+export interface CmsAuthOptions {
+	/** What to do when the dev sign-in answers 409 (setup not finished). Unset:
+	 *  nothing, the caller gets {@link devBypassRefusal}, and the store is never
+	 *  touched. `"with-content"`: call `setup/dev-bypass` (schema, structure and
+	 *  the sample entries; EmDash skips what is already there) and sign in again.
+	 *  Only the seed script that needs those entries opts in. */
+	finishSetup?: "with-content";
+	/** Wait between tries of the setup call on a 5xx; tests shorten it. */
+	retryDelayMs?: number;
+}
+
+/** The setup call's tries: a cold dev server can 5xx the first one. */
+const SETUP_ATTEMPTS = 4;
 
 /** Authenticate against the site and return the headers to read content with.
  *  `claimSource` is where the setup token is looked up (tests point it at a
@@ -195,6 +216,7 @@ export function devBypassRefusal(siteUrl: string, status: number): string {
 export async function cmsAuthHeaders(
 	siteUrl: string,
 	claimSource: SetupClaimSource = {},
+	{ finishSetup, retryDelayMs = 3_000 }: CmsAuthOptions = {},
 ): Promise<Record<string, string>> {
 	const token = process.env["EMDASH_TOKEN"];
 	if (token !== undefined && token.length > 0) {
@@ -203,17 +225,50 @@ export async function cmsAuthHeaders(
 	}
 	// DEV-ONLY fallback: `/_emdash/api/auth/dev-bypass`, which signs in as the dev
 	// admin and nothing else. NOT `/_emdash/api/setup/dev-bypass`, which also runs
-	// `applySeed(..., includeContent: true)` — authenticating by re-seeding the
-	// site is a side effect no read should have. The route IS registered in a
+	// `applySeed(..., includeContent: true)`: authenticating by re-seeding the
+	// site is a side effect a read should not have, so no caller gets it unless it
+	// opts in with `finishSetup`. The route IS registered in a
 	// production build; it just returns 403 there (it is gated on
 	// `import.meta.env.DEV`), so a deployed site needs EMDASH_TOKEN. On a store
 	// not yet claimed, the route also needs the setup token (ADR-0042): sent as
 	// the claim cookie: from sites/staging/.dev.vars or this env for a loopback
 	// SITE_URL, from this env only for any other.
-	const res = await fetch(`${siteUrl}/_emdash/api/auth/dev-bypass`, {
-		redirect: "manual",
-		headers: setupClaimHeaders(siteUrl, claimSource),
-	});
+	//
+	// ONE COMMAND ON A FRESH STORE, OPT-IN. Since EmDash 1.5 the route answers 409
+	// until setup is complete. Read-only callers (the e2e specs, the pricing
+	// script, the order seeder, which all run after a seed) just get the refusal.
+	// The demo-pricing script opts in: on a 409 it calls the SETUP bypass WITH the
+	// sample content, which it needs (`?content=0` would leave it no products to
+	// price), then signs in again. 409 also comes from a store whose setup is
+	// complete but has no user yet; the setup call skips what is already seeded
+	// and creates the dev admin.
+	const signIn = (): Promise<Response> =>
+		fetch(`${siteUrl}/_emdash/api/auth/dev-bypass`, {
+			redirect: "manual",
+			headers: setupClaimHeaders(siteUrl, claimSource),
+		});
+	let res = await signIn();
+	if (res.status === 409 && finishSetup === "with-content") {
+		await res.body?.cancel().catch(() => undefined);
+		let setupStatus = 0;
+		for (let attempt = 1; attempt <= SETUP_ATTEMPTS; attempt++) {
+			try {
+				const setup = await fetch(`${siteUrl}/_emdash/api/setup/dev-bypass`, {
+					redirect: "manual",
+					headers: setupClaimHeaders(siteUrl, claimSource),
+				});
+				await setup.body?.cancel().catch(() => undefined);
+				setupStatus = setup.status;
+			} catch {
+				setupStatus = 599;
+			}
+			if (setupStatus < 500) break;
+			if (attempt < SETUP_ATTEMPTS) await new Promise((r) => setTimeout(r, retryDelayMs));
+		}
+		if (setupStatus >= 400) throw new Error(devBypassRefusal(siteUrl, 409, setupStatus));
+		console.info("[otta] completed the store's setup (setup dev-bypass)");
+		res = await signIn();
+	}
 	const cookies = res.headers
 		.getSetCookie()
 		.map((c) => c.split(";", 1)[0])
@@ -226,6 +281,16 @@ export async function cmsAuthHeaders(
 	// later /_emdash call this session makes needs it as much as the bypass did.
 	const claim = setupClaimCookie(siteUrl, claimSource);
 	return { Cookie: [...cookies, ...(claim === undefined ? [] : [claim])].join("; ") };
+}
+
+/** What `main()` signs in with: {@link cmsAuthHeaders}, finishing a fresh dev
+ *  store's setup (sample content included) when its sign-in answers 409. */
+export function seedAuthHeaders(
+	siteUrl: string,
+	claimSource: SetupClaimSource = {},
+	options: Omit<CmsAuthOptions, "finishSetup"> = {},
+): Promise<Record<string, string>> {
+	return cmsAuthHeaders(siteUrl, claimSource, { ...options, finishSetup: "with-content" });
 }
 
 /** Read every `products` entry out of the CMS, FOLLOWING THE CURSOR. A single
@@ -499,7 +564,7 @@ async function main(): Promise<void> {
 	const seedPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../seed/seed.json");
 
 	const slugs = seededProductSlugs(seedPath);
-	const authHeaders = await cmsAuthHeaders(siteUrl);
+	const authHeaders = await seedAuthHeaders(siteUrl);
 	const page = await fetchCmsProducts(siteUrl, authHeaders);
 	const rows = demoRows(slugs, page);
 	console.info(`[otta] ${rows.length} demo product(s) against ${siteUrl} (commerce in-process)`);
