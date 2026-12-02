@@ -44,7 +44,7 @@ const error = Astro.url.searchParams.get("error");
 const errorMessage = error !== null && RESUME_EMAIL_ERRORS.has(error) ? cartErrorMessage(error) : null;
 const orderPath = orderPathFor(orderId);
 /* The order rides in the action's query too, so a 429 on the POST can send
-   the shopper back to this order (the limiter never reads the body). */
+   the shopper back to this form (the limiter never reads the body). */
 const formAction = resumeFormAction(orderId);
 
 /* The order this page would resume, read as the order page reads it (QA2 N7): an

@@ -635,13 +635,23 @@ function pageCoverageViolations(
 	return problems;
 }
 
-/** Source files under `src` outside `lib/` and `pages/` (components, forms,
+/** Does the lib scan (`.ts`/`.js` under `lib/`) or the page scan (any
+ *  {@link PAGE_FILE} under `pages/`) already read this `src`-relative file? */
+function readByOwningScan(file: string): boolean {
+	return (
+		(file.startsWith("lib/") && ENDPOINT_FILE.test(file)) ||
+		(file.startsWith("pages/") && PAGE_FILE.test(file))
+	);
+}
+
+/** Source files under `src` that neither the lib scan nor the page scan reads (components, forms,
  *  layouts, themes, the top-level modules…, at any depth, #696) whose code,
  *  comments stripped, references a limited plugin route: by constant, literal,
- *  lib helper or exported route table. A `.astro` file there that dispatches
+ *  lib helper or exported route table. That is every file those scans skip:
+ *  the other dirs, and the file types they do not read (a `lib/**\/*.astro`,
+ *  a `pages/**\/*.tsx`). A `.astro` file there that dispatches
  *  during a GET render would hit a limited route with no SITE_ROUTES entry to
- *  count it, so none may; the lib pin and the page scan only reach their own
- *  dirs. Paths are relative to `src`, `/`-separated (sorted). */
+ *  count it, so none may. Paths are relative to `src`, `/`-separated (sorted). */
 function strayDispatchers(
 	src = SRC,
 	lib = path.join(src, "lib"),
@@ -652,10 +662,12 @@ function strayDispatchers(
 		...exportedTableNames(lib, tables),
 	]);
 	return readdirSync(src, { recursive: true, withFileTypes: true })
-		.filter((entry) => entry.isFile() && /\.(ts|mts|tsx|js|mjs|astro)$/.test(entry.name))
+		.filter(
+			(entry) => entry.isFile() && /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|astro)$/.test(entry.name),
+		)
 		.map((entry) => path.relative(src, path.join(entry.parentPath, entry.name)))
 		.map((file) => file.split(path.sep).join("/"))
-		.filter((file) => !file.startsWith("lib/") && !file.startsWith("pages/"))
+		.filter((file) => !readByOwningScan(file))
 		.filter((file) => reference.test(stripComments(readFileSync(path.join(src, file), "utf8"))))
 		.toSorted();
 }
@@ -701,7 +713,9 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 			mkdirSync(path.join(dir, "components", "cart"), { recursive: true });
 			mkdirSync(path.join(dir, "forms"));
 			for (const { file, source } of libFiles(path.join(SRC, "lib"))) {
-				writeFileSync(path.join(lib, file), source);
+				const target = path.join(lib, file);
+				mkdirSync(path.dirname(target), { recursive: true });
+				writeFileSync(target, source);
 			}
 			expect(libDispatchViolations(lib)).toEqual([]);
 			expect(strayDispatchers(dir, lib)).toEqual([]);
@@ -711,7 +725,7 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 			);
 			writeFileSync(
 				path.join(dir, "components", "cart", "Badge.astro"),
-				"---\nawait quickAdd(Astro.locals);\nawait nestedAdd(Astro.locals);\n---\n",
+				"---\nawait nestedAdd(Astro.locals);\n// await quickAdd(Astro.locals);\n---\n",
 			);
 			writeFileSync(
 				path.join(dir, "forms", "Quick.astro"),
@@ -722,6 +736,17 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 				path.join(dir, "forms", "Quiet.astro"),
 				"---\n// STOREFRONT_CART_LINE_ADD_ROUTE\n---\n",
 			);
+			// A file type the lib scan does not read is the stray scan's.
+			mkdirSync(path.join(lib, "x"), { recursive: true });
+			writeFileSync(
+				path.join(lib, "x", "Widget.astro"),
+				"---\nawait nestedAdd(Astro.locals);\n---\n",
+			);
+			mkdirSync(path.join(dir, "pages", "y"), { recursive: true });
+			writeFileSync(
+				path.join(dir, "pages", "y", "Island.tsx"),
+				"export const a = () => dispatchOttaRoute(h, STOREFRONT_CART_LINE_ADD_ROUTE, {});\n",
+			);
 			expect(libDispatchViolations(lib)).toEqual([
 				"deep/deeper/nested.ts: nestedAdd names a limited route; not pinned",
 			]);
@@ -729,6 +754,8 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 			expect(strayDispatchers(dir, lib)).toEqual([
 				"components/cart/Badge.astro",
 				"forms/Quick.astro",
+				"lib/x/Widget.astro",
+				"pages/y/Island.tsx",
 			]);
 		});
 	});
@@ -750,7 +777,9 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 			mkdirSync(lib);
 			mkdirSync(pages);
 			for (const { file, source } of libFiles(path.join(SRC, "lib"))) {
-				writeFileSync(path.join(lib, file), source);
+				const target = path.join(lib, file);
+				mkdirSync(path.dirname(target), { recursive: true });
+				writeFileSync(target, source);
 			}
 			writeFileSync(
 				path.join(lib, "otta-api.ts"),
@@ -890,7 +919,9 @@ export async function quickAdd(handler: never, url: URL) {
 			mkdirSync(lib);
 			mkdirSync(pages);
 			for (const { file, source } of libFiles(path.join(SRC, "lib"))) {
-				writeFileSync(path.join(lib, file), source);
+				const target = path.join(lib, file);
+				mkdirSync(path.dirname(target), { recursive: true });
+				writeFileSync(target, source);
 			}
 			writeFileSync(
 				path.join(lib, "cart-index.ts"),
@@ -908,7 +939,9 @@ export async function quickAdd(handler: never, url: URL) {
 	test("the lib guard flags a new lib file that names a limited route (#669)", () => {
 		withTempDir((lib) => {
 			for (const { file, source } of libFiles(path.join(SRC, "lib"))) {
-				writeFileSync(path.join(lib, file), source);
+				const target = path.join(lib, file);
+				mkdirSync(path.dirname(target), { recursive: true });
+				writeFileSync(target, source);
 			}
 			writeFileSync(
 				path.join(lib, "quick-cart.ts"),
@@ -1392,8 +1425,8 @@ describe("the middleware", () => {
 		const action = resumeFormAction("ord/1");
 		const post = await runMiddleware(context("POST", action, "/checkout/resume"), endpoint());
 		expect(post.status).toBe(429);
-		// Back to the form, not the order page: "Complete payment" from there is a GET of
-		// the same limited route and would 429 again inside the window.
+		// Back to the form, where the shopper retypes the email: no hop through the order
+		// page and no wasted hit on the limited route (the window still applies).
 		expect(await post.text()).toContain(`href="${resumeEmailPath("ord/1")}"`);
 	});
 

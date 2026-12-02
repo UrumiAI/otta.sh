@@ -425,8 +425,10 @@ export function rateLimitedResponse(cls: RateLimitClass, backTo: string | null):
 
 /** Where a site route's 429 "Go back" points: a resume GET goes back to its
  *  order page (the shopper came from its "Complete payment" link), a resume
- *  POST to the email form it came from (going to the order page and clicking
- *  "Complete payment" would be a second hit on the same limited route, #696),
+ *  POST to the email form it came from: that is where the shopper retypes the
+ *  email, so they skip a hop through the order page and a hit on the limited
+ *  route that page's "Complete payment" link would spend (#696; the window
+ *  still applies, the bucket is shared),
  *  else the route's own `backTo`. Only the URL is read, never a body: the email
  *  page's POST names its order in the form action's query for this
  *  (`resumeFormAction`, #669). */
