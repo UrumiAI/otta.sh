@@ -8,14 +8,23 @@
  * fixture with Vite's own build API and `sourcemap: true`, with the one setting
  * that puts absolute paths in `sources` (`sourcemapPathTransform`), and runs the
  * map through `scrubSourceMap` and `scrubSourceMapsInDir`, the functions the
- * `astro:build:done` hook uses on `build.client`.
+ * `astro:build:done` hook uses on `build.client`. The hook wiring itself is
+ * covered by `build-path-leak.test.ts`.
  *
  * The index-map (`sections`) and `webpack://<root>` forms are not what Vite emits
  * today; they are pinned as the documented limits of `scrubSourceMap`: the root
  * is left in place, and the strict check (a plain search of the build for the
  * root) is what would catch them.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -37,7 +46,7 @@ const leaks = (text: string) => text.includes(root);
 
 beforeAll(async () => {
 	// A real path under tmpdir, resolved so a symlinked tmpdir cannot hide the root.
-	root = mkdtempSync(path.join(tmpdir(), "otta-client-map-"));
+	root = realpathSync(mkdtempSync(path.join(tmpdir(), "otta-client-map-")));
 	mkdirSync(path.join(root, "src"));
 	writeFileSync(
 		path.join(root, "src", "main.ts"),

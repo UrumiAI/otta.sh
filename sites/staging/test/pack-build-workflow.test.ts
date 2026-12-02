@@ -19,7 +19,7 @@ const workflowPath = path.resolve(
 
 /** The value of `TEMPLATE_REF` in the workflow's top-level `env:` block. */
 function templateRef(workflow: string): string | undefined {
-	const env = /^env:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n)*)/m.exec(workflow);
+	const env = /^env:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n|#.*\n)*)/m.exec(workflow);
 	const value = /^[ \t]+TEMPLATE_REF:[ \t]*["']?([^"'\s#]*)["']?/m.exec(env?.[1] ?? "");
 	return value?.[1];
 }
@@ -32,9 +32,16 @@ describe("pack-build.yml TEMPLATE_REF (#699)", () => {
 		).toBe("main");
 	});
 
+	test("the template checkout takes its ref from TEMPLATE_REF, so a pin cannot bypass the guard", () => {
+		const workflow = readFileSync(workflowPath, "utf8");
+		const checkout = /repository: UrumiAI\/otta-store-template\n[ \t]+ref: (.*)\n/.exec(workflow);
+		expect(checkout?.[1]?.trim()).toBe("${{ env.TEMPLATE_REF }}");
+	});
+
 	test("the parser reads a pin and ignores a same-named key outside the top-level env", () => {
 		const pinned = "name: x\nenv:\n  # c\n  TEMPLATE_REF: 0123abc\n\njobs:\n  a:\n    env:\n";
 		expect(templateRef(pinned)).toBe("0123abc");
+		expect(templateRef("env:\n# c\n  TEMPLATE_REF: abc\n")).toBe("abc");
 		expect(templateRef('env:\n  TEMPLATE_REF: "main" # why\n')).toBe("main");
 		expect(templateRef("jobs:\n  a:\n    env:\n      TEMPLATE_REF: abc\n")).toBeUndefined();
 	});
