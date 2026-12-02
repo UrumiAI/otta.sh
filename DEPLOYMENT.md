@@ -1303,11 +1303,15 @@ ceiling). There the leg deletes at most 50 carts a cadence, counted in its curso
 since it was last stamped. The leg's share stops a run sooner (about 23 carts at the Paid preset,
 600); that run goes again on the tick's second pass or the next minute, with only what is left of
 the 50. So a backlog drains at most about 4,800 carts a day (96 fifteen-minute cadences of 50),
-roughly 500,000 rows written, idle or under load. In practice 4,200–4,500, because the cadence
-restarts from the run that reaches the cap, not from a fixed clock. The cap is fixed, not scaled to
-the budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
-abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100 days).
-Raising `ABANDONED_CARTS_PER_RUN` is the lever, at about 104 rows written a cart. These figures are derived from the index model, not measured on
+roughly 500,000 rows written, idle or under load. At the Paid preset (600), where a run's share is
+under 50 carts, it is 4,200–4,500 in practice: the cadence restarts from the run that reaches the
+cap, not from a fixed clock. At a budget large enough for one run to reach 50 the cycle is exactly
+15 minutes, so up to 4,800; fewer when most carts are fresh. The cap is fixed, not scaled to the
+budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
+abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100
+days). A code change raising `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a
+setting, and also Free's per-run cap and the overlap overshoot), at about 104 rows written a cart.
+These figures are derived from the index model, not measured on
 D1. Overlapping ticks can pass the day's cap, or a cadence's, by one run (50 carts) per overlapping
 tick.
 

@@ -622,16 +622,46 @@ describe("prune-carts (#39)", () => {
 	});
 
 	test("switching from Paid to Free zeroes a stored cadence count, and the day's count binds instead", async () => {
-		const id = await emptyCart(OLD);
+		const ids: string[] = [];
+		for (let i = 0; i < 3; i++) ids.push(await emptyCart(OLD));
+		// The ceiling refuses the second cart's versioned read, after one is pruned: the
+		// pass is incomplete, so the zeroing is the daily cap's, not a finished pass's.
+		let reads = 0;
+		const ceilingOnSecondCart: StorageAccess = {};
+		for (const [name, collection] of Object.entries(storage)) {
+			ceilingOnSecondCart[name] = new Proxy(collection, {
+				get(target, prop, receiver) {
+					const value: unknown = Reflect.get(target, prop, receiver);
+					if (typeof value !== "function") return value;
+					return (...args: unknown[]) => {
+						if (name === CARTS_COLLECTION && prop === "getVersioned" && ++reads === 2) {
+							throw new SweepQueryCeilingError(30, "prune-carts");
+						}
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				},
+			});
+		}
 		const cursors = await onlyPruneCartsDue();
 		const today = NOW.toISOString().slice(0, 10);
-		// What a Paid store left: a cadence count mid-way, and today's deletes.
+		// What a Paid store left: a spent cadence, and today's deletes. Were the cadence
+		// count to bind on Free, nothing would be pruned.
 		await cursors.write(
 			"prune-carts",
-			JSON.stringify({ day: today, deletedToday: 7, deletedSinceStamp: 30 }),
+			JSON.stringify({
+				day: today,
+				deletedToday: 7,
+				deletedSinceStamp: ABANDONED_CARTS_PER_RUN,
+			}),
 		);
-		expect(pruneLeg(await tick(cursors, { queryBudget: 30 })).count).toBe(1);
-		expect(await carts().get(id)).toBeNull();
+		const summary = await runCommerceSweeps(sweepContext(ceilingOnSecondCart), SWEEP_TASK_NAME, {
+			cursors,
+			emailSender: recordingSender([]),
+			now: NOW,
+			queryBudget: 30,
+		});
+		expect(pruneLeg(summary)).toMatchObject({ ok: true, count: 1, incomplete: true });
+		expect((await Promise.all(ids.map((id) => carts().get(id)))).filter(Boolean)).toHaveLength(2);
 		expect(JSON.parse((await cursors.read("prune-carts"))!)).toMatchObject({
 			day: today,
 			deletedToday: 8,

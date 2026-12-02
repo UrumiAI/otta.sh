@@ -5867,10 +5867,10 @@ interface PruneCartsCursor {
  *  beside the place and never reset by a pass ending or a cursor refused. Also, where
  *  there is no daily cap, the carts deleted since the leg was last stamped, for the
  *  per-cadence cap (`ABANDONED_CARTS_PER_RUN`): back to 0 by a run stamped for its
- *  cap or its pass's end, and always 0 under a daily cap (except while an index build
- *  holds the day, `dailyCap = 0`, which a budget of 50 or less meets: the
- *  `runLimit === 0` branch returns without writing, so a count a Paid budget left
- *  survives the build, and errs low). A FAILED run is stamped
+ *  cap or its pass's end, and always 0 under a daily cap (except whenever a Free run's
+ *  limit is 0: an index build holds the day, `dailyCap = 0`, or the day's cap is already
+ *  spent. The `runLimit === 0` branch then returns without writing, so a count a Paid
+ *  budget left survives, and errs low). A FAILED run is stamped
  *  too (by the runner), but its deletes carry into the next cadence's count: that
  *  cadence deletes fewer, never more. */
 interface PruneCartsDay {
