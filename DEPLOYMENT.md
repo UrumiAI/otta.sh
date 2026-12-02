@@ -1292,9 +1292,12 @@ having lines, or by being checked out). Known residuals, left as follow-ups:
 
 **Draining a backlog writes rows.** Each declared index is an expression index over the whole
 shared `_plugin_storage` table (see "Deploying it builds one index" below), so every row carries an
-entry in each of Otta's 49 indexes, plus the table row, its composite primary key's autoindex and the
+entry in each of Otta's declared indexes, plus the table row, its composite primary key's autoindex and the
 host's own list index: writing or deleting one row is about 52 rows written on D1, and a pruned cart deletes two
-(the cart and its create-key record), about 104 with other plugins' indexes. That is why a Free budget caps the
+(the cart and its create-key record), about 104 with other plugins' indexes. (These row figures, here
+and below, were worked out with 49 indexes. Otta's layout declares **50** (counted by
+`storage-index-sync-cost.test.ts`; unchanged since `0.2.0`); the MCP add-on's audit log adds one more. So a write
+is about 53 rows, and each figure is about 2% low.) That is why a Free budget caps the
 drain at 300 carts a day: about 31,000 rows written, under a third of D1 Free's 100,000 a day, which
 once spent fails every write (add-to-cart and checkout included) until the UTC reset. A store with
 N abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
@@ -1325,9 +1328,12 @@ between its delete and its decrement leaves it one high); it corrects only on a 
 least ten minutes after the first (each run rechecks the coupons it saw drift before walking on),
 that finds the same drift with the counter untouched, and logs each correction by coupon code and
 id. **Deploying it builds one index.** It counts a coupon's redemptions by state, through a new
-`(couponId, state)` index on `coupon_redemptions`. EmDash builds a declared index on the first
-scheduled tick after the deploy, as an expression index over the whole shared `_plugin_storage`
-table. On D1 that writes about one index row per plugin-storage row, every plugin's rows included,
+`(couponId, state)` index on `coupon_redemptions`. EmDash builds a declared index as an expression
+index over the whole shared `_plugin_storage` table, on the first scheduled tick after the deploy
+(since 1.5.0, or the first non-GET Otta request, if sooner), wherever its index sync can finish: on
+Workers Paid and on Postgres. On Workers Free under EmDash 1.5.x it cannot, and the build never
+completes (see "EmDash's index sync cannot finish on Workers Free" below); what follows about
+build cost applies where it does. On D1 that writes about one index row per plugin-storage row, every plugin's rows included,
 and counts against the daily rows-written limit (100,000 on Free); on Postgres the plain `CREATE
 INDEX` holds writes to that table until it finishes. A large store on Workers Free should deploy
 well clear of its daily write ceiling (early in the UTC day, not after a sale), and a large
@@ -1338,7 +1344,8 @@ builds three indexes and starts a backfill.** `reporting-heal` lists the days wh
 lines need building by a new `(productsDirty, date)` index on `reporting_daily`, counts a month's
 unstamped claims by `(appliedAt, date)` on `reporting_applied`, and reads `reporting_monthly` by
 `month`. EmDash builds all three on the first scheduled tick after the deploy, like the coupon
-index above: about three rows written per plugin-storage row, every plugin's rows included. A store
+index above, and like it only where the index sync can finish (not on Workers Free under EmDash
+1.5.x): about three rows written per plugin-storage row, every plugin's rows included. A store
 with 30,000 rows writes about 90,000 on that tick. **Past about 33,000 plugin-storage rows the
 index build alone exceeds D1 Free's 100,000 rows written a day.** Once it does, every write fails
 until 00:00 UTC, and the build does not finish. EmDash retries the build once per new Worker
@@ -1346,37 +1353,62 @@ process, so a store of 100,000 rows can hit the limit several days running. A st
 on Free should move to Workers Paid before this deploy: the hold below covers only the first of
 those days, and from the second the three capped legs run beside the rest of the build. Every
 later plugin-row write then costs three index rows more (about 52 rows in all). **Whatever its
-size, a store on Workers Free cannot finish this build under EmDash 1.5.0**: see the next
+size, a store on Workers Free cannot finish this build under EmDash 1.5.x**: see the next
 paragraph.
 
-**Since EmDash 1.5.0, a release that changes an Otta index needs Workers Paid, and so does a new
-store's first boot.** The first non-GET plugin request of each new Worker isolate checks the
-plugin's storage indexes before it runs (the storefront sends every Otta route as a POST, reads
-included, so this is the first product page, cart, checkout, payment webhook or admin action),
-and so does every scheduled tick until a check succeeds. The check is one D1 query when nothing
-differs. When any declared index is missing or any tracked one is no longer declared, EmDash
-re-syncs **every** collection the plugin declares: one `SELECT` per collection, then a
-`CREATE INDEX IF NOT EXISTS` and an upsert into `_plugin_indexes` per index, existing ones
+**EmDash's index sync cannot finish on Workers Free.** Under EmDash 1.5.x, a release that changes
+an Otta index, a new store's first boot, and possibly the upgrade to 1.5.x itself (below) need
+Workers Paid. The first non-GET plugin request of each new Worker isolate checks the plugin's
+storage indexes before it runs (the storefront sends every Otta route as a POST, reads included,
+so this is the first product page, cart, checkout, payment webhook or admin action), and so does
+every scheduled tick (twice a tick) until a check succeeds. The check is one D1 query, but **only
+when `_plugin_indexes` already tracks every index Otta declares** and none it no longer declares.
+Otherwise EmDash re-syncs **every** collection the plugin declares: one `SELECT` per collection,
+then a `CREATE INDEX IF NOT EXISTS` and an upsert into `_plugin_indexes` per index, existing ones
 included. For Otta's 38 collections and 50 indexes that is **139 D1 queries** (142 with the MCP
 add-on's audit log; 141 for a release that adds one index, 139 for one that drops one), against
-Workers Free's cap of 50 per invocation. On Free the sync is cut off at the 50th query each time
-and starts again from the first collection on the next attempt, so it never finishes: every
-state-changing Otta request of every new isolate answers `503 STORAGE_INDEXES_NOT_READY`
-(product pages without price or add-to-cart, carts that look empty, webhooks Stripe keeps
-retrying), and each tick spends its whole query allowance on the sync before Otta's sweep runs.
-That holds for a store of any size, and also for a **new store**, whose indexes are all missing.
-An upgrade that renames or changes no index (EmDash 1.3.1 to 1.5.0 on Otta's current layout,
-whose names 1.5.0 keeps; `storage-index-names.test.ts`) costs the one query and is unaffected.
-So: before deploying a release whose notes say it changes an Otta index, and before the first
-boot of a new store on an EmDash 1.5.x release, move the account to Workers Paid (1000 queries
-per invocation). How this was measured: `packages/plugin/test/storage-index-sync-cost.test.ts`
-runs the installed EmDash 1.5.0's own `syncDeclaredStorageIndexes` (from its source, with the
-runtime's gate restated and pinned as source text) against a real migrated SQLite database,
-counts every statement it sends, and replays it under a 50-statement cap to show it never
-completes. It was not measured on a real Workers Free account; the cap is Cloudflare's documented
-D1 limit (§5 "The plan this assumes").
+Workers Free's cap of 50 per invocation, which the sync shares with whatever the invocation ran
+before it. On Free the sync is cut off at or before the 50th query each time and starts again from
+the first collection on the next attempt, so it never finishes: every state-changing Otta request
+of every new isolate answers `503 STORAGE_INDEXES_NOT_READY` (product pages without price or
+add-to-cart, carts that look empty, webhooks Stripe keeps retrying), and each tick spends its query
+allowance on the sync before Otta's sweep runs. That holds for a store of any size, and for a
+**new store**, whose indexes are all missing.
 
-**On Workers Free (a budget of 50 or less) the deploy day is held.** The first tick that sees a new
+**An existing Free store may be partly indexed already.** EmDash 1.3.x ran the same full sync,
+under the same cap, once per Worker process at the end of a scheduled tick, after the cron work
+(`syncPluginStorageIndexesOnce`), and it did not block requests: a missing index only made queries
+slower. So on Workers Free it most likely got through only the first few collections each time,
+and `_plugin_indexes` holds fewer than Otta's 50. Its names are the same under 1.5.0 (both name an
+index `idx_plugin_otta_<collection>_<fields>`, and every Otta name fits in 63 characters;
+`storage-index-names.test.ts`), so a store whose `_plugin_indexes` does track all 50 upgrades to
+1.5.x at the one-query cost. One that is short hits the full re-sync on its first request after the
+upgrade, and on Free that never finishes. [`UPGRADING.md`](./UPGRADING.md) ("EmDash 1.3.1 to
+1.5.0", step 2) shows how to count the tracked indexes before upgrading, and what to do if they are
+short.
+
+So: before deploying a release whose notes say it changes an Otta index, before the first boot of
+a new store on an EmDash 1.5.x release, and before upgrading a store whose count is short, move the
+account to Workers Paid (1000 queries per invocation). Once a request has synced the indexes (the
+count reaches 50, or 51 with the MCP add-on), the check is one query again, and the store can go
+back to Free until the next release that changes an index.
+
+How this was measured: `packages/plugin/test/storage-index-sync-cost.test.ts` runs the installed
+EmDash 1.5.0's own `syncDeclaredStorageIndexes` (from its source, with the runtime's gate restated
+and pinned as source text) against a real migrated SQLite database, counts every statement it
+sends, replays it under a 50-statement cap to show it never completes, and starts it from a partly
+indexed database to show the gate then re-syncs everything. The 1.3.x behaviour is read from
+EmDash 1.3.1's source (`src/emdash-runtime.ts`, `src/plugins/storage-indexes.ts`). **None of this
+was measured on a real Workers Free account or store**, and how many indexes a real 1.3.x Free
+store tracks is not known: confirm both (`wrangler tail` on a fresh Free deploy, and the count in
+UPGRADING.md on an existing one) before releasing `0.3.0`. The cap is Cloudflare's documented D1
+limit (§5 "The plan this assumes").
+
+**On Workers Free (a budget of 50 or less) the deploy day is held.** (It was written for an
+index build that finishes. Under EmDash 1.5.x one cannot finish on Workers Free (above), so the
+store should be on Workers Paid for that deploy. The hold follows the sweep's budget setting, not
+the plan: a store that moves to Paid only for the build and keeps the Free preset is still held
+that day, which leaves the day's rows written to the build as intended.) The first tick that sees a new
 index layout records that UTC day in the sweep's tick state (`cron:sweep:cursor:state`). That day
 the three capped legs spend no allowance: the Reports backfill builds no new day, `prune-carts`
 deletes no cart and `product-reconcile` makes no repair, and each waits its cadence.
@@ -1520,8 +1552,8 @@ preset the daily cap below holds it to 200 a day, about five days. "Publish chan
 product at once.
 
 **Rows written, and the daily repair cap.** By the same index model as "Draining a backlog writes
-rows" above, every `_plugin_storage` document write is about 52 rows written (49 declared indexes
-since #572), and a repair's sync is about three document writes (the upsert, the activate, the
+rows" above, every `_plugin_storage` document write is about 52 rows written (49 declared indexes;
+50 in fact, see "Draining a backlog writes rows"), and a repair's sync is about three document writes (the upsert, the activate, the
 variant write) plus its SKU claims — about **156 rows written a product**. At the leg's own pace
 (about 460 repairs a day) a first install over an existing catalogue, where every product has no
 commerce row, would write about 70,000 rows a day for days on end, which beside `prune-carts` and

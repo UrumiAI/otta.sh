@@ -4,15 +4,28 @@
  * export pin it here, so an EmDash patch that changes the rule fails a test
  * instead of silently changing what Otta relies on.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** The installed `emdash` package's root directory. */
+/**
+ * The installed `emdash` package's root directory: the nearest directory at or
+ * above its resolved entry whose `package.json` is named `emdash`, so a change to
+ * where the entry sits inside the package does not point this elsewhere.
+ */
 export function installedEmdashRoot(): string {
 	const entry = createRequire(import.meta.url).resolve("emdash");
-	return path.resolve(path.dirname(entry), "..");
+	for (let dir = path.dirname(entry); ; dir = path.dirname(dir)) {
+		const manifest = path.join(dir, "package.json");
+		if (existsSync(manifest)) {
+			const { name } = JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown };
+			if (name === "emdash") return dir;
+		}
+		if (path.dirname(dir) === dir) {
+			throw new Error(`no package.json named "emdash" at or above ${entry}`);
+		}
+	}
 }
 
 /** One of the installed `emdash` package's source files, as text. */

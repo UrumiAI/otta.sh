@@ -1,7 +1,9 @@
 /**
  * What EmDash 1.5.0's storage-index sync costs in D1 queries for Otta's declared
- * layout, measured, so DEPLOYMENT.md ("Storage index sync on Workers Free") can
- * quote it and a change to the layout or to EmDash's algorithm fails here first.
+ * layout, measured, so DEPLOYMENT.md §5 ("EmDash's index sync cannot finish on
+ * Workers Free", and the paragraph after it) and UPGRADING.md ("EmDash 1.3.1 to
+ * 1.5.0", step 2) can quote it and a change to the layout or to EmDash's algorithm
+ * fails here first.
  *
  * HOW IT IS MEASURED. Since 1.5.0, the first non-GET plugin request of a new
  * isolate (and every scheduled tick until one succeeds) runs the runtime's
@@ -22,9 +24,17 @@
  * 139 queries (142 with the MCP add-on), well past Workers Free's 50 D1 queries
  * per invocation, so on Free it can never finish: each attempt starts again at
  * the first collection. With nothing changed the check is one query.
+ *
+ * A PARTLY INDEXED STORE. EmDash 1.3.1 ran the same per-collection sync (same
+ * statements, same collection order; its create and orphan passes ran side by side
+ * per collection) once per Worker process, at the end of a scheduled tick after
+ * the cron work, and never retried it in that process. On Workers Free that left
+ * `_plugin_indexes` tracking only the first collections' indexes. The last case
+ * reproduces that state by running the sync under a small cap, then shows 1.5.0's
+ * gate re-syncs everything rather than costing one query.
  */
 import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
-import { afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	COMMERCE_STORAGE_COLLECTIONS,
 	MCP_AUDIT_STORAGE_COLLECTIONS,
@@ -177,7 +187,12 @@ const WITH_MCP = () =>
 
 describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", () => {
 	let close: (() => Promise<void>) | undefined;
+	beforeEach(() => {
+		// EmDash logs each capped collection's failure; the assertions say what failed.
+		vi.spyOn(console, "error").mockImplementation(() => undefined);
+	});
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await close?.();
 		close = undefined;
 	});
@@ -266,5 +281,39 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		expect(tracked[0]).toBeGreaterThan(0);
 		expect(tracked[0]).toBeLessThan(50);
 		expect(new Set(tracked).size).toBe(1);
+	});
+
+	test("a store left partly indexed (a capped 1.3.x sync) pays the full re-sync on 1.5.0's first request", async () => {
+		const db = await freshDb();
+		// 1.3.x's once-a-process sync, at the end of a Free tick: what the cron work left
+		// of the invocation's 50 (here 20, the sweep's 30 spent first).
+		const leftover = invocation(db, FREE_D1_QUERIES_PER_INVOCATION - 30);
+		await host.syncDeclaredStorageIndexes(leftover.db, [
+			{ id: OTTA_PLUGIN_ID, storage: COMMERCE() },
+		]);
+		const partly = await trackedIndexes(db);
+		expect(partly).toBeGreaterThan(0);
+		expect(partly).toBeLessThan(50);
+
+		// Under Free's cap the 1.5.0 gate gets a little further, once, and no further after.
+		const tracked: number[] = [];
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			const capped = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+			expect(await firstNonGetRequest(capped.db, COMMERCE())).toBe(false);
+			tracked.push(await trackedIndexes(db));
+		}
+		expect(tracked[0]).toBeLessThan(50);
+		expect(tracked[1]).toBe(tracked[0]);
+
+		// Uncapped (Workers Paid), the same request re-syncs everything, not one query...
+		const paid = invocation(db);
+		expect(await firstNonGetRequest(paid.db, COMMERCE())).toBe(true);
+		expect(paid.sent()).toBe(139);
+		expect(await trackedIndexes(db)).toBe(50);
+
+		// ...after which the check is one query again, so the store can go back to Free.
+		const after = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+		expect(await firstNonGetRequest(after.db, COMMERCE())).toBe(true);
+		expect(after.sent()).toBe(1);
 	});
 });
