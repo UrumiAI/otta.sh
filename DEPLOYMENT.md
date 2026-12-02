@@ -1524,7 +1524,9 @@ scanned page costs what a walked page does (seven queries: the list, two row rea
 write) and writes nothing else. A lap runs at most once per pass interval (24 hours on Free), and
 its place persists across ticks and days; a cursor the CMS no longer accepts restarts it from the
 top. When the lap has nothing left to do the leg is stamped and runs only at its fifteen-minute
-cadence (one kv read, and the checks of the day's last repairs).
+cadence (one kv read, and the checks of the day's last repairs). A tick whose only news is the lap
+listing its next page is not logged: no `cron sweep used …` line and no leg line, unless the lap
+deactivated something or another leg has news.
 
 **The lap's reads.** A capped first install therefore pays **a full pass of reads every day** it is
 capped: about N²/100 + 2N rows read (the rows-read table above), on top of the walk's own few pages.
@@ -1537,6 +1539,14 @@ catalogue in five days; "Publish changes" repairs any one product at once), and 
 says so beside the **Background work per minute** choice while it is at 50 or less. On a capped day
 a lost unpublish is found by the lap in progress or, if the lap has already passed its page, by the
 next one, a pass interval later; on a day the cap does not hold the walk, the walk itself finds it.
+So a withdrawn product is off sale within about a pass interval **plus the time the lap (or the
+walk) takes to reach its page**. At the Free preset's default of 30 queries that time depends on the
+rest of the housekeeping: the leg's start alone is 18 of the 30, so behind another housekeeping
+leg's walk — a long `product-orphans` pass on a large catalogue — it runs only one tick in four
+(it goes first among the housekeeping once passed over for three ticks), and a lap of P pages
+then takes up to about 4·P minutes (about seven hours at 10,000 products) rather than a page or
+two a minute. A backlog in the legs a customer waits on (expiries, emails, cancels) comes first and
+delays it further while it lasts.
 On a day the syncs spent, what the lap finds is deactivated at most **30 a day** (the reserve); any
 more stay nominated at the lap's place and are deactivated the next day, from the new day's
 allowance. On Workers Paid there is no daily cap.
@@ -1617,7 +1627,11 @@ only a share of the tick, never less than one unit of its own work; a leg its sh
 gets a second go on whatever the other legs left. **No leg is starved**: a leg passed over for
 three ticks in a row with work goes to the head of the next tick (right behind
 `cancel-intents`), and one passed over for nine goes ahead of even that, once — on Free a hold
-expiry does not fit behind an intent cancel at all. A tick that did work logs one
+expiry does not fit behind an intent cancel at all. Four housekeeping legs with no deadline
+(`product-orphans`, `prune-carts`, `coupon-recount`, `product-reconcile`) never jump ahead of
+the others; `product-reconcile`, whose start is most of a Free tick, still goes **first among the
+housekeeping** once passed over for three ticks — behind every money leg — so a long
+`product-orphans` walk cannot hold it off. A tick that did work logs one
 line naming what each leg spent:
 
 ```
