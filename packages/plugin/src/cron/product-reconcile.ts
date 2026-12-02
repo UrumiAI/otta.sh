@@ -140,6 +140,16 @@
  * LOST UNPUBLISHES, in `reconcileProductCommerce`), so a withdrawn product is not left
  * on sale behind the first syncs. It reads what a pass reads (about N²/100 + 2N rows)
  * and writes only the cursor document and its deactivations.
+ *
+ * HOW OFTEN IT RUNS. Every tick while a pass or a lap has work — when the tick has
+ * room. Its start floor (the entry and one repair) is most of a Workers Free tick, so
+ * behind another housekeeping leg's walk (a long `product-orphans` pass on a large
+ * catalogue) it would never start; passed over `AGING_TICKS` ticks it runs first among
+ * the housekeeping (`AGED_WITHIN_HOUSEKEEPING` in sweeps.ts, #694), so it runs at least
+ * one tick in four, behind the legs a customer waits on. A lap or a pass of P pages
+ * therefore takes up to about 4·P minutes on a busy Free store, beside its interval.
+ * A run the lap's page gate stops, having repaired nothing, is reported `quiet`: the
+ * lap paging the catalogue is not logged a line a tick.
  */
 import { InProcessCommerceClient } from "../commerce/in-process-commerce-client.js";
 import { ALLOWED_HOSTS } from "../manifest.js";
@@ -705,6 +715,7 @@ export async function reconcileProductCommerce(
 	incomplete?: true;
 	notDue?: true;
 	waitsCadence?: true;
+	quiet?: true;
 	anomalies?: readonly string[];
 }> {
 	let saved = await cursors.read(PRODUCT_RECONCILE_CURSOR);
@@ -771,6 +782,8 @@ export async function reconcileProductCommerce(
 		}
 	};
 	const pageGate = budget.gate(0, RECONCILE_PAGE_QUERIES);
+	/** The run stopped at the lap's page gate: the lap simply has more pages to list. */
+	let lapPaused = false;
 	/** The scan's lap is over (it reached the end, or its cursor died). */
 	const endLap = (): void => {
 		if (state.scanStartedAt !== null) state.lastScanStartedAt = state.scanStartedAt;
@@ -809,7 +822,10 @@ export async function reconcileProductCommerce(
 			state.scan = null;
 			state.scanStartedAt = timing.now.toISOString();
 		}
-		if (!pageGate()) return false;
+		if (!pageGate()) {
+			lapPaused = true;
+			return false;
+		}
 		let page: Awaited<ReturnType<ContentReadAccess["list"]>>;
 		try {
 			page = await content.list(PRODUCTS_COLLECTION, {
@@ -1121,10 +1137,16 @@ export async function reconcileProductCommerce(
 	// the checks left must not wait a cadence.
 	const waits = capped && !budget.stopped && !reachedEnd;
 	if (!reachedEnd && !waits) budget.stopped = true;
+	// A run the lap's page gate stopped, having repaired nothing, is the lap paging the
+	// catalogue a page or two a tick (#694): routine, not worth the tick's summary line —
+	// on a capped Free store that was a line a tick for the whole lap. It still runs
+	// again next tick (and in the second pass), as any run its budget stopped does.
+	const quiet = lapPaused && repaired === 0 && anomalies.length === 0;
 	return {
 		count: repaired,
 		...(reachedEnd ? {} : { incomplete: true as const }),
 		...(waits ? { waitsCadence: true as const } : {}),
+		...(quiet ? { quiet: true as const } : {}),
 		...(anomalies.length > 0 ? { anomalies } : {}),
 	};
 }
