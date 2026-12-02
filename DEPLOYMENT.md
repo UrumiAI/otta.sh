@@ -1307,13 +1307,13 @@ fifteen-minute cadences of 50), roughly 500,000 rows written, idle or under load
 one tick, second pass included, reaches the 50 (an idle store at the Paid preset does) and the
 cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or 16). When
 other legs use the tick and the second pass cannot finish the 50, the cap lands a minute or two
-later and a day drains about 4,200–4,500. The cap is fixed, not scaled to the
-budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
-abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100
-days). A code change raising `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and
-also Free's per-run cap and the overlap overshoot), at about 104 rows written a cart. These figures
-are derived from the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a cadence's, by one run (50 carts) per overlapping
-tick.
+later and a day drains about 4,200–4,500. The cap is fixed, not scaled to the budget: a Paid store
+with N abandoned carts drains them in N / ~4,500 days, and one whose abandoned-cart inflow exceeds
+~4,500 a day never clears (a 500,000-cart backlog takes over 100 days). A code change raising
+`ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also Free's per-run
+cap and the overlap overshoot), at about 104 rows written a cart. These figures are derived from
+the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a cadence's, by
+one run (50 carts) per overlapping tick.
 
 The cap keys off the **Background work per minute** setting, not the plan: 50 or less (every
 budget Workers Free can run) counts as Free. So a Workers Paid store left at 50 or below is capped
