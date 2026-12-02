@@ -244,6 +244,18 @@ orders on the next tick. The Settings copy says so.
        No stored key is rewritten.
    - Over a buyer or network cap, the order is refused `OFFLINE_ORDER_LIMIT`. The buyer copy is
      neutral: it does not say they have orders open.
+   - The merchant is told which cap fired (#700). A per-network cap tripped by a mobile carrier's
+     shared IPv6 /48 refuses honest buyers, and the remedy is to raise that cap, not the other;
+     the neutral copy alone would leave the merchant guessing.
+     - The domain logs each such refusal (`logger.warn`, "the per-network cap fired") with the
+       open counts and the caps, never the buyer's email or the network key, and tells the
+       caller the cap(s) through `CreateOrderDeps.onOfflineCapRefusal`.
+     - The plugin records the last one in plugin kv, `state:codLastCapRefusal` `{ at, caps }`:
+       one small object, overwritten, written fail-soft. The Cash on delivery group in Store
+       settings shows it as "last refused by the cap on unpaid orders per network at <time>".
+       No storage collection and no counter: a timestamp and the cap answer "is a cap turning
+       buyers away, and which", and the log has every refusal for anyone who needs more.
+     - DEPLOYMENT.md §3 says how to read both and how to raise a cap.
    - The caps are soft under a true race: two simultaneous placements may both pass. The per-IP
      write limit bounds that.
 
@@ -386,7 +398,11 @@ per-network count is correct, only unindexed.
 - **After 0.2.0 (#678).** `CreateOrderFailure` and `CheckoutPlaceRouteResult` gain
   `OFFLINE_ORDER_TOO_LARGE`, which 0.2.0 reported as `OFFLINE_ORDER_LIMIT`. An exhaustive
   `switch` or `Record` over either must add it. A site that does not know the value shows its
-  generic error, so an older site still refuses the order, only with less specific copy.
+  generic error, "Something went wrong — please try again shortly." The order is still refused,
+  but that copy invites the buyer to retry the same cart, which is refused every time: it never
+  says to order fewer items. A 0.2.0 site paired with a newer plugin does this, so the site must
+  be upgraded with the plugin (UPGRADING.md). The one-click template pins the two together;
+  only a custom site that upgrades the plugin alone is exposed.
   `OrderStore.countOpenOfflineOrders` keeps its signature; its `byClient` now counts only
   `awaiting_payment` orders, and every adapter must count that way.
 - Follow-ups:

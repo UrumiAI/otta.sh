@@ -66,6 +66,18 @@ setup-link gate (ADR-0042). A site middleware that answers a request itself inst
 `next()` skips both for that request. Call `next()` for every path you do not own, and never
 answer `/_emdash/*` or the cart, checkout and account routes.
 
+## Upgrade the site with the plugin (cash on delivery's item cap)
+
+The release after 0.2.0 refuses a cash-on-delivery order over the item cap with a new reason,
+`OFFLINE_ORDER_TOO_LARGE` (#678), where 0.2.0 said `OFFLINE_ORDER_LIMIT`. The new site asks the
+buyer to order fewer items. A **0.2.0 site** (`@urumi.ai/otta-store`, or a custom site's own copy
+of its error messages) does not know the value and shows its generic error, "Something went
+wrong — please try again shortly." The order is still refused, but the buyer is invited to retry
+a cart that is refused every time. A store from the one-click template upgrades both together
+in one Dependabot pull request. **A site that upgrades `@urumi.ai/otta-plugin` on its own must
+upgrade `@urumi.ai/otta-store` in the same deploy**, or, with its own storefront, map
+`OFFLINE_ORDER_TOO_LARGE` to "order fewer items" copy (ADR-0044, Consequences).
+
 ## Template contract 1
 
 The first contract, `@urumi.ai/otta-store` 0.2.0. A store on it has:

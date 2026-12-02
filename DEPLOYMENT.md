@@ -1174,6 +1174,20 @@ neither counts as revenue, and neither expires at the checkout hold:
   checkout refuses the order and asks the buyer to pay another way. Over the items cap, it asks
   the buyer to order fewer items for cash on delivery. Two orders placed at the same
   instant can both pass; the per-IP write limit bounds that.
+- **Which cap refused a buyer.** The buyer's message is the same for both open-order caps (it
+  never says they have orders open), so the store tells you instead. The **Cash on delivery**
+  group in Store settings shows the last refusal: "Cash on delivery: last refused by the cap on
+  unpaid orders per network at 2026-12-02 10:15 UTC" (or per buyer email, or both), from the
+  plugin kv record `state:codLastCapRefusal`. The worker log has a line for every refusal,
+  `[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired`, with the
+  open counts and the caps (`byBuyer`, `perBuyer`, `byNetwork`, `perNetwork`); in a Cloudflare
+  deployment, find it in the worker's logs (`wrangler tail`, or Workers Logs). Neither records
+  the buyer's email or the network. A per-network refusal on a store that sells to mobile
+  buyers often means a carrier's IPv6 /48: carriers hand each phone its own /64 from a shared
+  /48, so 20 unshipped orders from one carrier refuse its next buyer. If honest buyers are being
+  refused, raise **Most unpaid orders per network** (up to 100) or set it to 0, and save. A
+  per-buyer refusal is one email's own unpaid orders: raise **Most unpaid orders per buyer
+  email** only if your buyers really do keep more open.
 - **Orders list.** A cash-on-delivery order carries a "Cash on delivery" badge, and the Status
   filter's **awaiting payment (COD)** lists the orders still waiting for their cash.
 - **Refunds.** Return the cash yourself, then record it in **Money → Refunds**. That records a
