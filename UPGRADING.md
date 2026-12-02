@@ -177,7 +177,39 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    admin action that isolate serves. If the build fails, that request answers
    `503 STORAGE_INDEXES_NOT_READY` (a product page renders without its price and add-to-cart, the
    cart looks empty) and the next request or cron tick tries again. A shopper can reload; Stripe
-   retries a webhook that got the 503, so no payment is lost.
+   retries a webhook that got the 503, so no payment is lost. The check is one D1 query here,
+   because 1.5.0 keeps the names of every index Otta declares; a later release that changes an
+   Otta index costs far more, and on Workers Free never finishes (DEPLOYMENT.md §5, "Since
+   EmDash 1.5.0, a release that changes an Otta index needs Workers Paid").
+
+### A self-hosted Node/Postgres store
+
+The steps above are for a store on Cloudflare (D1). `otta()` (`@urumi.ai/otta-store`) builds
+only that: it wires D1, R2 and the Cloudflare Worker. A store on Node with Postgres registers
+`@urumi.ai/otta-plugin`'s descriptor in its own `emdash()` config, over EmDash's Postgres adapter
+(`emdash/db/postgres`), and upgrades like this:
+
+1. **Move EmDash and Otta together.** Set `emdash` to exactly `1.5.0`, with every
+   `@emdash-cms/*` package the store installs at `1.5.0` too, in the same change as the
+   `@urumi.ai/*` packages. The new `@urumi.ai/otta-plugin` declares `emdash` `^1.5.0` as a peer,
+   so npm refuses (`ERESOLVE`) an older one. `@emdash-cms/cloudflare` and the `otta()` peer
+   check (which stops a build unless it and `emdash` are both exactly `1.5.0`) belong to the
+   Cloudflare store above; a Node store needs neither.
+2. **Take a `pg_dump` before the first boot on 1.5.0.** D1 Time Travel does not exist on
+   Postgres, so this dump is the only way back:
+   `pg_dump --format=custom --file=before-emdash-1.5.0.dump "$DATABASE_URL"`. Restoring it
+   (`pg_restore --clean --if-exists --dbname="$DATABASE_URL" before-emdash-1.5.0.dump`) discards
+   everything written since, as a Time Travel restore does.
+3. **Run the two checks in step 2 above** against the Postgres database (`psql`; both queries
+   are plain SQL that Postgres runs as written); if either returns rows, follow step 4 first.
+   Then, after `npm run build`, apply the migrations with
+   `npx emdash migrate --status`, `npx emdash migrate` and `npx emdash migrate --check`, as in
+   step 3. The CLI connects through the environment variable the build recorded:
+   `DATABASE_URL`, unless the store's `postgres({ migrationConnectionStringEnv })` names
+   another (`--database-url-env <name>` overrides it). Then start the new version.
+4. **After the first boot**, check as in step 5 above. The index check and any index build run on
+   Postgres too: a plain `CREATE INDEX` holds writes to `_plugin_storage` until it finishes, so
+   start it at a quiet hour.
 
 ### Going back
 

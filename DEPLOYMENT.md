@@ -1342,13 +1342,39 @@ index above: about three rows written per plugin-storage row, every plugin's row
 with 30,000 rows writes about 90,000 on that tick. **Past about 33,000 plugin-storage rows the
 index build alone exceeds D1 Free's 100,000 rows written a day.** Once it does, every write fails
 until 00:00 UTC, and the build does not finish. EmDash retries the build once per new Worker
-process, so a store of 100,000 rows can hit the limit several days running. Since EmDash 1.5.0
-the first state-changing plugin request of a new Worker process (a cart change, a checkout, a
-payment webhook, an admin action) also starts the build if the tick has not, and answers 503
-`STORAGE_INDEXES_NOT_READY` while it fails, so those 503s can last past the first day. A Free
-store that size should move to Workers Paid before this deploy: the hold below covers only the
-first of those days, and from the second the three capped legs run beside the rest of the build.
-Every later plugin-row write then costs three index rows more (about 52 rows in all).
+process, so a store of 100,000 rows can hit the limit several days running. A store that size
+on Free should move to Workers Paid before this deploy: the hold below covers only the first of
+those days, and from the second the three capped legs run beside the rest of the build. Every
+later plugin-row write then costs three index rows more (about 52 rows in all). **Whatever its
+size, a store on Workers Free cannot finish this build under EmDash 1.5.0**: see the next
+paragraph.
+
+**Since EmDash 1.5.0, a release that changes an Otta index needs Workers Paid, and so does a new
+store's first boot.** The first non-GET plugin request of each new Worker isolate checks the
+plugin's storage indexes before it runs (the storefront sends every Otta route as a POST, reads
+included, so this is the first product page, cart, checkout, payment webhook or admin action),
+and so does every scheduled tick until a check succeeds. The check is one D1 query when nothing
+differs. When any declared index is missing or any tracked one is no longer declared, EmDash
+re-syncs **every** collection the plugin declares: one `SELECT` per collection, then a
+`CREATE INDEX IF NOT EXISTS` and an upsert into `_plugin_indexes` per index, existing ones
+included. For Otta's 38 collections and 50 indexes that is **139 D1 queries** (142 with the MCP
+add-on's audit log; 141 for a release that adds one index, 139 for one that drops one), against
+Workers Free's cap of 50 per invocation. On Free the sync is cut off at the 50th query each time
+and starts again from the first collection on the next attempt, so it never finishes: every
+state-changing Otta request of every new isolate answers `503 STORAGE_INDEXES_NOT_READY`
+(product pages without price or add-to-cart, carts that look empty, webhooks Stripe keeps
+retrying), and each tick spends its whole query allowance on the sync before Otta's sweep runs.
+That holds for a store of any size, and also for a **new store**, whose indexes are all missing.
+An upgrade that renames or changes no index (EmDash 1.3.1 to 1.5.0 on Otta's current layout,
+whose names 1.5.0 keeps; `storage-index-names.test.ts`) costs the one query and is unaffected.
+So: before deploying a release whose notes say it changes an Otta index, and before the first
+boot of a new store on an EmDash 1.5.x release, move the account to Workers Paid (1000 queries
+per invocation). How this was measured: `packages/plugin/test/storage-index-sync-cost.test.ts`
+runs the installed EmDash 1.5.0's own `syncDeclaredStorageIndexes` (from its source, with the
+runtime's gate restated and pinned as source text) against a real migrated SQLite database,
+counts every statement it sends, and replays it under a 50-statement cap to show it never
+completes. It was not measured on a real Workers Free account; the cap is Cloudflare's documented
+D1 limit (§5 "The plan this assumes").
 
 **On Workers Free (a budget of 50 or less) the deploy day is held.** The first tick that sees a new
 index layout records that UTC day in the sweep's tick state (`cron:sweep:cursor:state`). That day
