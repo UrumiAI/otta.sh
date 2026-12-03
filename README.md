@@ -23,8 +23,13 @@ Otta plugin — this is what the [quick start](#quick-start-local-2-minutes) bel
 
 The button above copies the public
 [store template](https://github.com/UrumiAI/otta-store-template) into your GitHub account and
-deploys it to your Cloudflare account as one Worker. It works on **Workers Free** (R2 still needs
-a payment method on the Cloudflare account). It creates the D1 database, the two R2 buckets (public
+deploys it to your Cloudflare account as one Worker. On `0.2.0` (EmDash 1.3.1) it works on
+**Workers Free** (R2 still needs a payment method on the Cloudflare account). On a release built on
+EmDash 1.5.x, a new store's first boot needs **Workers Paid**, by our reading of EmDash's source
+and a local measurement not yet confirmed on a real account: EmDash's storage-index sync takes about
+139 D1 queries, past Free's 50 a request, and until it finishes every Otta request answers 503. Once
+it has run, the store can go back to Free ([DEPLOYMENT.md](./DEPLOYMENT.md) §5, "EmDash's index
+sync cannot finish on Workers Free"). It creates the D1 database, the two R2 buckets (public
 media, private downloads), the KV namespace for admin sessions, the image binding, two rate limits
 and an every-minute cron, and asks for one secret, `EMDASH_ENCRYPTION_KEY` (make one with
 `npx emdash secrets generate` and keep a copy: it encrypts the payment keys you save in the admin).

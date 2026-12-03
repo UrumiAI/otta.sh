@@ -2952,7 +2952,11 @@ export function indexLayoutOf(layout: CommerceStorageLayout): string {
  * builds a newly declared index on the first scheduled tick after the deploy (since
  * 1.5.0, or on the first non-GET plugin request of a new isolate, if sooner: every
  * storefront Otta call is a POST, reads included),
- * so a tick that finds a different one stored is on that deploy's day.
+ * so a tick that finds a different one stored is on that deploy's day. That assumes a
+ * build that finishes: under EmDash 1.5.x a full index sync is about 139 D1 queries,
+ * past Workers Free's 50 an invocation, so on Free it never does (DEPLOYMENT.md §5,
+ * "EmDash's index sync cannot finish on Workers Free"; #692). A layout change on Free
+ * then means a store on Workers Paid for the build, not a held day.
  */
 export const INDEX_LAYOUT: string = indexLayoutOf(COMMERCE_STORAGE_COLLECTIONS);
 
@@ -2990,6 +2994,9 @@ export function declaredIndexLayout(
  * Marked on the tick's own state (read every tick already), by the first tick that sees
  * the new layout; a store with no state yet (a fresh install) has no Otta rows to build
  * indexes over (other plugins' rows still count), and is not held.
+ * Follow-up (#692): the hold presumes a build that completes on Free, which EmDash 1.5.x's
+ * index sync cannot (see `INDEX_LAYOUT`). It follows the budget, not the plan, so it still
+ * holds a store that moved to Paid only for the build and kept the Free preset.
  */
 function noteIndexLayout(
 	state: SweepState,
