@@ -1350,12 +1350,14 @@ index above, and like it only where the index sync can finish (not on Workers Fr
 with 30,000 rows writes about 90,000 on that tick. **Past about 33,000 plugin-storage rows the
 index build alone exceeds D1 Free's 100,000 rows written a day.** Once it does, every write fails
 until 00:00 UTC, and the build does not finish. EmDash retries the build once per new Worker
-process, so a store of 100,000 rows can hit the limit several days running. A store that size
-on Free should move to Workers Paid before this deploy: the hold below covers only the first of
-those days, and from the second the three capped legs run beside the rest of the build. Every
-later plugin-row write then costs three index rows more (about 52 rows in all). **Whatever its
-size, a store on Workers Free cannot finish this build under EmDash 1.5.x**: see the next
-paragraph.
+process, so a store of 100,000 rows can hit the limit several days running. The held day below
+is the UTC day of the first tick that sees the layout, not of the build: a deploy just before
+00:00 UTC can have a request start the build's expensive first pass that day and the first tick
+land after midnight, so the held day is the day after it. A store that size on Free should move
+to Workers Paid before this deploy: the hold below covers only one of those days (the held day),
+and on every other day the three capped legs run beside the build. Every later plugin-row write
+then costs three index rows more (about 52 rows in all). **Whatever its size, a store on Workers
+Free cannot finish this build under EmDash 1.5.x**: see the next paragraph.
 
 **EmDash's index sync cannot finish on Workers Free.** Under EmDash 1.5.x, a release that changes
 an Otta index, a new store's first boot, and possibly the upgrade to 1.5.x itself (below) need
