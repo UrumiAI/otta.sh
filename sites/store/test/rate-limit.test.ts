@@ -725,7 +725,7 @@ describe("every write route is limited or explicitly exempt (default-deny)", () 
 			);
 			writeFileSync(
 				path.join(dir, "components", "cart", "Badge.astro"),
-				"---\nawait nestedAdd(Astro.locals);\n// await quickAdd(Astro.locals);\n---\n",
+				"---\nawait nestedAdd(Astro.locals);\n---\n",
 			);
 			writeFileSync(
 				path.join(dir, "forms", "Quick.astro"),
