@@ -698,7 +698,10 @@ export async function scrubBuildPathsInDir(dir: string, root: string): Promise<n
  *    root, so `webpack://<root>/…`, `vite:` and `\0` ids are left as they are;
  *  - a short root that is also a real route (a Docker WORKDIR such as `/app`)
  *    also rewrites matching literals in `sourcesContent` (`"/app/x"` becomes
- *    `"/x"`). That changes only the text devtools shows, never code that runs.
+ *    `"/x"`). That never changes code that runs, only the text devtools shows;
+ *  - for that reason a rewritten `sourcesContent` line is shorter, and the map's
+ *    `mappings` point into that text, so columns on those lines shift (the line
+ *    numbers still match), as they do for a scrubbed chunk (see the Scope list).
  */
 export function scrubSourceMap(text: string, root: string): string {
 	let map: unknown;
