@@ -38,6 +38,11 @@ describe("pack-build.yml TEMPLATE_REF (#699)", () => {
 		expect(checkout?.[1]?.trim()).toBe("${{ env.TEMPLATE_REF }}");
 	});
 
+	test("TEMPLATE_REF is set only once, so a job- or step-level env cannot pin it past the check", () => {
+		const workflow = readFileSync(workflowPath, "utf8");
+		expect(workflow.match(/^[ \t]*TEMPLATE_REF:/gm)).toHaveLength(1);
+	});
+
 	test("the parser reads a pin and ignores a same-named key outside the top-level env", () => {
 		const pinned = "name: x\nenv:\n  # c\n  TEMPLATE_REF: 0123abc\n\njobs:\n  a:\n    env:\n";
 		expect(templateRef(pinned)).toBe("0123abc");
