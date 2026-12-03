@@ -647,6 +647,12 @@ describe("issue #677: a failed send is recorded for Settings, without the recipi
 			["johnsmith unknown", "[address] unknown"],
 			["the mailbox of johnsmith bounced", "the mailbox of [address] bounced"],
 			["no such user here: johnsmith: rejected", "no such user here: [address]: rejected"],
+			// Review of #759: shapes main hid that the first cut of the heuristic kept.
+			["user unknown: johnsmith", "user unknown: [address]"],
+			["recipient address rejected johnsmith", "recipient address rejected [address]"],
+			["invalid recipients: johnsmith", "invalid recipients: [address]"],
+			["550-5.1.1 johnsmith", "550-5.1.1 [address]"],
+			["\r\n\r\n  johnsmith unavailable", "[address] unavailable"],
 		];
 		for (const [message, expected] of cases) {
 			expect(sendFailureReason(new Error(message), to), message).toBe(expected);

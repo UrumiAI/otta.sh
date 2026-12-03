@@ -350,11 +350,16 @@ function namesRecipient(text: string, recipient: string, domain: string): boolea
 
 /** Words that name a mailbox right before it: "user johnsmith", "RCPT TO:
  *  <johnsmith>", "mailbox=johnsmith". */
-const MAILBOX_WORD = String.raw`\b(?:user(?:name)?|mailbox|recipient|rcpt|to|address(?:ee)?|account)\s{0,3}[:=]?\s{0,3}`;
+const MAILBOX_WORD = String.raw`\b(?:user(?:name)?s?|mailbox(?:es)?|recipients?|rcpt|to|address(?:ees?|es)?|accounts?)\s{0,3}[:=]?\s{0,3}`;
 /** Words that say a mailbox failed, right after it: "johnsmith unknown". */
 const MAILBOX_FAILURE = String.raw`\s{1,3}(?:unknown|not\s+found|(?:does\s+not|doesn't|doesn’t)\s+exist|is\s+full|full|rejected|disabled|inactive|bounced)\b`;
-/** The start of the reason, or an SMTP status ("550", "550 5.1.1"). */
-const REASON_START = String.raw`(?:^|\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})?)\s{0,3}`;
+/** Words that say a mailbox failed, right before it: "user unknown: johnsmith",
+ *  "recipient address rejected johnsmith". */
+const FAILURE_THEN_MAILBOX = String.raw`\b(?:unknown|not\s+found|(?:does\s+not|doesn't|doesn’t)\s+exist|rejected|invalid|disabled|inactive|bounced)\s{0,3}[:=]?\s{0,3}`;
+/** The start of the reason (after any leading whitespace, which is collapsed only
+ *  later), or an SMTP status ("550", "550 5.1.1", "550-5.1.1"). A "550-johnsmith"
+ *  stays: `-` is a local-part character, so the name is not a whole token there. */
+const REASON_START = String.raw`(?:^\s*|\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})?)\s{0,3}`;
 
 /** The recipient's local part (#677, #693). The baseline is to redact it; the
  *  one relaxation is an ordinary word in a reason that does not refer to the
@@ -373,8 +378,8 @@ const REASON_START = String.raw`(?:^|\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})
  *  - and a plain one of 6+ is redacted, as a whole token, wherever it is used
  *    as a mailbox: touching an `@`; right after `<` or a quote, or right before
  *    `>`, a quote or `'s`; before a `:` ("johnsmith: no such user"); after a
- *    mailbox word ({@link MAILBOX_WORD}); before a failure word
- *    ({@link MAILBOX_FAILURE}); at the start of the reason or after an SMTP
+ *    mailbox word ({@link MAILBOX_WORD}); before or after a failure word
+ *    ({@link MAILBOX_FAILURE}, {@link FAILURE_THEN_MAILBOX}); at the start of the reason or after an SMTP
  *    status; or after `for` unless it ends the reason ("quota for JOHNSMITH
  *    exceeded" is redacted, "daily quota exceeded for account" keeps its
  *    word). Elsewhere it is kept. */
@@ -387,7 +392,7 @@ function redactLocalPart(text: string, local: string, named: boolean): string {
 	}
 	const whole = `(?<![${LOCAL_PART_CHAR}])${escaped}(?![${LOCAL_PART_CHAR}])`;
 	if (!plain) return text.replace(new RegExp(whole, "gi"), "[address]");
-	const before = ["@\\s{0,3}", "[<\"'‘“]\\s{0,3}", MAILBOX_WORD, REASON_START]
+	const before = ["@\\s{0,3}", "[<\"'‘“]\\s{0,3}", MAILBOX_WORD, FAILURE_THEN_MAILBOX, REASON_START]
 		.map((b) => `(?<=${b})${whole}`)
 		.join("|");
 	const after = ["[\"']?\\s{0,3}@", "\\s{0,3}[>\"'’”]", "\\s{0,3}:", MAILBOX_FAILURE]
