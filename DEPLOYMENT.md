@@ -1300,14 +1300,14 @@ once spent fails every write (add-to-cart and checkout included) until the UTC r
 N abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
 budget above 50) there is no daily cap (D1 bills rows written per million and has no daily
 ceiling). There the leg deletes at most 50 carts a cadence, counted in its cursor across every run
-since it was last stamped. The leg's share stops a run sooner (a few dozen carts at the Paid preset,
+since it was last stamped. The leg's share stops a run sooner (about two dozen carts at the Paid preset,
 600); that run goes again in the same tick's second pass, on what the tick has left, or the next
 minute, with only what is left of the 50. So a backlog drains at most about 4,800 carts a day (96
 fifteen-minute cadences of 50), roughly 500,000 rows written, idle or under load. That holds when
 one tick, second pass included, reaches the 50 (an idle store at the Paid preset does) and the
 cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or 16). When
 other legs use the tick and the second pass cannot finish the 50, the cap lands a minute or two
-later and a day drains about 4,200–4,500. The cap is fixed, not scaled to the budget: a Paid store
+later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the budget: a Paid store
 with N abandoned carts drains them in N / ~4,500 days, and one whose abandoned-cart inflow exceeds
 ~4,500 a day never clears (a 500,000-cart backlog takes over 100 days). A code change raising
 `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also Free's per-run
