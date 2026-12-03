@@ -221,7 +221,11 @@ export class CtxEmailSender implements EmailSender {
 		// budget counts it with this send; fail-soft, so nothing is left to reject.
 		// A timestamp, not a log: once per change of outcome. After a recorded
 		// failure a delivery is recorded again, so Settings stops showing the
-		// failure (issue #677).
+		// failure (issue #677). Known limit (#693): a sender that has already
+		// recorded "sent" does not clear ANOTHER sender's later failure. No
+		// sender lives long (one cron tick, one request), so the line clears at
+		// the next delivery by a new sender, normally within a minute while mail
+		// flows; looking again per send would cost a kv read per email.
 		if (this.#recorded !== "sent") {
 			this.#recorded = "sent";
 			void this.#onSent?.().catch(() => undefined);
@@ -264,9 +268,11 @@ const SEND_FAILURE_INPUT_MAX = 1024;
  *  blame nobody. */
 export const SEND_TIMEOUT_REASON = "timed out (may have been delivered)";
 
-/** The value after a credential-like word: `key=…`, `Authorization: …`. */
+/** The value after a credential-like word: `key=…`, `Authorization: …`. The
+ *  `auth` family is spelled out (`auth`, `authorization`, `authentication`,
+ *  `auth_…`, `x-auth`), so "author:" and "authority=" are left alone (#693). */
 const SECRET_AFTER_NAME =
-	/\b((?:[a-z_-]{0,20}(?:key|token|secret|signature|password|passwd|pwd))|auth[a-z_-]{0,20})(\s{0,3}[:=]\s{0,3})["']?[^\s"',;&]{1,256}/gi;
+	/\b((?:[a-z_-]{0,20}(?:key|token|secret|signature|password|passwd|pwd))|o?auth(?!or(?:s|ity|ities|ised|ized|ed|ship)?\b)[a-z_-]{0,20})(\s{0,3}[:=]\s{0,3})["']?[^\s"',;&]{1,256}/gi;
 /** The credential after an HTTP auth scheme: `Bearer …`, `Basic …`. */
 const SECRET_AFTER_SCHEME = /\b(bearer|basic)\s{1,3}[^\s"',;&]{1,256}/gi;
 /** A URL with a scheme. */
@@ -303,11 +309,14 @@ const SPELLED_AT =
 
 /** Every common spelling of `@` a provider or mail header may use. The ones
  *  that are also ordinary text (`=40`, `%40`, `(at)`) only between address-like
- *  text, so "limit=400" and "failed (at) 10:00" stay as they are. */
+ *  text, so "limit=400" and "failed (at) 10:00" stay as they are. Fullwidth and
+ *  ideographic full stops (`．`, `。`, `｡`) become `.`, so a domain written with
+ *  them is still a domain. */
 function normalizeAt(text: string): string {
 	return text
 		.replace(ENCODED_WORD, " $1 ")
 		.replace(/&#0*64;|&#x0*40;|&commat;|[\uFF20\uFE6B]/gi, "@")
+		.replace(/[\uFF0E\u3002\uFF61]/g, ".")
 		.replace(ENCODED_AT, "@")
 		.replace(SPELLED_AT, "@");
 }
@@ -315,17 +324,82 @@ function normalizeAt(text: string): string {
 /** Characters that may sit inside an address's local part. */
 const LOCAL_PART_CHAR = "A-Za-z0-9._%+-";
 
-/** The recipient's local part as a whole token, when it looks like an
- *  identifier rather than a word (a `.`, `_`, `+`, `-` or digit, or 6+
- *  characters): `jane.doe` is redacted, but `not`, `info` or `user` never turn
- *  "domain not verified" into nonsense (#677 review). */
-function redactLocalPart(text: string, local: string): string {
-	if (!/[._+\-0-9]/.test(local) && local.length < 6) return text;
+/** Whether `text` names the recipient: the address itself (any case), or its
+ *  domain (a trailing `.` and IP-literal `[ ]` dropped) or a parent of it down
+ *  to two labels (`mail.example.com`, `example.com`) standing as a domain of its
+ *  own, anywhere in the text — `x.com` is in `mx.x.com` but not in `box.com`.
+ *  Run BEFORE the address is replaced, so a reason that quotes the address
+ *  still counts as naming it (#693 review). Erring towards "named" only redacts
+ *  more: a parent such as `co.uk` names every `….co.uk` recipient. */
+function namesRecipient(text: string, recipient: string, domain: string): boolean {
+	if (text.toLowerCase().includes(recipient.toLowerCase())) return true;
+	const labels = domain
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "")
+		.replace(/\.+$/, "")
+		.split(".");
+	const last = Math.max(0, labels.length - 2);
+	for (let i = 0; i <= last; i++) {
+		const suffix = labels.slice(i).join(".");
+		if (suffix === "") continue;
+		const escaped = suffix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		if (new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`, "i").test(text)) return true;
+	}
+	return false;
+}
+
+/** Words that name a mailbox right before it: "user johnsmith", "RCPT TO:
+ *  <johnsmith>", "mailbox=johnsmith". */
+const MAILBOX_WORD = String.raw`\b(?:user(?:name)?s?|mailbox(?:es)?|recipients?|rcpt|to|address(?:ees?|es)?|accounts?)\s{0,3}[:=]?\s{0,3}`;
+/** Words that say a mailbox failed, right after it: "johnsmith unknown". */
+const MAILBOX_FAILURE = String.raw`\s{1,3}(?:unknown|not\s+found|(?:does\s+not|doesn't|doesn’t)\s+exist|is\s+full|full|rejected|disabled|inactive|bounced)\b`;
+/** Words that say a mailbox failed, right before it: "user unknown: johnsmith",
+ *  "recipient address rejected johnsmith". */
+const FAILURE_THEN_MAILBOX = String.raw`\b(?:unknown|not\s+found|(?:does\s+not|doesn't|doesn’t)\s+exist|rejected|invalid|disabled|inactive|bounced)\s{0,3}[:=]?\s{0,3}`;
+/** The start of the reason (after any leading whitespace, which is collapsed only
+ *  later), or an SMTP status ("550", "550 5.1.1", "550-5.1.1"). A "550-johnsmith"
+ *  stays: `-` is a local-part character, so the name is not a whole token there. */
+const REASON_START = String.raw`(?:^\s*|\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})?)\s{0,3}`;
+
+/** The recipient's local part (#677, #693). The baseline is to redact it; the
+ *  one relaxation is an ordinary word in a reason that does not refer to the
+ *  recipient at all ("daily quota exceeded for account"):
+ *  - a plain one (ASCII letters only) shorter than 6 (`not`, `info`, `user`) is
+ *    never redacted here, so it cannot turn "domain not verified" into
+ *    nonsense;
+ *  - any other, when the reason NAMES the recipient ({@link namesRecipient}),
+ *    is redacted wherever it stands as a word (bounded by anything but a
+ *    letter or digit): `johnsmith` in "mailbox johnsmith full
+ *    (johnsmith@gmail.com)", and in `johnsmith+tag`, `"johnsmith"`,
+ *    `johnsmith's`;
+ *  - otherwise one that is not plain (a `.`, `_`, `+`, `-`, digit or non-ASCII
+ *    letter; `jane.doe`, `jöhnsmith`) is redacted wherever it stands as a whole
+ *    token;
+ *  - and a plain one of 6+ is redacted, as a whole token, wherever it is used
+ *    as a mailbox: touching an `@`; right after `<` or a quote, or right before
+ *    `>`, a quote or `'s`; before a `:` ("johnsmith: no such user"); after a
+ *    mailbox word ({@link MAILBOX_WORD}); before or after a failure word
+ *    ({@link MAILBOX_FAILURE}, {@link FAILURE_THEN_MAILBOX}); at the start of the reason or after an SMTP
+ *    status; or after `for` unless it ends the reason ("quota for JOHNSMITH
+ *    exceeded" is redacted, "daily quota exceeded for account" keeps its
+ *    word). Elsewhere it is kept. */
+function redactLocalPart(text: string, local: string, named: boolean): string {
+	const plain = /^[A-Za-z]+$/.test(local);
+	if (plain && local.length < 6) return text;
 	const escaped = local.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return text.replace(
-		new RegExp(`(?<![${LOCAL_PART_CHAR}])${escaped}(?![${LOCAL_PART_CHAR}])`, "gi"),
-		"[address]",
-	);
+	if (named) {
+		return text.replace(new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, "gi"), "[address]");
+	}
+	const whole = `(?<![${LOCAL_PART_CHAR}])${escaped}(?![${LOCAL_PART_CHAR}])`;
+	if (!plain) return text.replace(new RegExp(whole, "gi"), "[address]");
+	const before = ["@\\s{0,3}", "[<\"'‘“]\\s{0,3}", MAILBOX_WORD, FAILURE_THEN_MAILBOX, REASON_START]
+		.map((b) => `(?<=${b})${whole}`)
+		.join("|");
+	const after = ["[\"']?\\s{0,3}@", "\\s{0,3}[>\"'’”]", "\\s{0,3}:", MAILBOX_FAILURE]
+		.map((a) => `${whole}(?=${a})`)
+		.join("|");
+	const afterFor = `(?<=\\bfor\\s{1,3})${whole}(?![\\s.!]*$)`;
+	return text.replace(new RegExp(`${before}|${after}|${afterFor}`, "gi"), "[address]");
 }
 
 /** `needle` replaced in `text` regardless of case, as a literal. */
@@ -358,8 +432,12 @@ function messageOf(err: unknown): string {
  *    `(at)` between address-like text) becomes `@`, and a whole RFC 2047
  *    encoded word is unwrapped;
  *  - the recipient (any case) becomes `[address]`, and so does its local part
- *    as a whole token when it looks like an identifier; so does anything
- *    address-shaped, a quoted local part included;
+ *    of 3+ characters that is not a plain word under 6 letters
+ *    ({@link redactLocalPart}, #693): as a word anywhere when the reason names
+ *    the recipient (the address, or its domain or a parent domain, judged
+ *    before the address is replaced); otherwise as a whole token anywhere when
+ *    it is not plain ASCII letters, and, when it is, wherever it is used as a
+ *    mailbox; so does anything address-shaped, a quoted local part included;
  *  - the value after a credential word (`key=`, `Authorization:`, `Bearer`)
  *    becomes `[redacted]`, URLs with or without a scheme become `[url]`, and
  *    token-like runs ({@link isSecretRun}: 16+ with a digit, or 32+ that is not
@@ -384,10 +462,12 @@ export function sendFailureReason(err: unknown, to: string): string {
 	}).join("");
 	reason = normalizeAt(reason);
 	const recipient = to.slice(0, 320);
-	reason = replaceLiteral(reason, recipient, "[address]");
 	const at = recipient.lastIndexOf("@");
 	const local = at > 0 ? recipient.slice(0, at) : "";
-	if (local.length >= 3) reason = redactLocalPart(reason, local);
+	// Decided on the text as the provider wrote it, before the address goes.
+	const named = local.length >= 3 && namesRecipient(reason, recipient, recipient.slice(at + 1));
+	reason = replaceLiteral(reason, recipient, "[address]");
+	if (local.length >= 3) reason = redactLocalPart(reason, local, named);
 	reason = reason
 		.replace(SECRET_AFTER_SCHEME, "$1 [redacted]")
 		.replace(SECRET_AFTER_NAME, "$1$2[redacted]")

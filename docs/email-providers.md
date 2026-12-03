@@ -131,13 +131,34 @@ are write-only in the admin and are never echoed back.
    Under it, **"last send failed"** shows when the provider last failed an order email and
    why, in a few words with no recipient address. It shows while no send has gone through
    since, under "email set" or "email TBC". A provider that worked once and then fails (a
-   daily quota, a sender domain no longer active) shows it under "email set". A failed
-   sign-in email is not shown: it spends no order-email attempt. A timeout shows as "timed
-   out (may have been delivered)". The line clearing does **not** mean the emails that failed
-   were sent: an email parked `failed` after its five attempts stays parked, and there is no
-   re-queue action yet (a follow-up). Long codes in the reason (hex request ids, keys,
-   numbers of 16+ digits) show as `[redacted]`; to ask the provider's support about one,
-   quote the failure time instead.
+   daily quota, a sender domain no longer active) shows it under "email set". A failed sign-in
+   email is not shown: it spends no order-email attempt. A timeout shows as "timed out (may
+   have been delivered)". A sender that has already recorded a delivery within one cron tick
+   or request does not clear another sender's later failure, so after a failure the line
+   clears at the next delivery by a new sender (the next tick or request that sends), normally
+   within a minute while mail flows. The line clearing does **not** mean the emails that
+   failed were sent: an email parked `failed` after its five attempts stays parked, and there
+   is no re-queue action yet (a follow-up). The recipient's address is always hidden. Its part
+   before the `@` is hidden too, unless it is under three characters or a plain word of three
+   to five ASCII letters (`info`, `user`):
+   - when the reason names the recipient anywhere (the address itself, or its domain or a
+     parent of it with two or more labels such as `example.com`, in any case, as a domain of
+     its own: `box.com` does not name `x.com`), wherever it appears as a word. A parent
+     domain on a country code (`co.uk`) names every recipient under it; that over-redaction
+     is accepted;
+   - otherwise, when it has a digit, a non-ASCII letter or one of `. _ + -`, wherever it
+     appears as a whole token;
+   - otherwise (six or more plain letters), as a whole token wherever it is used as a
+     mailbox: next to an `@`; right after `<` or a quote, or right before `>`, a quote or
+     `'s`; before a `:`; after a
+     mailbox word (user, mailbox, recipient, rcpt, to, address, account); before a failure
+     word (unknown, not found, does not exist, full, rejected, disabled, inactive, bounced);
+     at the start of the reason or after an SMTP status such as `550 5.1.1`; or after `for`
+     unless it ends the reason. So "account" in "daily quota exceeded for account" is kept. A
+     domain spelled out in words ("gmail dot com") does not count as naming the recipient.
+
+   Long codes in the reason (hex request ids, keys, numbers of 16+ digits) show as
+   `[redacted]`; to ask the provider's support about one, quote the failure time instead.
 
    Email API keys that older otta builds stored are **not** deleted automatically; remove them
    by hand ([`DEPLOYMENT.md`](../DEPLOYMENT.md), "Leftover email and x402 keys").
