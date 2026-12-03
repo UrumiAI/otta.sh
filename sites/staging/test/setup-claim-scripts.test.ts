@@ -242,7 +242,7 @@ describe("the claim cookie a script sends", () => {
 		test("a store whose setup is finished is never sent to the setup bypass", async () => {
 			const fetchMock = vi.fn(async () => signedIn());
 			vi.stubGlobal("fetch", fetchMock);
-			await cmsAuthHeaders(LOCAL, { devVarsPath: devVars });
+			await seedAuthHeaders(LOCAL, { devVarsPath: devVars });
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 
