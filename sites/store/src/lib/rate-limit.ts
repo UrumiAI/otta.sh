@@ -71,7 +71,12 @@ import {
 	COD_ATTEST_HEADER,
 	COD_ATTEST_VALUE,
 } from "@urumi.ai/otta-plugin";
-import { orderPathFor, resumeGetReachesPlugin, resumeOrderParam } from "./checkout-resume.js";
+import {
+	orderPathFor,
+	resumeEmailPath,
+	resumeGetReachesPlugin,
+	resumeOrderParam,
+} from "./checkout-resume.js";
 import { PRIVATE_NO_STORE } from "./no-store.js";
 import { SAFE_METHODS } from "./origin-guard.js";
 
@@ -418,14 +423,21 @@ export function rateLimitedResponse(cls: RateLimitClass, backTo: string | null):
 	});
 }
 
-/** Where a site route's 429 "Go back" points: a resume goes back to its order
- *  page (the shopper came from there), else the route's own `backTo`. Only the
- *  URL is read, never a body: the email page's POST names its order in the
- *  form action's query for this (`resumeFormAction`, #669). */
-function siteBackTo(routePattern: string, url: URL): string {
+/** Where a site route's 429 "Go back" points: a resume GET goes back to its
+ *  order page (the shopper came from its "Complete payment" link), a resume
+ *  POST to the email form it came from: that is where the shopper retypes the
+ *  email, so they skip a hop through the order page and a hit on the limited
+ *  route that page's "Complete payment" link would spend (#696; the window
+ *  still applies, the bucket is shared),
+ *  else the route's own `backTo`. Only the URL is read, never a body: the email
+ *  page's POST names its order in the form action's query for this
+ *  (`resumeFormAction`, #669). */
+function siteBackTo(routePattern: string, url: URL, method: string): string {
 	if (routePattern === RESUME_ROUTE) {
 		const order = resumeOrderParam(url);
-		if (order !== "") return orderPathFor(order);
+		if (order !== "") {
+			return SAFE_METHODS.has(method.toUpperCase()) ? orderPathFor(order) : resumeEmailPath(order);
+		}
 	}
 	return SITE_ROUTES.get(routePattern)?.backTo ?? "/";
 }
@@ -464,6 +476,6 @@ export async function enforceRateLimit(
 	}
 	return rateLimitedResponse(
 		cls,
-		pluginRouteOf(url) === null ? siteBackTo(routePattern, url) : null,
+		pluginRouteOf(url) === null ? siteBackTo(routePattern, url, request.method) : null,
 	);
 }
