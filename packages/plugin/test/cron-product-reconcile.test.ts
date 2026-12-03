@@ -60,11 +60,19 @@ import {
 	reconcileRepairsDailyCap,
 } from "../src/cron/product-reconcile.js";
 import {
+	AGED_WITHIN_HOUSEKEEPING,
+	AGING_TICKS,
 	CONTENT_LIST_QUERIES,
 	CONTENT_MISS_QUERIES,
 	CONTENT_READ_QUERIES,
+	HOUSEKEEPING_FROM,
+	LEG_PRIORITY,
 	LEG_QUERY_COSTS,
 	MAINTENANCE_LEG_INTERVAL_MS,
+	STARVING_TICKS,
+	starvingLeg,
+	tickOrder,
+	UNPROMOTED_LEGS,
 } from "../src/cron/sweeps.js";
 import { SweepQueryCeilingError } from "../src/cron/tick-budget.js";
 import { deriveSaveIdempotencyKey } from "../src/sync/derive-idempotency-key.js";
@@ -1219,6 +1227,52 @@ function first(i: number): string {
 	return `f${String(i).padStart(3, "0")}`;
 }
 
+describe("scheduling (#694): aged to the head of the housekeeping, never ahead of a leg a customer waits on", () => {
+	const housekeeping = LEG_PRIORITY.slice(LEG_PRIORITY.indexOf(HOUSEKEEPING_FROM));
+	const ahead = LEG_PRIORITY.slice(0, LEG_PRIORITY.indexOf(HOUSEKEEPING_FROM));
+
+	test("the housekeeping starts after the money legs and the COD auto-cancel", () => {
+		expect(ahead).toEqual([
+			"cancel-intents",
+			"expire-orders",
+			"order-emails",
+			"hold-intents",
+			"expire-holds",
+			"late-refunds",
+			"cod-auto-cancel",
+		]);
+		expect(UNPROMOTED_LEGS).toContain("product-reconcile");
+		expect(AGED_WITHIN_HOUSEKEEPING).toEqual(["product-reconcile"]);
+	});
+
+	test("waiting fewer than AGING_TICKS, it keeps its place, last of all", () => {
+		expect(tickOrder({ "product-reconcile": AGING_TICKS - 1 }).at(-1)).toBe("product-reconcile");
+	});
+
+	test("passed over AGING_TICKS ticks, it runs first among the housekeeping, behind every other leg", () => {
+		for (const waited of [AGING_TICKS, STARVING_TICKS * 10]) {
+			const order = tickOrder({ "product-reconcile": waited });
+			expect(order).toEqual([
+				...ahead,
+				"product-reconcile",
+				...housekeeping.filter((x) => x !== "product-reconcile"),
+			]);
+			// And never ahead of the intent cancels, however long it waited.
+			expect(starvingLeg({ "product-reconcile": waited })).toBeUndefined();
+		}
+	});
+
+	test("a leg aged to the head of the tick stays there; the reconcile goes behind the money legs", () => {
+		const order = tickOrder({ "product-reconcile": STARVING_TICKS, "coupon-orphans": AGING_TICKS });
+		expect(order[0]).toBe("coupon-orphans");
+		const at = order.indexOf("product-reconcile");
+		for (const name of ahead) expect(order.indexOf(name), name).toBeLessThan(at);
+		// Ahead of the housekeeping legs that did not age, product-orphans among them.
+		expect(at).toBeLessThan(order.indexOf("product-orphans"));
+		expect(at).toBeLessThan(order.indexOf(HOUSEKEEPING_FROM));
+	});
+});
+
 describe("the daily repair cap: on Workers Free a first-install heal cannot spend D1 Free's rows written", () => {
 	/** The leg's kv document, as the suite reads it back. */
 	interface Stored {
@@ -1558,43 +1612,181 @@ describe("the daily repair cap: on Workers Free a first-install heal cannot spen
 		expect(errors).toEqual([]);
 	});
 
-	test("the reserve is the deactivations' alone: on a day the syncs spent, exactly 30 lost unpublishes are deactivated, and the 31st waits", async () => {
+	test("at the Free preset's default 30, a lap with deactivations pending is not starved by a busy product-orphans walk (#694)", async () => {
 		const cms = new Cms();
-		const ids = Array.from({ length: 31 }, (_, i) => `u${String(i).padStart(2, "0")}`);
-		for (const [i, id] of ids.entries()) {
-			await syncedRow(id, `Product ${id}`, T1);
-			cms.put({
-				id,
-				title: `Product ${id}`,
-				status: "draft",
-				updatedAt: T2,
-				createdAt: new Date(Date.parse(T3) - i * 1000).toISOString(),
-			});
+		const base = Date.parse(T1);
+		// A catalogue large enough that `product-orphans` (ahead of this leg, and costing
+		// more than the 30-query tick leaves it) walks its rows on every tick of the run.
+		// Each row its own `createdAt`, so the orphan walk moves.
+		for (let i = 0; i < 300; i++) {
+			const id = `s${String(i).padStart(3, "0")}`;
+			const at = new Date(base + i * 1000).toISOString();
+			await syncedRow(id, `Steady ${String(i)}`, at);
+			cms.put({ id, title: `Steady ${String(i)}`, updatedAt: at, createdAt: at });
+		}
+		// The newest products lost their first publish: the walk nominated them on its
+		// first page, and holds there with today's syncs spent.
+		const firstSyncs = ["f0", "f1"];
+		for (const [i, id] of firstSyncs.entries()) {
+			const at = new Date(base + 500_000 + i * 1000).toISOString();
+			cms.put({ id, title: `First ${id}`, updatedAt: T2, createdAt: at });
+		}
+		// Lost unpublishes, spread over the catalogue: their rows active, their documents
+		// drafts. One is already nominated by the lap; the others are on pages it has yet
+		// to list (the second, third and last).
+		const gone = ["u0", "u1", "u2", "u3"];
+		const goneAt = [400_000, 150_000, 50_000, -1000];
+		for (const [i, id] of gone.entries()) {
+			const at = new Date(base + (goneAt[i] ?? 0)).toISOString();
+			await syncedRow(id, `Withdrawn ${id}`, at);
+			cms.put({ id, title: `Withdrawn ${id}`, status: "draft", updatedAt: T2, createdAt: at });
 		}
 		const cursors = memoryCursors();
-		// Today's 600 units are spent, all of them by syncs.
+		// The day's syncs are spent, so the walk is held on its first page; a lap is in
+		// progress with u0 nominated for its deactivation.
 		await cursors.write(
 			PRODUCT_RECONCILE_CURSOR,
 			JSON.stringify({
+				cursor: null,
+				next: "100",
+				pending: [{ id: "f0" }, { id: "f1" }, { id: "u0", deactivate: true }],
+				interrupted: {},
+				passStartedAt: new Date(NOW.getTime() - 3_600_000).toISOString(),
+				day: TODAY,
+				repairsToday: RECONCILE_REPAIRS_PER_DAY_FREE,
+				unitsToday: RECONCILE_REPAIRS_PER_DAY_FREE * RECONCILE_DEACTIVATIONS_PER_REPAIR,
+				scan: null,
+				scanStartedAt: new Date(NOW.getTime() - 60_000).toISOString(),
+				lastScanStartedAt: null,
+			}),
+		);
+		let orphanWalks = 0;
+		let orphanPasses = 0;
+		let reconcileRuns = 0;
+		for (let t = 0; t < 60; t++) {
+			const summary = await tick(cms, cursors, { budget: FREE, offsetMs: t * MINUTE_MS });
+			// The tick's budget holds, whatever the order.
+			expect(summary.budget.queriesUsed, `tick ${String(t)}`).toBeLessThanOrEqual(FREE);
+			const orphans = summary.legs.find((entry) => entry.leg === "product-orphans");
+			if (orphans?.incomplete === true) orphanWalks++;
+			if (orphans?.deferred !== true && orphans?.notDue !== true && orphans?.incomplete !== true) {
+				orphanPasses++;
+			}
+			if (leg(summary).deferred !== true && leg(summary).queries > 0) reconcileRuns++;
+		}
+		// The premise: the orphan walk had work on every tick of the run — it walked on
+		// most of them, and never finished its pass.
+		expect(orphanWalks).toBeGreaterThanOrEqual(40);
+		expect(orphanPasses).toBe(0);
+		// And yet the lap ran, and every lost unpublish is off sale.
+		expect(reconcileRuns).toBeGreaterThan(0);
+		for (const id of gone) expect(await row(id), id).toMatchObject({ active: false });
+		// The walk is still held, its syncs waiting for tomorrow.
+		for (const id of firstSyncs) expect(await row(id), id).toBeNull();
+		expect(errors).toEqual([]);
+	}, 120_000);
+
+	test("a lap paging the catalogue on a capped day is quiet: no tick summary line, no leg line, while it moves (#694)", async () => {
+		const cms = new Cms();
+		// Twenty pages of published products the walk has yet to sync (no rows): the lap
+		// looks only for lost unpublishes, so it finds nothing to do on any of them.
+		const pages = 20;
+		for (let i = 0; i < pages * RECONCILE_PAGE_SIZE; i++) {
+			const id = `d${String(i).padStart(4, "0")}`;
+			const at = new Date(Date.parse(T1) + i * 1000).toISOString();
+			cms.put({ id, title: `Unsynced ${String(i)}`, updatedAt: T2, createdAt: at });
+		}
+		const cursors = memoryCursors();
+		// The day's syncs are spent: the walk is held on its first page.
+		await cursors.write(
+			PRODUCT_RECONCILE_CURSOR,
+			JSON.stringify({
+				cursor: null,
+				next: "100",
+				pending: [{ id: "d1999" }],
+				interrupted: {},
+				passStartedAt: new Date(NOW.getTime() - 3_600_000).toISOString(),
 				day: TODAY,
 				repairsToday: RECONCILE_REPAIRS_PER_DAY_FREE,
 				unitsToday: RECONCILE_REPAIRS_PER_DAY_FREE * RECONCILE_DEACTIVATIONS_PER_REPAIR,
 			}),
 		);
-		for (let t = 0; t < 120; t++) {
-			// The largest budget Workers Free runs (still capped): beside the product-orphans
-			// walk over these 31 rows, a 30-query tick seldom reaches this leg.
-			await tick(cms, cursors, { budget: 50, offsetMs: t * MINUTE_MS });
+		const logged = vi.mocked(console.log);
+		let paging = 0;
+		let idleElsewhere = 0;
+		for (let t = 0; t < 30 && (await stored(cursors)).lastScanStartedAt == null; t++) {
+			logged.mockClear();
+			const summary = await tick(cms, cursors, { budget: FREE, offsetMs: t * MINUTE_MS });
+			const outcome = leg(summary);
+			if (outcome.incomplete !== true || outcome.waitsCadence === true) continue;
+			// Stopped by the lap's page gate with pages left: quiet, and still paging.
+			expect(outcome, `tick ${String(t)}`).toMatchObject({ count: 0, quiet: true });
+			expect(outcome.queries).toBeGreaterThan(0);
+			paging++;
+			const lines = logged.mock.calls.map((call) => call.map(String).join(" "));
+			// The leg's own line is never said for it.
+			expect(lines.filter((line) => line.includes("cron sweep product-reconcile"))).toEqual([]);
+			// And a tick in which no other leg had news says nothing at all. (The first
+			// ticks' slow-cadence scans, and a leg this one deferred, are their own news.)
+			const othersIdle = summary.legs.every(
+				(entry) =>
+					entry.leg === "product-reconcile" ||
+					(entry.ok && entry.count === 0 && entry.incomplete !== true && entry.deferred !== true),
+			);
+			if (othersIdle) {
+				idleElsewhere++;
+				expect(lines, `tick ${String(t)}`).toEqual([]);
+			}
 		}
-		const deactivated = [];
-		for (const id of ids) if ((await row(id))?.active === false) deactivated.push(id);
-		expect(deactivated).toEqual(ids.slice(0, RECONCILE_DEACTIVATION_RESERVE_UNITS));
-		expect(await row(ids[30] ?? "")).toMatchObject({ active: true });
-		const after = await stored(cursors);
-		expect(after).toMatchObject({ day: TODAY, unitsToday: LIMIT_UNITS });
-		expect(after.pending?.map((entry) => entry.id)).toEqual([ids[30]]);
+		// The lap paged across ticks — quietly on most of them — and it finished.
+		expect(paging).toBeGreaterThanOrEqual(5);
+		expect(idleElsewhere).toBeGreaterThanOrEqual(3);
+		expect((await stored(cursors)).lastScanStartedAt).not.toBeNull();
+		expect(cms.pageLists).toBeGreaterThanOrEqual(pages);
 		expect(errors).toEqual([]);
 	});
+
+	// The Free preset's default (30) and the largest budget Workers Free runs (50): both
+	// capped. Beside the product-orphans walk over these 31 rows, a 30-query tick reaches
+	// this leg only once it has aged to the head of the housekeeping (#694).
+	test.each([FREE, 50])(
+		"the reserve is the deactivations' alone: on a day the syncs spent, exactly 30 lost unpublishes are deactivated, and the 31st waits (budget %i)",
+		async (budget) => {
+			const cms = new Cms();
+			const ids = Array.from({ length: 31 }, (_, i) => `u${String(i).padStart(2, "0")}`);
+			for (const [i, id] of ids.entries()) {
+				await syncedRow(id, `Product ${id}`, T1);
+				cms.put({
+					id,
+					title: `Product ${id}`,
+					status: "draft",
+					updatedAt: T2,
+					createdAt: new Date(Date.parse(T3) - i * 1000).toISOString(),
+				});
+			}
+			const cursors = memoryCursors();
+			// Today's 600 units are spent, all of them by syncs.
+			await cursors.write(
+				PRODUCT_RECONCILE_CURSOR,
+				JSON.stringify({
+					day: TODAY,
+					repairsToday: RECONCILE_REPAIRS_PER_DAY_FREE,
+					unitsToday: RECONCILE_REPAIRS_PER_DAY_FREE * RECONCILE_DEACTIVATIONS_PER_REPAIR,
+				}),
+			);
+			for (let t = 0; t < 120; t++) {
+				await tick(cms, cursors, { budget, offsetMs: t * MINUTE_MS });
+			}
+			const deactivated = [];
+			for (const id of ids) if ((await row(id))?.active === false) deactivated.push(id);
+			expect(deactivated).toEqual(ids.slice(0, RECONCILE_DEACTIVATION_RESERVE_UNITS));
+			expect(await row(ids[30] ?? "")).toMatchObject({ active: true });
+			const after = await stored(cursors);
+			expect(after).toMatchObject({ day: TODAY, unitsToday: LIMIT_UNITS });
+			expect(after.pending?.map((entry) => entry.id)).toEqual([ids[30]]);
+			expect(errors).toEqual([]);
+		},
+	);
 
 	test("a product the walk nominated as a SYNC that the lap finds unpublished is renominated as the deactivation", async () => {
 		const cms = new Cms();

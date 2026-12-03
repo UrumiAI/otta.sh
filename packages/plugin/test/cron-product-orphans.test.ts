@@ -1196,8 +1196,10 @@ describe("the walk fits the budget and pages across ticks", () => {
 		// ticks: three passes, up to about eighteen hours.
 		expect(firstPass, "the first pass never ended").not.toBeNull();
 		// 21 since ADR-0044's `cod-auto-cancel` due check (two calls) shares the
-		// first maintenance tick.
-		expect(firstPass!).toBeLessThanOrEqual(21);
+		// first maintenance tick. 22 since #694: `product-reconcile`, passed over while this
+		// walk spends the housekeeping's share, ages to the head of the housekeeping and
+		// takes one of those ticks (measured 21 before, 22 after).
+		expect(firstPass!).toBeLessThanOrEqual(22);
 		expect(doneAt, "the orphans were never struck out").not.toBeNull();
 		expect(doneAt!).toBeLessThanOrEqual(90);
 	});
