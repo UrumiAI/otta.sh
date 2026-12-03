@@ -157,9 +157,12 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
      --command "SELECT count(*) AS tracked FROM _plugin_indexes WHERE plugin_id = 'otta'"
    ```
 
-   Otta's layout at `0.2.0` declares **50** indexes (Otta's plugin id is `otta`). At exactly 50,
-   1.5.0's index check costs one D1 query and this upgrade does not need anything more. Any
-   other count means the first Otta request after the deploy re-syncs every index Otta declares,
+   Otta's layout at `0.2.0` declares **50** indexes (Otta's plugin id is `otta`); a store that
+   also turns on `mcp: true` declares **51** (the audit log's index, under the same plugin id).
+   At exactly 50, and only if this upgrade does not also turn on `mcp: true`, 1.5.0's index check
+   costs one D1 query and this upgrade does not need anything more. **On Workers Free, turn on
+   `mcp: true` in a later deploy, not in this bump:** a store at 50 that turns it on here has one
+   index missing, and its re-sync cannot finish on Free. Any other count means the first Otta request after the deploy re-syncs every index Otta declares,
    about 139 D1 queries, which **never finishes on Workers Free** (cap: 50 queries a request) and leaves
    every Otta request of every new isolate answering `503 STORAGE_INDEXES_NOT_READY`
    ([DEPLOYMENT.md](./DEPLOYMENT.md) §5, "EmDash's index sync cannot finish on Workers Free").
@@ -167,10 +170,12 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    sync under the same cap and never retried it within a Worker process. If the count is not 50
    and the store is on Workers Free, move the account to **Workers Paid** before pushing the
    bump, deploy, load a product page (its Otta request runs the sync), and run the count again
-   until it shows 50; then the store can go back to Free. A store on Workers Paid needs nothing
+   until it shows 50 (51 with `mcp: true`); then the store can go back to Free. The count is a
+   guide, not proof: a stale extra index beside a missing one also counts 50, and EmDash then
+   re-syncs everything, so a `503 STORAGE_INDEXES_NOT_READY` in step 5 is the real signal. A store on Workers Paid needs nothing
    more: its sync finishes on the first request. **This was worked out from EmDash's source and a
    local SQLite measurement, not on a real Free store**; confirm it on one before relying on it.
-3. **If both are empty**, `092` and `095` have nothing to do, and no maintenance window is
+3. **If the first two queries are both empty**, `092` and `095` have nothing to do, and no maintenance window is
    needed. Apply the migrations from your machine, then deploy:
 
    ```bash
@@ -187,7 +192,7 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    Then commit and push. The build finds nothing pending and deploys. Until then the running
    1.3.1 Worker keeps serving: it sees at least as many applied migrations as it knows and does
    not migrate, and the new columns and tables are ones it never reads.
-4. **If either returns rows**, follow
+4. **If either of the first two returns rows**, follow
    EmDash's maintenance-window steps in the two pages linked above (route traffic to a
    maintenance page and pause the cron, deploy in `check` mode, migrate, verify, reopen) and, for
    `__kv` rows, review any value the migration log reports as conflicting before plugins write
@@ -229,8 +234,10 @@ composite indexes survive EmDash's `string[]` field type. It upgrades like this:
    (`pg_restore --clean --if-exists --dbname="$DATABASE_URL" before-emdash-1.5.0.dump`) discards
    everything written since, as a Time Travel restore does.
 3. **Run the checks in step 2 above** against the Postgres database with `psql` (all three
-   queries are plain SQL that Postgres runs as written); if either of the first two returns rows,
-   follow step 4 first.
+   queries are plain SQL that Postgres runs as written). If either of the first two returns rows,
+   do not continue here: follow step 4 of the Cloudflare steps above (EmDash's maintenance
+   window: stop the old process, migrate, verify, then start the new one). Never run
+   `emdash migrate` while the old process still serves such a store.
    Then, after `npm run build`, apply the migrations with
    `npx emdash migrate --status`, `npx emdash migrate` and `npx emdash migrate --check`, as in
    step 3. The CLI connects through the environment variable the build recorded:

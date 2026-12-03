@@ -95,7 +95,8 @@ paid plan:
   Free keeps working past it is not yet verified on a real account. The playground build uses
   `imageService: "passthrough"` and has no binding.
 
-The site's single `* * * * *` cron touches only D1, within free limits — the commerce sweep
+The site's single `* * * * *` cron touches only D1, within free limits (on EmDash 1.5.x, once the
+plugin's storage indexes are in sync: §5, "EmDash's index sync cannot finish on Workers Free") — the commerce sweep
 budgets itself to fit Workers Free's 50 D1 queries per invocation by default. On Workers Paid,
 switch Store settings → General → Checkout & holds → "Background work per minute" to the Paid preset, or
 expired holds and queued emails drain at the Free pace (§5).
