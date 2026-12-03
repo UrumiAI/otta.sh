@@ -2983,8 +2983,9 @@ export function declaredIndexLayout(
  * layout, at a budget of `WORKERS_FREE_MAX_QUERY_BUDGET` or less. On D1 the build writes
  * about one row per `_plugin_storage` row PER new index, counted against Free's 100,000
  * rows written a day, so the three capped legs — the reporting backfill, the cart prune
- * and the product reconcile — spend none of their daily caps that UTC day and leave it
- * to the build (DEPLOYMENT.md §5). The rollup heal still rebuilds the days and months
+ * and the product reconcile — spend none of their daily caps on the held UTC day (the
+ * first tick's, which can be the day after a request started the build) and leave it to
+ * the build (DEPLOYMENT.md §5). The rollup heal still rebuilds the days and months
  * whose orders moved. Only that one day: a build that runs into the next is not held.
  * Marked on the tick's own state (read every tick already), by the first tick that sees
  * the new layout; a store with no state yet (a fresh install) has no Otta rows to build
