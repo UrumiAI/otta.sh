@@ -36,7 +36,9 @@ name: Pack build
 # check unrelated to that PR (ADR-0045 records this gap). The run logs the
 # template commit it built; to rule the template out, pin TEMPLATE_REF to the
 # last green commit in that PR. Revert the pin to `main` before merging: a run
-# with a pin warns, and a pinned main stops catching template drift at all.
+# with a pin warns, the `unit` job fails on it (sites/staging/test/pack-build-workflow.test.ts),
+# and a pinned main stops catching template drift at all. Pack build itself still
+# runs on a pinned PR, so the comparison is there while `unit` is red.
 on:
   pull_request:
     paths:

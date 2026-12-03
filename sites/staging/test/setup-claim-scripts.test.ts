@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { cmsAuthHeaders } from "../../store/scripts/seed-demo-commerce.js";
+import { cmsAuthHeaders, seedAuthHeaders } from "../../store/scripts/seed-demo-commerce.js";
 import {
 	DEV_VARS_PATH as SCRIPT_DEV_VARS_PATH,
 	devSetupToken,
@@ -20,6 +20,12 @@ import {
 	SETUP_TOKEN_SECRET,
 } from "../../store/src/lib/setup-claim-contract.js";
 import { validateSetupTokenSecret } from "../../store/src/lib/setup-claim.js";
+
+const signedIn = () =>
+	new Response(null, {
+		status: 302,
+		headers: { "Set-Cookie": "astro-session=abc; Path=/; HttpOnly" },
+	});
 
 let dir: string;
 let devVars: string;
@@ -172,5 +178,85 @@ describe("the claim cookie a script sends", () => {
 		const sentRemote = (fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1];
 		expect(sentRemote.headers).toEqual({ Cookie: `${SETUP_CLAIM_COOKIE}=from-env` });
 		expect(remote).toEqual({ Cookie: `astro-session=abc; ${SETUP_CLAIM_COOKIE}=from-env` });
+	});
+
+	test(".dev.vars is read as wrangler reads it: a trailing comment and `export`", () => {
+		writeFileSync(devVars, `${SETUP_TOKEN_SECRET}=abc # dev token\n`);
+		expect(devSetupToken({}, devVars)).toBe("abc");
+		expect(e2eSetupToken({}, devVars)).toBe("abc");
+		writeFileSync(devVars, `export ${SETUP_TOKEN_SECRET}=def\n`);
+		expect(devSetupToken({}, devVars)).toBe("def");
+		expect(e2eSetupToken({}, devVars)).toBe("def");
+	});
+
+	describe("a fresh dev store (EmDash 1.5: sign-in answers 409 until setup is finished)", () => {
+		beforeEach(() => {
+			vi.stubEnv("EMDASH_TOKEN", "");
+			vi.spyOn(console, "info").mockImplementation(() => undefined);
+			writeFileSync(devVars, `${SETUP_TOKEN_SECRET}=tok\n`);
+		});
+
+		test("main()'s sign-in finishes setup WITH content (no ?content=0), claim cookie sent, then signs in", async () => {
+			const urls: string[] = [];
+			const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+				urls.push(url);
+				expect(init.headers).toEqual({ Cookie: `${SETUP_CLAIM_COOKIE}=tok` });
+				if (url.includes("/setup/dev-bypass")) return new Response(null, { status: 302 });
+				return urls.length === 1 ? new Response(null, { status: 409 }) : signedIn();
+			});
+			vi.stubGlobal("fetch", fetchMock);
+			const headers = await seedAuthHeaders(LOCAL, { devVarsPath: devVars });
+			expect(urls).toEqual([
+				`${LOCAL}/_emdash/api/auth/dev-bypass`,
+				`${LOCAL}/_emdash/api/setup/dev-bypass`,
+				`${LOCAL}/_emdash/api/auth/dev-bypass`,
+			]);
+			expect(headers).toEqual({ Cookie: `astro-session=abc; ${SETUP_CLAIM_COOKIE}=tok` });
+		});
+
+		test("a caller that did not opt in never touches setup: 409 is the old error", async () => {
+			const fetchMock = vi.fn(async () => new Response(null, { status: 409 }));
+			vi.stubGlobal("fetch", fetchMock);
+			await expect(cmsAuthHeaders(LOCAL, { devVarsPath: devVars })).rejects.toThrow(
+				/HTTP 409.*setup is not complete/,
+			);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		test("a 5xx from the setup call (cold server) is retried", async () => {
+			let setupCalls = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (url: string) => {
+					if (url.includes("/setup/dev-bypass")) {
+						setupCalls++;
+						return new Response(null, { status: setupCalls < 3 ? 503 : 302 });
+					}
+					return setupCalls === 0 ? new Response(null, { status: 409 }) : signedIn();
+				}),
+			);
+			await seedAuthHeaders(LOCAL, { devVarsPath: devVars }, { retryDelayMs: 1 });
+			expect(setupCalls).toBe(3);
+		});
+
+		test("a store whose setup is finished is never sent to the setup bypass", async () => {
+			const fetchMock = vi.fn(async () => signedIn());
+			vi.stubGlobal("fetch", fetchMock);
+			await seedAuthHeaders(LOCAL, { devVarsPath: devVars });
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		});
+
+		test("when the setup bypass is refused, the error says so", async () => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(
+					async (url: string) =>
+						new Response(null, { status: url.includes("/setup/") ? 403 : 409 }),
+				),
+			);
+			await expect(seedAuthHeaders(LOCAL, { devVarsPath: devVars })).rejects.toThrow(
+				/finishing it .* answered HTTP 403/,
+			);
+		});
 	});
 });

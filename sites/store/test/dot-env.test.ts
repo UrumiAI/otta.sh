@@ -19,7 +19,8 @@ describe("parseDotEnv", () => {
 				'QUOTED="https://svc.example.com"',
 				"SINGLE='v'",
 				"SPACED = padded ",
-				"not-a-key=x",
+				"has-dash.and.dot=x",
+				"1 bad=y",
 				"=novalue",
 			].join("\n"),
 		);
@@ -28,10 +29,37 @@ describe("parseDotEnv", () => {
 			QUOTED: "https://svc.example.com",
 			SINGLE: "v",
 			SPACED: "padded",
+			"has-dash.and.dot": "x",
 		});
 	});
 
 	test("last occurrence wins", () => {
 		expect(parseDotEnv("A=1\nA=2")).toEqual({ A: "2" });
+	});
+});
+
+describe("parseDotEnv matches wrangler's dotenv (.dev.vars)", () => {
+	test("an unquoted value stops at ` #` and is trimmed", () => {
+		expect(parseDotEnv("OTTA_SETUP_TOKEN=abc # dev token")).toEqual({ OTTA_SETUP_TOKEN: "abc" });
+		// dotenv does not need the space: any `#` starts the comment.
+		expect(parseDotEnv("A=abc#frag\nB=  x  ")).toEqual({ A: "abc", B: "x" });
+	});
+
+	test("a leading `export ` is read, not skipped", () => {
+		expect(parseDotEnv("export OTTA_SETUP_TOKEN=abc\n  export  B=2")).toEqual({
+			OTTA_SETUP_TOKEN: "abc",
+			B: "2",
+		});
+	});
+
+	test("a quoted value keeps `#`, and a trailing comment after it is dropped", () => {
+		expect(parseDotEnv("A=\"abc # not a comment\" # real comment\nB='x#y'")).toEqual({
+			A: "abc # not a comment",
+			B: "x#y",
+		});
+	});
+
+	test("`KEY: value`, backtick quotes and `\\n` in double quotes", () => {
+		expect(parseDotEnv('A: 1\nB=`b`\nC="l1\\nl2"')).toEqual({ A: "1", B: "b", C: "l1\nl2" });
 	});
 });

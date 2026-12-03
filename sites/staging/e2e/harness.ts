@@ -179,8 +179,9 @@ export const E2E_SEEDS = process.env["OTTA_E2E_SEED"] === "1";
  * until setup is complete. The global setup completes it on a stack this run
  * starts or seeds (the setup bypass, `?content=0` when not seeding); on a fresh
  * stack you started yourself, open `/_emdash/api/setup/dev-bypass` (or
- * `?content=0`) once first. `devBypassRefusal` (seed-demo-commerce.ts) says so
- * when a helper's sign-in is refused.
+ * `?content=0`) once first: only `seed-demo-commerce.ts` finishes setup on a 409
+ * (`cmsAuthHeaders`'s `finishSetup` option); every other helper gets
+ * `devBypassRefusal` (seed-demo-commerce.ts), which says so.
  */
 export const DEV_BYPASS_SIGNIN_PATH = "/_emdash/api/auth/dev-bypass";
 
