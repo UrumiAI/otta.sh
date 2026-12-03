@@ -261,12 +261,14 @@ const OFFLINE_CAPS: readonly OfflineCap[] = ["buyer", "network"];
  *  cap(s): see {@link COD_LAST_CAP_REFUSAL_KEY}. */
 export const COD_CAP_REFUSAL_RECORD_MS = 60_000;
 
-/** This isolate's last write of the record: what the throttle compares against. */
-let lastCapRefusalWrite: { caps: string; atMs: number } | undefined;
+/** This isolate's last write of the record per cap set (at most three keys):
+ *  what the throttle compares against. Per cap set, so refusals that alternate
+ *  between sets cannot force a write each. */
+const lastCapRefusalWrite = new Map<string, number>();
 
 /** Forget the throttle's memo — for tests, which share one module across cases. */
 export function resetCodCapRefusalThrottle(): void {
-	lastCapRefusalWrite = undefined;
+	lastCapRefusalWrite.clear();
 }
 
 /** Record a cap refusal, now — throttled (see {@link COD_LAST_CAP_REFUSAL_KEY}).
@@ -279,18 +281,14 @@ export async function recordCodCapRefusal(
 ): Promise<void> {
 	const known = OFFLINE_CAPS.filter((cap) => caps.includes(cap));
 	const key = known.join(",");
-	if (
-		lastCapRefusalWrite !== undefined &&
-		lastCapRefusalWrite.caps === key &&
-		nowMs >= lastCapRefusalWrite.atMs &&
-		nowMs - lastCapRefusalWrite.atMs < COD_CAP_REFUSAL_RECORD_MS
-	) {
+	const lastMs = lastCapRefusalWrite.get(key);
+	if (lastMs !== undefined && nowMs >= lastMs && nowMs - lastMs < COD_CAP_REFUSAL_RECORD_MS) {
 		return;
 	}
 	try {
 		const refusal: CodCapRefusal = { at: new Date(nowMs).toISOString(), caps: known };
 		await ctx.kv.set(COD_LAST_CAP_REFUSAL_KEY, refusal);
-		lastCapRefusalWrite = { caps: key, atMs: nowMs };
+		lastCapRefusalWrite.set(key, nowMs);
 	} catch (err) {
 		console.error(
 			"[otta] checkout: the cash-on-delivery cap refusal could not be recorded for Settings:",
@@ -302,7 +300,7 @@ export async function recordCodCapRefusal(
 /** Clear the record (and this isolate's memo), so the Settings line speaks only
  *  of refusals under the caps as last saved (#700). Never throws. */
 export async function clearCodCapRefusal(ctx: PluginContext): Promise<void> {
-	lastCapRefusalWrite = undefined;
+	lastCapRefusalWrite.clear();
 	try {
 		await ctx.kv.delete(COD_LAST_CAP_REFUSAL_KEY);
 	} catch (err) {

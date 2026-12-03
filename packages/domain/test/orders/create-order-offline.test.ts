@@ -283,7 +283,9 @@ describe("createOrderFromCart — an offline (cash-on-delivery) checkout", () =>
 				{
 					...h.createDeps,
 					gateways: { ...h.createDeps.gateways, cod: offlineGateway },
-					onOfflineCapRefusal: (caps) => told.push(caps),
+					onOfflineCapRefusal: (caps) => {
+						told.push(caps);
+					},
 				},
 				{
 					cartId,

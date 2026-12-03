@@ -548,6 +548,10 @@ describe("Settings: how a key field renders", () => {
 		// Another cap: written at once.
 		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000);
 		expect(writes).toBe(2);
+		// Back to the first cap inside its own window: the memo is per cap set, so
+		// refusals that alternate between sets cannot force a write each.
+		await recordCodCapRefusal(counting, ["network"], t0 + 52_000);
+		expect(writes).toBe(2);
 		// The same cap again, a full window after its last write: written.
 		await recordCodCapRefusal(counting, ["buyer"], t0 + 51_000 + COD_CAP_REFUSAL_RECORD_MS - 1);
 		expect(writes).toBe(2);

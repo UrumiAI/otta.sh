@@ -80,7 +80,9 @@ export interface CreateOrderDeps {
 	 * ⇒ the log alone. It must not throw; a throw is logged (`logger.error`) and the
 	 * refusal returns as it would have.
 	 */
-	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => void;
+	// `undefined`, not `void`: an async hook would not type-check, so its rejection
+	// can never escape the try/catch around the call as an unhandled rejection.
+	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => undefined;
 }
 
 /** ADR-0044 (#700): an open-order cap on cash on delivery — per buyer email, or
