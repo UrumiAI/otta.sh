@@ -72,7 +72,22 @@ export interface CreateOrderDeps {
 	gateways: Partial<Record<PaymentMethod, PaymentGateway>>;
 	/** Checkout hold TTL in ms; defaults to {@link DEFAULT_CHECKOUT_TTL_MS}. */
 	ttlMs?: number;
+	/**
+	 * ADR-0044 (#700): told which open-order cap(s) refused a fresh COD placement
+	 * `OFFLINE_ORDER_LIMIT`, so the caller can show the merchant which one to raise.
+	 * The buyer's reply stays neutral whatever this is told. Called synchronously,
+	 * before the refusal returns; the refusal is also logged (`logger.warn`). Absent
+	 * ⇒ the log alone. It must not throw; a throw is logged (`logger.error`) and the
+	 * refusal returns as it would have.
+	 */
+	// `undefined`, not `void`: an async hook would not type-check, so its rejection
+	// can never escape the try/catch around the call as an unhandled rejection.
+	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => undefined;
 }
+
+/** ADR-0044 (#700): an open-order cap on cash on delivery — per buyer email, or
+ *  per client network (an IPv4 address or an IPv6 /48). */
+export type OfflineCap = "buyer" | "network";
 
 export interface CreateOrderCommand {
 	cartId: string;
@@ -979,10 +994,31 @@ async function offlineRefusal(
 			buyerRef: command.buyerRef,
 			clientKey,
 		});
-		if (
-			(perBuyer > 0 && open.byBuyer >= perBuyer) ||
-			(perClient > 0 && open.byClient >= perClient)
-		) {
+		const caps: OfflineCap[] = [];
+		if (perBuyer > 0 && open.byBuyer >= perBuyer) caps.push("buyer");
+		if (perClient > 0 && open.byClient >= perClient) caps.push("network");
+		if (caps.length > 0) {
+			// #700: the buyer's copy is neutral, so this is where the merchant learns
+			// WHICH cap fired (a carrier's shared /48 trips the network cap). Counts
+			// and limits only: never the buyer's email or the network key.
+			deps.logger.warn(
+				`[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the ${caps.map((cap) => `per-${cap}`).join(" and ")} ${caps.length > 1 ? "caps" : "cap"} fired`,
+				{
+					caps: [...caps],
+					byBuyer: open.byBuyer,
+					perBuyer,
+					byNetwork: open.byClient,
+					perNetwork: perClient,
+				},
+			);
+			try {
+				deps.onOfflineCapRefusal?.(caps);
+			} catch (err) {
+				// A reporting hook never turns the neutral refusal into an exception.
+				deps.logger.error("[domain] the cash-on-delivery cap refusal hook threw", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 			return "OFFLINE_ORDER_LIMIT";
 		}
 	}

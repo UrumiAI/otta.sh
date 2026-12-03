@@ -20,6 +20,7 @@ import type {
 	Clock,
 	EmailSender,
 	IdGen,
+	OfflineCap,
 	PaymentGateway,
 	PaymentMethod,
 	TaxCalculator,
@@ -102,6 +103,9 @@ export interface MakeInProcessCommerceOptions {
 	/** ADR-0044: cash on delivery's live policy, as `makeCommerceClient` reads it
 	 *  from kv. Omitted ⇒ not wired: COD off. */
 	resolveOfflinePolicy?: () => Promise<OfflinePolicy>;
+	/** #700: told which open-order cap refused a COD placement, as
+	 *  `makeCommerceClient` records it. Omitted ⇒ not wired. */
+	onOfflineCapRefusal?: (caps: readonly OfflineCap[]) => Promise<void>;
 	/** An id source the caller controls, for a suite that pins whole documents
 	 *  byte for byte. Omitted ⇒ random UUIDs, which is what a deployment gets. */
 	idGen?: IdGen;
@@ -147,6 +151,9 @@ export async function makeInProcessCommerce(
 			...(options.taxCalculator !== undefined ? { taxCalculator: options.taxCalculator } : {}),
 			...(options.resolveOfflinePolicy !== undefined
 				? { resolveOfflinePolicy: options.resolveOfflinePolicy }
+				: {}),
+			...(options.onOfflineCapRefusal !== undefined
+				? { onOfflineCapRefusal: options.onOfflineCapRefusal }
 				: {}),
 		}),
 		stores,

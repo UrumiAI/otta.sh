@@ -25,7 +25,7 @@
  */
 
 import { makeLoginEmailSender } from "../email/ctx-email-sender.js";
-import { readCodCheckoutPolicy } from "../payments/cash-on-delivery.js";
+import { readCodCheckoutPolicy, recordCodCapRefusal } from "../payments/cash-on-delivery.js";
 import { resolvePaymentGateways } from "../payments/resolve-payment-gateways.js";
 import { checkoutRequiresBuyerAddress } from "../payments/stripe-account-country.js";
 import type { CommerceClient } from "../product-commerce/commerce-client.js";
@@ -64,6 +64,9 @@ export async function makeCommerceClient(ctx: PluginContext): Promise<CommerceCl
 		// Lazy: three kv reads, only when the buyer chose cash on delivery. Fails soft
 		// to COD off.
 		resolveOfflinePolicy: () => readCodCheckoutPolicy(ctx),
+		// #700: which open-order cap refused a COD placement, for the Settings line.
+		// Throttled to one kv write a minute per cap per isolate, fail-soft.
+		onOfflineCapRefusal: (caps) => recordCodCapRefusal(ctx, caps),
 		// ADR-0030: the site's registered calculator, if any (`createOttaPlugin`);
 		// absent ⇒ the built-in rate table.
 		...(taxCalculator !== undefined ? { taxCalculator } : {}),

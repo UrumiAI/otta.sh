@@ -269,6 +269,111 @@ describe("createOrderFromCart — an offline (cash-on-delivery) checkout", () =>
 		).toBe(true);
 	});
 
+	/**
+	 * #700: the buyer's reply stays neutral, but the merchant must be able to tell
+	 * WHICH cap refused — a per-network cap tripped by a carrier's shared /48 turns
+	 * honest buyers away, and the fix is to raise that cap, not the other. The
+	 * refusal is logged naming the cap, with the counts and limits and nothing that
+	 * identifies the buyer or the network, and the caller is told the cap(s).
+	 */
+	test("an open-order cap refusal names the cap that fired: logged without the buyer or the network, and told to the caller", async () => {
+		const told: (readonly string[])[] = [];
+		const placeTold = (cartId: string, over: Partial<CreateOrderCommand> = {}) =>
+			createOrderFromCart(
+				{
+					...h.createDeps,
+					gateways: { ...h.createDeps.gateways, cod: offlineGateway },
+					onOfflineCapRefusal: (caps) => {
+						told.push(caps);
+					},
+				},
+				{
+					cartId,
+					idempotencyKey: idempotencyKey(`checkout:${cartId}`),
+					buyerRef: "cash-buyer@example.com",
+					paymentMethod: "cod",
+					shippingAddress: ADDRESS,
+					offline: ON,
+					...over,
+				},
+			);
+		const netCap = { ...ON, maxOpenPerBuyer: 0, maxOpenPerClient: 1 };
+		expect((await placeTold(await physicalCart(), { offline: netCap })).ok).toBe(true);
+		expect(told).toEqual([]);
+		expect(
+			await placeTold(await physicalCart(), {
+				buyerRef: "neighbour@example.com",
+				offline: netCap,
+			}),
+		).toEqual({ ok: false, reason: "OFFLINE_ORDER_LIMIT" });
+		expect(told).toEqual([["network"]]);
+		const warned = h.logger.entries.filter((e) => e.level === "warn");
+		expect(warned).toEqual([
+			{
+				level: "warn",
+				message: "[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired",
+				fields: { caps: ["network"], byBuyer: 0, perBuyer: 0, byNetwork: 1, perNetwork: 1 },
+			},
+		]);
+		// Neither the buyer's email nor the network key reaches the log.
+		const logged = JSON.stringify(h.logger.entries);
+		expect(logged).not.toContain("neighbour@example.com");
+		expect(logged).not.toContain("cash-buyer@example.com");
+		expect(logged).not.toContain(ON.clientKey);
+
+		// The buyer's own cap, and both at once.
+		const buyerCap = { ...ON, maxOpenPerBuyer: 1, maxOpenPerClient: 0 };
+		expect(await placeTold(await physicalCart(), { offline: buyerCap })).toEqual({
+			ok: false,
+			reason: "OFFLINE_ORDER_LIMIT",
+		});
+		expect(
+			await placeTold(await physicalCart(), {
+				offline: { ...ON, maxOpenPerBuyer: 1, maxOpenPerClient: 1 },
+			}),
+		).toEqual({
+			ok: false,
+			reason: "OFFLINE_ORDER_LIMIT",
+		});
+		expect(told).toEqual([["network"], ["buyer"], ["buyer", "network"]]);
+		expect(h.logger.entries.filter((e) => e.level === "warn").map((e) => e.message)).toEqual([
+			"[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired",
+			"[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-buyer cap fired",
+			"[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-buyer and per-network caps fired",
+		]);
+	});
+
+	test("#700 review: a cap-refusal hook that throws is logged, and the refusal stays the neutral OFFLINE_ORDER_LIMIT", async () => {
+		const netCap = { ...ON, maxOpenPerBuyer: 0, maxOpenPerClient: 1 };
+		expect((await place(await physicalCart(), { offline: netCap })).ok).toBe(true);
+		const cartId = await physicalCart();
+		const res = await createOrderFromCart(
+			{
+				...h.createDeps,
+				gateways: { ...h.createDeps.gateways, cod: offlineGateway },
+				onOfflineCapRefusal: () => {
+					throw new Error("recorder down");
+				},
+			},
+			{
+				cartId,
+				idempotencyKey: idempotencyKey(`checkout:${cartId}`),
+				buyerRef: "neighbour@example.com",
+				paymentMethod: "cod",
+				shippingAddress: ADDRESS,
+				offline: netCap,
+			},
+		);
+		expect(res).toEqual({ ok: false, reason: "OFFLINE_ORDER_LIMIT" });
+		expect(h.logger.entries.filter((e) => e.level === "error")).toEqual([
+			{
+				level: "error",
+				message: "[domain] the cash-on-delivery cap refusal hook threw",
+				fields: { error: "recorder down" },
+			},
+		]);
+	});
+
 	test("a card checkout in the same store enqueues no such email and is not parked unpaid", async () => {
 		const cartId = await h.cartWith([{ sku: "SKU-1", productId: "p1", qty: 1, kind: "physical" }]);
 		const res = await createOrderFromCart(h.createDeps, {

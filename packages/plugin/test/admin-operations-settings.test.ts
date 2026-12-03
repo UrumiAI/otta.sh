@@ -41,6 +41,7 @@ import {
 	COD_AUTO_CANCEL_DAYS_KEY,
 	COD_ENABLED_KEY,
 	COD_INSTRUCTIONS_KEY,
+	COD_LAST_CAP_REFUSAL_KEY,
 } from "../src/payments/cash-on-delivery.js";
 import type { KvAccess } from "../src/types.js";
 import {
@@ -185,6 +186,23 @@ describe("saveStoreCurrency", () => {
 });
 
 describe("saveCashOnDelivery", () => {
+	test("#700: a saved form clears the last cap refusal; a refused one keeps it", async () => {
+		const refusal = { at: "2026-12-02T10:15:00.000Z", caps: ["network"] };
+		kv.set(COD_LAST_CAP_REFUSAL_KEY, refusal);
+		const refused = await saveCashOnDelivery(harness.ctx, {
+			enabled: true,
+			numbers: { codMaxOpenPerClient: "1000" },
+		});
+		expect(refused.kind).toBe("invalid");
+		expect(kv.get(COD_LAST_CAP_REFUSAL_KEY)).toEqual(refusal);
+		const saved = await saveCashOnDelivery(harness.ctx, {
+			enabled: true,
+			numbers: { codMaxOpenPerClient: "40" },
+		});
+		expect(saved).toEqual({ kind: "saved", enabled: true });
+		expect(kv.has(COD_LAST_CAP_REFUSAL_KEY)).toBe(false);
+	});
+
 	test("a lower window with affected orders is `needs_confirmation`; nothing changes", async () => {
 		await seedUnpaidCod("old", 10);
 		const outcome = await saveCashOnDelivery(harness.ctx, {
