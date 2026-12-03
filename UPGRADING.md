@@ -147,7 +147,35 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    Rows from the first mean a plugin declares `uniqueIndexes`; rows from the second mean a
    plugin (Otta or another) once ran sandboxed with `ctx.kv` values. A store made from the
    template, with only Otta's plugins, returns no rows from either.
-3. **If both are empty**, `092` and `095` have nothing to do, and no maintenance window is
+
+   **Then count the storage indexes EmDash tracks for Otta** (the dashboard console, or from your
+   machine; both go through Cloudflare's API, not the Worker, so the Worker's query cap does not
+   apply):
+
+   ```bash
+   npx wrangler d1 execute <your-database-name> --remote \
+     --command "SELECT count(*) AS tracked FROM _plugin_indexes WHERE plugin_id = 'otta'"
+   ```
+
+   Otta's layout at `0.2.0` declares **50** indexes (Otta's plugin id is `otta`); a store that
+   also turns on `mcp: true` declares **51** (the audit log's index, under the same plugin id).
+   At exactly 50, and only if this upgrade does not also turn on `mcp: true`, 1.5.0's index check
+   costs one D1 query and this upgrade does not need anything more. **On Workers Free, turn on
+   `mcp: true` in a later deploy, not in this bump:** a store at 50 that turns it on here has one
+   index missing, and its re-sync cannot finish on Free. Any other count means the first Otta request after the deploy re-syncs every index Otta declares,
+   about 139 D1 queries, which **never finishes on Workers Free** (cap: 50 queries a request) and leaves
+   every Otta request of every new isolate answering `503 STORAGE_INDEXES_NOT_READY`
+   ([DEPLOYMENT.md](./DEPLOYMENT.md) §5, "EmDash's index sync cannot finish on Workers Free").
+   A store that has run on Workers Free under 1.3.x is likely to be short: 1.3.x ran the same
+   sync under the same cap and never retried it within a Worker process. If the count is not 50
+   and the store is on Workers Free, move the account to **Workers Paid** before pushing the
+   bump, deploy, load a product page (its Otta request runs the sync), and run the count again
+   until it shows 50 (51 with `mcp: true`); then the store can go back to Free. The count is a
+   guide, not proof: a stale extra index beside a missing one also counts 50, and EmDash then
+   re-syncs everything, so a `503 STORAGE_INDEXES_NOT_READY` in step 5 is the real signal. A store on Workers Paid needs nothing
+   more: its sync finishes on the first request. **This was worked out from EmDash's source and a
+   local SQLite measurement, not on a real Free store**; confirm it on one before relying on it.
+3. **If the first two queries are both empty**, `092` and `095` have nothing to do, and no maintenance window is
    needed. Apply the migrations from your machine, then deploy:
 
    ```bash
@@ -164,7 +192,7 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    Then commit and push. The build finds nothing pending and deploys. Until then the running
    1.3.1 Worker keeps serving: it sees at least as many applied migrations as it knows and does
    not migrate, and the new columns and tables are ones it never reads.
-4. **If either returns rows**, follow
+4. **If either of the first two returns rows**, follow
    EmDash's maintenance-window steps in the two pages linked above (route traffic to a
    maintenance page and pause the cron, deploy in `check` mode, migrate, verify, reopen) and, for
    `__kv` rows, review any value the migration log reports as conflicting before plugins write
@@ -177,7 +205,48 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    admin action that isolate serves. If the build fails, that request answers
    `503 STORAGE_INDEXES_NOT_READY` (a product page renders without its price and add-to-cart, the
    cart looks empty) and the next request or cron tick tries again. A shopper can reload; Stripe
-   retries a webhook that got the 503, so no payment is lost.
+   retries a webhook that got the 503, so no payment is lost. The check is one D1 query when the
+   count in step 2 was 50: 1.5.0 keeps the names of every index Otta declares. Otherwise, and
+   for any later release that changes an Otta index, it is a full re-sync that on Workers Free
+   never finishes (step 2, and DEPLOYMENT.md §5, "EmDash's index sync cannot finish on Workers
+   Free").
+
+### A self-hosted Node/Postgres store
+
+The steps above are for a store on Cloudflare (D1). `otta()` (`@urumi.ai/otta-store`) builds
+only that: it wires D1, R2 and the Cloudflare Worker. No package exports the Otta plugin's
+trusted descriptor, so a store on Node with Postgres hand-writes one in its own `emdash()` config,
+over EmDash's Postgres adapter (`emdash/db/postgres`), modelled on
+[`sites/store/src/otta-plugin-descriptor.ts`](./sites/store/src/otta-plugin-descriptor.ts): the
+`@urumi.ai/otta-plugin/trusted` entrypoint, Otta's id, version, capabilities, allowed hosts and
+pages, and `COMMERCE_STORAGE_COLLECTIONS` as its `storage`, widened with that file's cast so the
+composite indexes survive EmDash's `string[]` field type. It upgrades like this:
+
+1. **Move EmDash and Otta together.** Set `emdash` to exactly `1.5.0`, with every
+   `@emdash-cms/*` package the store installs at `1.5.0` too, in the same change as the
+   `@urumi.ai/*` packages. The new `@urumi.ai/otta-plugin` declares `emdash` `^1.5.0` as a peer,
+   so npm refuses (`ERESOLVE`) an older one. `@emdash-cms/cloudflare` and the `otta()` peer
+   check (which stops a build unless it and `emdash` are both exactly `1.5.0`) belong to the
+   Cloudflare store above; a Node store needs neither.
+2. **Take a `pg_dump` before the first boot on 1.5.0.** D1 Time Travel does not exist on
+   Postgres, so this dump is the only way back:
+   `pg_dump --format=custom --file=before-emdash-1.5.0.dump "$DATABASE_URL"`. Restoring it
+   (`pg_restore --clean --if-exists --dbname="$DATABASE_URL" before-emdash-1.5.0.dump`) discards
+   everything written since, as a Time Travel restore does.
+3. **Run the checks in step 2 above** against the Postgres database with `psql` (all three
+   queries are plain SQL that Postgres runs as written). If either of the first two returns rows,
+   do not continue here: follow step 4 of the Cloudflare steps above (EmDash's maintenance
+   window: stop the old process, migrate, verify, then start the new one). Never run
+   `emdash migrate` while the old process still serves such a store.
+   Then, after `npm run build`, apply the migrations with
+   `npx emdash migrate --status`, `npx emdash migrate` and `npx emdash migrate --check`, as in
+   step 3. The CLI connects through the environment variable the build recorded:
+   `DATABASE_URL`, unless the store's `postgres({ migrationConnectionStringEnv })` names
+   another (`--database-url-env <name>` overrides it). Then start the new version.
+4. **After the first boot**, check as in step 5 above. The index check runs on Postgres too, with
+   no query cap, so the sync always finishes. If any index is missing (the count in step 2 is
+   short, run with `psql`), the first request builds it, and a plain `CREATE INDEX` holds writes
+   to `_plugin_storage` until it finishes: boot the new version at a quiet hour.
 
 ### Going back
 

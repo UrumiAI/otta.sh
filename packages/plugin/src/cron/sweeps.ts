@@ -2997,7 +2997,11 @@ export function indexLayoutOf(layout: CommerceStorageLayout): string {
  * builds a newly declared index on the first scheduled tick after the deploy (since
  * 1.5.0, or on the first non-GET plugin request of a new isolate, if sooner: every
  * storefront Otta call is a POST, reads included),
- * so a tick that finds a different one stored is on that deploy's day.
+ * so a tick that finds a different one stored is on that deploy's day. That assumes a
+ * build that finishes: under EmDash 1.5.x a full index sync is about 139 D1 queries,
+ * past Workers Free's 50 an invocation, so on Free it never does (DEPLOYMENT.md §5,
+ * "EmDash's index sync cannot finish on Workers Free"; #692). A layout change on Free
+ * then means a store on Workers Paid for the build, not a held day.
  */
 export const INDEX_LAYOUT: string = indexLayoutOf(COMMERCE_STORAGE_COLLECTIONS);
 
@@ -3028,12 +3032,16 @@ export function declaredIndexLayout(
  * layout, at a budget of `WORKERS_FREE_MAX_QUERY_BUDGET` or less. On D1 the build writes
  * about one row per `_plugin_storage` row PER new index, counted against Free's 100,000
  * rows written a day, so the three capped legs — the reporting backfill, the cart prune
- * and the product reconcile — spend none of their daily caps that UTC day and leave it
- * to the build (DEPLOYMENT.md §5). The rollup heal still rebuilds the days and months
+ * and the product reconcile — spend none of their daily caps on the held UTC day (the
+ * first tick's, which can be the day after a request started the build) and leave it to
+ * the build (DEPLOYMENT.md §5). The rollup heal still rebuilds the days and months
  * whose orders moved. Only that one day: a build that runs into the next is not held.
  * Marked on the tick's own state (read every tick already), by the first tick that sees
  * the new layout; a store with no state yet (a fresh install) has no Otta rows to build
  * indexes over (other plugins' rows still count), and is not held.
+ * Follow-up (#692): the hold presumes a build that completes on Free, which EmDash 1.5.x's
+ * index sync cannot (see `INDEX_LAYOUT`). It follows the budget, not the plan, so it still
+ * holds a store that moved to Paid only for the build and kept the Free preset.
  */
 function noteIndexLayout(
 	state: SweepState,
@@ -5912,7 +5920,10 @@ interface PruneCartsCursor {
  *  beside the place and never reset by a pass ending or a cursor refused. Also, where
  *  there is no daily cap, the carts deleted since the leg was last stamped, for the
  *  per-cadence cap (`ABANDONED_CARTS_PER_RUN`): back to 0 by a run stamped for its
- *  cap or its pass's end, and always 0 under a daily cap. A FAILED run is stamped
+ *  cap or its pass's end, and always 0 under a daily cap, except when a Free run's limit
+ *  is 0 (an index build holds the day, `dailyCap = 0`, or the day's cap is already
+ *  spent): the `runLimit === 0` branch then returns without writing, so a count a Paid
+ *  budget left survives; the next Paid cadence then deletes fewer, never more. A FAILED run is stamped
  *  too (by the runner), but its deletes carry into the next cadence's count: that
  *  cadence deletes fewer, never more. */
 interface PruneCartsDay {
