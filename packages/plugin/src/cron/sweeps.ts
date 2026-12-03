@@ -126,7 +126,9 @@
  * late-refund retry, and housekeeping last. Priority alone starves on the Free
  * preset (QA saw legs deferred for hours), so a leg passed over `AGING_TICKS`
  * ticks in a row with work goes to the head of the next tick: no leg waits
- * without bound, however busy the others are. `cron-sweep-backlog.test.ts`
+ * without bound, however busy the others are. The deadline-free `UNPROMOTED_LEGS`
+ * are the exception — and of those, `product-reconcile` still ages to the head of
+ * the housekeeping, behind the money legs (#694). `cron-sweep-backlog.test.ts`
  * simulates a backlog in every leg and pins the numbers.
  *
  * AND THE SCANS KEEP THEIR OLD CADENCE. The task is due every minute now (the
@@ -384,7 +386,10 @@ export const MAINTENANCE_LEGS: readonly SweepLeg[] = [
  *     (#95) last of all. The reconcile runs after the orphan sweep so a row the
  *     sweep tombstones this tick is not re-synced first (a repair never touches a
  *     tombstone anyway), and last because its start floor is most of a Free tick:
- *     a leg after it would rarely fit.
+ *     a leg after it would rarely fit. Last, it fits only a tick the rest of the
+ *     housekeeping left nearly whole, so once passed over `AGING_TICKS` ticks it runs
+ *     FIRST among the housekeeping instead (`AGED_WITHIN_HOUSEKEEPING`, #694) — still
+ *     behind every leg above.
  *
  * `SWEEP_LEGS` stays the summary's listing order; this is the run order.
  */
@@ -789,7 +794,8 @@ export const ORPHAN_SUSPECT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export const UNPROMOTED_LEGS: readonly SweepLeg[] = [
 	"product-orphans",
-	// #95: a lost sync's repair has no deadline (publishing repairs it at once).
+	// #95: a lost sync's repair has no deadline (publishing repairs it at once). It still
+	// ages, but only to the head of the housekeeping (`AGED_WITHIN_HOUSEKEEPING`, #694).
 	"product-reconcile",
 	// #619: a correction already waits a settle window for its second look, so a few
 	// more ticks behind a backlog cost nothing; promoted, its turns took calls from the
@@ -808,6 +814,27 @@ export const UNPROMOTED_LEGS: readonly SweepLeg[] = [
  * it fits, and the cancels drain first.
  */
 export const NEVER_AHEAD_OF_CANCELS: readonly SweepLeg[] = ["cod-auto-cancel"];
+
+/**
+ * Unpromoted legs that aging still moves — but only to the head of the HOUSEKEEPING
+ * (`HOUSEKEEPING_FROM`), never ahead of `cancel-intents`, the money legs or
+ * `cod-auto-cancel` (#694). `product-reconcile`'s start floor is most of a Free tick
+ * (its entry and one repair, 18 calls, and its two-call reserve), so behind the idle
+ * money legs' due checks it fits only when every other housekeeping leg spent next to
+ * nothing. A long `product-orphans` walk spends its entry on every tick, so at the
+ * default budget of 30 the leg was deferred on every tick of that walk — hours on a
+ * large catalogue — and a lost unpublish (a withdrawn product still buyable) waited
+ * the walk out, however the lap for lost unpublishes was paced. Passed over
+ * `AGING_TICKS` ticks, it now runs ahead of the other housekeeping: one tick in
+ * `AGING_TICKS + 1` at worst. The legs it goes ahead of either age to the head of the
+ * tick themselves (their own bound unchanged) or are unpromoted with no deadline; the
+ * legs a customer waits on are still ahead of it, so a backlog there still comes first.
+ */
+export const AGED_WITHIN_HOUSEKEEPING: readonly SweepLeg[] = ["product-reconcile"];
+
+/** The first housekeeping leg in `LEG_PRIORITY`: where an aged
+ *  `AGED_WITHIN_HOUSEKEEPING` leg is placed. */
+export const HOUSEKEEPING_FROM: SweepLeg = "prune-challenges";
 
 /** The most one row's reads can cost: `ORPHAN_READS_PER_STRIKE - 1` misses, then a
  *  document found. */
@@ -1172,6 +1199,11 @@ export interface SweepLegOutcome {
 	 *  of budget: it is stamped like a finished run and waits out its cadence, rather
 	 *  than running again on the very next tick as an `incomplete` scan does. */
 	readonly waitsCadence?: boolean;
+	/** Present and true for an `incomplete` run whose stop is routine progress, not news:
+	 *  `product-reconcile`'s lap for lost unpublishes stopped at its page gate with
+	 *  nothing repaired (#694). Kept out of the leg's line and the tick's summary line;
+	 *  the leg still runs again on the next tick. */
+	readonly quiet?: boolean;
 	/** The failure message, when `ok` is false. */
 	readonly error?: string;
 	/** Loud, human-readable markers a leg wants surfaced (a genuinely lost hold).
@@ -1471,6 +1503,8 @@ export async function runCommerceSweeps(
 				: {}),
 		};
 		if (outcome.incomplete !== true) delete (legs[earlier] as { incomplete?: true }).incomplete;
+		// Quiet only while the LAST go was: a second go that stopped for another reason is news.
+		if (outcome.quiet !== true) delete (legs[earlier] as { quiet?: true }).quiet;
 	};
 
 	const run = async (
@@ -2493,7 +2527,9 @@ function failedOutcome(leg: SweepLeg, err: unknown): Omit<SweepLegOutcome, "quer
 /**
  * This tick's leg order (after `cancel-intents`, which always runs first): every leg
  * that has waited at least `AGING_TICKS` ticks in a row, longest wait first (ties:
- * the lower-priority leg first), then the rest in `LEG_PRIORITY`.
+ * the lower-priority leg first), then the rest in `LEG_PRIORITY` — with an
+ * `AGED_WITHIN_HOUSEKEEPING` leg that has waited as long moved to the front of the
+ * housekeeping (`HOUSEKEEPING_FROM`), not of the tick.
  *
  * THE FAIRNESS RULE (QA2 M2). Priority alone starves: on the Workers Free preset
  * under a backlog the first leg or two spend the tick, and QA saw `coupon-orphans`
@@ -2518,7 +2554,15 @@ export function tickOrder(waits: Partial<Record<SweepLeg, number>>): SweepLeg[] 
 		(x, y) =>
 			lastAmongAged(x) - lastAmongAged(y) || (waits[y] ?? 0) - (waits[x] ?? 0) || rank(y) - rank(x),
 	);
-	return [...aged, ...LEG_PRIORITY.filter((leg) => !aged.includes(leg))];
+	// An unpromoted leg that may still age within the housekeeping (#694) goes right
+	// before the first housekeeping leg — behind every leg a customer waits on.
+	const agedHousekeeping = AGED_WITHIN_HOUSEKEEPING.filter(
+		(leg) => (waits[leg] ?? 0) >= AGING_TICKS,
+	).toSorted((x, y) => (waits[y] ?? 0) - (waits[x] ?? 0) || rank(y) - rank(x));
+	const rest = LEG_PRIORITY.filter((leg) => !aged.includes(leg) && !agedHousekeeping.includes(leg));
+	const at = rest.findIndex((leg) => rank(leg) >= rank(HOUSEKEEPING_FROM));
+	const head = at === -1 ? rest.length : at;
+	return [...aged, ...rest.slice(0, head), ...agedHousekeeping, ...rest.slice(head)];
 }
 
 /** The leg the starvation guard puts ahead of `cancel-intents` this tick, if any:
@@ -2550,8 +2594,9 @@ function logTick(
 	const busy = legs.some(
 		(entry) =>
 			entry.count > 0 ||
-			// A leg waiting out a daily cap it already logged is not news (`logOutcome`).
-			(entry.incomplete === true && entry.waitsCadence !== true) ||
+			// A leg waiting out a daily cap it already logged is not news (`logOutcome`),
+			// nor a lap paging the catalogue (`quiet`, #694).
+			(entry.incomplete === true && entry.waitsCadence !== true && entry.quiet !== true) ||
 			entry.ok === false,
 	);
 	if (!busy && deferred.length === 0 && stoppedAtCeiling.length === 0) return;
@@ -2853,7 +2898,7 @@ function logOutcome(outcome: Omit<SweepLegOutcome, "queries">): void {
 	}
 	// A leg waiting out a cap it already logged (a spent day: prune-carts,
 	// product-reconcile) is not news.
-	const idle = outcome.count === 0 && outcome.waitsCadence === true;
+	const idle = outcome.count === 0 && (outcome.waitsCadence === true || outcome.quiet === true);
 	if (!idle && (outcome.count > 0 || outcome.incomplete === true)) {
 		console.log(
 			`[otta] cron sweep ${outcome.leg} ${String(outcome.count)}` +
