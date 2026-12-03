@@ -124,8 +124,17 @@ Options considered:
    (`scripts/setup-claim-cookie.ts`). Both look the token up the same way the dev Worker
    gets it: `OTTA_SETUP_TOKEN` in `sites/staging/.dev.vars` when that file exists, else the
    process env, so a seed script run on its own against a fresh dev store sends the right
-   cookie too. On EmDash 1.5 that alone does not sign it in: the dev sign-in answers `409`
-   until setup is finished, and the script's error says to open the setup link first. A script reads `.dev.vars` only for a `SITE_URL` on `localhost`,
+   cookie too. `.dev.vars` is parsed the way wrangler parses it (dotenv: an optional `export `,
+   an unquoted value ends at `#`, quotes keep it), so the script and the dev Worker see the
+   same token. On EmDash 1.5 the dev sign-in answers `409` until setup is finished (also for
+   a store whose setup is complete but has no user yet). `seed-demo-commerce.ts`, and only
+   it, finishes setup itself then: `cmsAuthHeaders(..., { finishSetup: "with-content" })` calls
+   `setup/dev-bypass` (sample content included, which that script prices; EmDash skips what
+   exists, and a 5xx from a cold server is retried) with the claim cookie, and signs in again,
+   so one command seeds a fresh dev store. Every other caller (the e2e specs, global setup,
+   `seed-e2e-orders`, `add-pricing-field`) never touches setup: a `409` is the error that says
+   to open the setup link first.
+   A script reads `.dev.vars` only for a `SITE_URL` on `localhost`,
    `127.0.0.1` or `[::1]` (not `*.localhost`, which Node may resolve through DNS); any
    other site gets only an `OTTA_SETUP_TOKEN` set explicitly in the env. That throwaway token,
    `PUBLIC_E2E_SETUP_TOKEN` in `src/lib/setup-claim-contract.ts`, is public, so the gate

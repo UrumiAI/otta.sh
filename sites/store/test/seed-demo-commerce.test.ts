@@ -646,6 +646,13 @@ describe("devBypassRefusal", () => {
 		expect(message).toContain("http://127.0.0.1:4500/_emdash/admin/setup?setup_token=");
 	});
 
+	test("409 after the setup bypass was tried names that attempt's status", () => {
+		const message = devBypassRefusal("http://127.0.0.1:4500", 409, 403);
+		expect(message).toContain("HTTP 409");
+		expect(message).toContain("answered HTTP 403");
+		expect(message).toContain("/_emdash/admin/setup?setup_token=");
+	});
+
 	test("403 says the route is development-only", () => {
 		expect(devBypassRefusal("http://x", 403)).toContain("development-only");
 	});
