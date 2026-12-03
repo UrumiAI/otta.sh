@@ -1349,8 +1349,8 @@ payment webhook, an admin action) also starts the build if the tick has not, and
 day below is the UTC day of the first tick that sees the layout, not of the build: a deploy just
 before 00:00 UTC can have a request start the build's expensive first pass that day and the first
 tick land after midnight, so the held day is the day after it. A Free
-store that size should move to Workers Paid before this deploy: the hold below covers only the
-first of those days, and from the second the three capped legs run beside the rest of the build.
+store that size should move to Workers Paid before this deploy: the hold below covers only one
+of those days (the held day), and on every other day the three capped legs run beside the build.
 Every later plugin-row write then costs three index rows more (about 52 rows in all).
 
 **On Workers Free (a budget of 50 or less) the deploy day is held.** The first tick that sees a new
