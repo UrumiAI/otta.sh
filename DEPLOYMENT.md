@@ -1310,12 +1310,11 @@ having lines, or by being checked out). Known residuals, left as follow-ups:
 **Draining a backlog writes rows.** Each declared index is an expression index over the whole
 shared `_plugin_storage` table (see "Deploying it builds one index" below), so every row carries an
 entry in each of Otta's declared indexes, plus the table row, its composite primary key's autoindex and the
-host's own list index: writing or deleting one row is about 52 rows written on D1, and a pruned cart deletes two
-(the cart and its create-key record), about 104 with other plugins' indexes. (These row figures, here
-and below, were worked out with 49 indexes. Otta's layout declares **50** (counted by
-`storage-index-sync-cost.test.ts`; unchanged since `0.2.0`); the MCP add-on's audit log adds one more. So a write
-is about 53 rows, and each figure is about 2% low.) That is why a Free budget caps the
-drain at 300 carts a day: about 31,000 rows written, under a third of D1 Free's 100,000 a day, which
+host's own list index. Otta declares **50** indexes (counted by `storage-index-sync-cost.test.ts`),
+so writing or deleting one row is about 53 rows written on D1 (50 + the table row + the autoindex +
+the list index), before any other plugin's indexes; the MCP add-on's audit log adds a 51st, so 54 with
+it. A pruned cart deletes two (the cart and its create-key record), about 106 (2 × 53). That is why a Free budget caps the
+drain at 300 carts a day: about 31,800 rows written (300 × 106), under a third of D1 Free's 100,000 a day, which
 once spent fails every write (add-to-cart and checkout included) until the UTC reset. A store with
 N abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
 budget above 50) there is no daily cap (D1 bills rows written per million and has no daily
@@ -1323,7 +1322,7 @@ ceiling). There the leg deletes at most 50 carts a cadence, counted in its curso
 since it was last stamped. The leg's share stops a run sooner (about two dozen carts at the Paid preset,
 600); that run goes again in the same tick's second pass, on what the tick has left, or the next
 minute, with only what is left of the 50. So a backlog drains at most about 4,800 carts a day (96
-fifteen-minute cadences of 50), roughly 500,000 rows written, idle or under load. That holds when
+fifteen-minute cadences of 50), about 508,800 rows written (4,800 × 106), roughly 510,000, idle or under load. That holds when
 one tick, second pass included, reaches the 50 (an idle store at the Paid preset does) and the
 cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or 16). When
 other legs use the tick and the second pass cannot finish the 50, the cap lands a minute or two
@@ -1331,7 +1330,7 @@ later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the 
 with N abandoned carts drains them in N / ~4,500 days, and one whose abandoned-cart inflow exceeds
 ~4,500 a day never clears (a 500,000-cart backlog takes over 100 days). A code change raising
 `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also Free's per-run
-cap and the overlap overshoot), at about 104 rows written a cart. These figures are derived from
+cap and the overlap overshoot), at about 106 rows written a cart. These figures are derived from
 the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a cadence's, by
 one run (50 carts) per overlapping tick.
 
@@ -1340,9 +1339,9 @@ budget Workers Free can run) counts as Free. So a Workers Paid store left at 50 
 at 300 carts a day too (choose the Paid preset to drain faster). A Free store that abandons more
 than 300 empty carts a day never fully catches up; the rest wait their turn, untouched.
 `product-reconcile` has a daily cap of its own on Free (200 repairs and a reserve of 30
-deactivations, about 32,800 rows written; see "Rows written, and the daily repair cap" below), and
-so does the Reports backfill (#572, below). All three together write about 80,000–85,000 rows a
-day, which leaves about 15,000–20,000 for the store's traffic and the sweep's own cursor and
+deactivations, about 33,400 rows written; see "Rows written, and the daily repair cap" below), and
+so does the Reports backfill (#572, below). All three together write about 81,000–86,000 rows a
+day, which leaves about 14,000–19,000 for the store's traffic and the sweep's own cursor and
 tick-state writes.
 
 `stranded-holds` is a one-off repair (#631): it reads the inventory until one whole pass releases
@@ -1380,7 +1379,7 @@ is the UTC day of the first tick that sees the layout, not of the build: a deplo
 land after midnight, so the held day is the day after it. A store that size on Free should move
 to Workers Paid before this deploy: the hold below covers only one of those days (the held day),
 and on every other day the three capped legs run beside the build. Every later plugin-row write
-then costs three index rows more (about 52 rows in all). **Whatever its size, a store on Workers
+then costs three index rows more (about 53 rows in all). **Whatever its size, a store on Workers
 Free cannot finish this build under EmDash 1.5.x**: see the next paragraph.
 
 **EmDash's index sync cannot finish on Workers Free.** Under EmDash 1.5.x, a release that changes
@@ -1579,20 +1578,20 @@ preset the daily cap below holds it to 200 a day, about five days. "Publish chan
 product at once.
 
 **Rows written, and the daily repair cap.** By the same index model as "Draining a backlog writes
-rows" above, every `_plugin_storage` document write is about 52 rows written (49 declared indexes;
-50 in fact, see "Draining a backlog writes rows"), and a repair's sync is about three document writes (the upsert, the activate, the
-variant write) plus its SKU claims — about **156 rows written a product**. At the leg's own pace
+rows" above, every `_plugin_storage` document write is about 53 rows written (50 declared indexes
++ 3), and a repair's sync is about three document writes (the upsert, the activate, the
+variant write) plus its SKU claims — about **159 rows written a product** (3 × 53). At the leg's own pace
 (about 460 repairs a day) a first install over an existing catalogue, where every product has no
 commerce row, would write about 70,000 rows a day for days on end, which beside `prune-carts` and
 the store's own traffic passes D1 Free's 100,000 a day, after which every write fails until the UTC
 reset. So on the Workers Free preset the leg makes at most **200 syncs a UTC day** (counted in its
-cursor document): about 31,000 rows written.
+cursor document): about 31,800 rows written (200 × 159).
 
 The count is kept in thirds of a repair: a sync spends three, a lost unpublish's deactivation (one
 document write against a sync's three) spends one. Syncs stop at 600; deactivations may also spend a
 **reserve of 30** above it that no sync can touch, so a day the syncs spent in full — every day of a
 large first install — still deactivates up to 30 lost unpublishes. The reserve adds at most about
-1,560 rows written (30 × 52), so the leg's daily bound is about **32,800** (31,200 + 1,560). A lost
+1,590 rows written (30 × 53), so the leg's daily bound is about **33,400** (31,800 + 1,590). A lost
 unpublish leaves a withdrawn product on sale, where a lost publish only leaves one off sale, so a
 page's deactivations also go before its syncs. Only a repair's writes count — not the visit that
 checks it, not a product found in sync, not one its own hook synced first — and the count is kept
@@ -1637,9 +1636,9 @@ more stay nominated at the lap's place and are deactivated the next day, from th
 allowance. On Workers Paid there is no daily cap.
 
 Together the three capped legs bound the sweep's **daily rows written on Free** at about
-80,000–85,000 (79,600–84,800): `prune-carts` about 31,200 (300 carts), `product-reconcile` about
-32,800 (200 syncs and the reserve of 30 deactivations) and the Reports backfill about 15,600–20,800
-(100 days). That leaves about 15,000–20,000 (15,240–20,440) of D1 Free's 100,000 for the store's own
+81,000–86,000 (81,090–86,390): `prune-carts` about 31,800 (300 carts), `product-reconcile` about
+33,400 (200 syncs and the reserve of 30 deactivations) and the Reports backfill about 15,900–21,200
+(100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910) of D1 Free's 100,000 for the store's own
 traffic (carts, checkouts, orders, admin edits) and the sweep's own cursor and tick-state writes. On
 the deploy day of a new index layout none of the three spends its allowance (see "Deploying the
 Reports month cache" above). All three caps key off the **Background work per minute** setting the
