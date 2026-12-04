@@ -183,12 +183,18 @@ function trimUrl(value: string): string {
  * or when that attempt failed, this message is the result. `setupStatus` is the
  * attempt's HTTP status, when it was made.
  */
-export function devBypassRefusal(siteUrl: string, status: number, setupStatus?: number): string {
+export function devBypassRefusal(
+	siteUrl: string,
+	status: number,
+	setupStatus?: number | Error,
+): string {
 	const why =
 		status === 409
 			? setupStatus === undefined
 				? ` — setup is not complete: on a store not yet claimed, open the setup link first (the [otta-setup] log line, or ${siteUrl}/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), then ${siteUrl}/_emdash/api/setup/dev-bypass (or ?content=0 to skip the sample content) in that browser`
-				: ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) answered HTTP ${String(setupStatus)}${setupStatus === 403 ? ": on a store not yet claimed, open the setup link first (the [otta-setup] log line, or " + siteUrl + "/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), or set OTTA_SETUP_TOKEN for this script" : ""}`
+				: setupStatus instanceof Error
+					? ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) failed: ${setupStatus.message}`
+					: ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) answered HTTP ${String(setupStatus)}${setupStatus === 403 ? ": on a store not yet claimed, open the setup link first (the [otta-setup] log line, or " + siteUrl + "/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), or set OTTA_SETUP_TOKEN for this script" : ""}`
 			: status === 403
 				? " — that route is development-only"
 				: "";
@@ -251,6 +257,7 @@ export async function cmsAuthHeaders(
 	if (res.status === 409 && finishSetup === "with-content") {
 		await res.body?.cancel().catch(() => undefined);
 		let setupStatus = 0;
+		let setupError: Error | undefined;
 		for (let attempt = 1; attempt <= SETUP_ATTEMPTS; attempt++) {
 			try {
 				const setup = await fetch(`${siteUrl}/_emdash/api/setup/dev-bypass`, {
@@ -259,12 +266,14 @@ export async function cmsAuthHeaders(
 				});
 				await setup.body?.cancel().catch(() => undefined);
 				setupStatus = setup.status;
-			} catch {
-				setupStatus = 599;
+				setupError = undefined;
+			} catch (error) {
+				setupError = error instanceof Error ? error : new Error(String(error));
 			}
-			if (setupStatus < 500) break;
+			if (setupError === undefined && setupStatus < 500) break;
 			if (attempt < SETUP_ATTEMPTS) await new Promise((r) => setTimeout(r, retryDelayMs));
 		}
+		if (setupError !== undefined) throw new Error(devBypassRefusal(siteUrl, 409, setupError));
 		if (setupStatus >= 400) throw new Error(devBypassRefusal(siteUrl, 409, setupStatus));
 		console.info("[otta] completed the store's setup (setup dev-bypass)");
 		res = await signIn();
