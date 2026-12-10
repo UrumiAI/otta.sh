@@ -1,6 +1,6 @@
 {
 	"name": "@urumi.ai/otta-mcp",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Admin MCP tools for Otta: wraps the Otta EmDash plugin so an AI agent can run the store over EmDash's own MCP endpoint (/_emdash/api/mcp). Opt-in per site; every tool is admin-only and goes through the same guarded admin operations as the Otta admin.",
 	"homepage": "https://github.com/UrumiAI/otta.sh#readme",
 	"bugs": {
