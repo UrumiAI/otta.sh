@@ -1181,7 +1181,10 @@ neither counts as revenue, and neither expires at the checkout hold:
   unpaid orders per network at 2026-12-02 10:15 UTC" (or per buyer email, or both), from the
   plugin kv record `state:codLastCapRefusal`. The record is rewritten at most once a minute for
   the same cap, so its time can be up to a minute old, and saving the Cash on delivery settings
-  clears it. The worker log has a line for every refusal,
+  clears it. The throttle is per isolate, and a save clears only the isolate that handled it: a
+  checkout isolate that wrote the same cap(s) in the last minute stays silent for up to 60
+  seconds, so a refusal right after a save can take up to a minute to show in Store settings
+  (its log line still appears at once). The worker log has a line for every refusal,
   `[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired`, with the
   open counts and the caps (`byBuyer`, `perBuyer`, `byNetwork`, `perNetwork`); in a Cloudflare
   deployment, find it in the worker's logs (`wrangler tail`, or Workers Logs). Neither records
