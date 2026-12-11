@@ -52,12 +52,22 @@ overrides:
   # 4.5.4): a 4.6.6 target left two copies in the store and an unmet `zod` peer
   # on kumo and the MCP SDK. Drop once the vitest plugin pins >= 4.6.6.
   "zod@>=4.0.0 <4.6.7": 4.6.7
+  # miniflare (4.x and 5.x-alpha) and `@cloudflare/vite-plugin` 1.44.0 pin ws
+  # EXACTLY at 8.21.0; `@libsql/isomorphic-ws` (`^8.13.0`) sat on it too. Below the
+  # fix in 8.23.0 (GHSA-37g9-w4hg-h9qr, Dependabot #135). Scoped to 8.x. Drop once
+  # miniflare and the vite plugin pin >= 8.23.0.
+  "ws@>=8.0.0 <8.23.0": 8.23.0
   # The rest arrive through ranges that already admit the patched release, so the
   # lock merely sat on a vulnerable one; each pin is a floor for the vulnerable
   # line, and can go once the lock would resolve >= the fix on its own.
-  # dompurify <= 3.4.16 (Dependabot #101, #102, #103 — critical), via
-  # `@emdash-cms/admin` (`^3.3.2`).
-  "dompurify@>=3.0.0 <3.4.17": 3.4.17
+  # dompurify < 3.5.0 (Dependabot #101, #102, #103 — critical; #136, #137 —
+  # SAFE_FOR_TEMPLATES bypasses, fixed in 3.4.18 / 3.5.0), via `@emdash-cms/admin`
+  # (`^3.3.2`). 3.5.0 supersedes the earlier 3.4.17 pin.
+  "dompurify@>=3.0.0 <3.5.0": 3.5.0
+  # cross-spawn 7.0.6 (Dependabot #134, #138, #139 — Windows command/argument
+  # injection, fixed in 7.1.0 / 7.1.1), via `@modelcontextprotocol/sdk`
+  # (`^7.0.5`).
+  "cross-spawn@>=7.0.0 <7.1.1": 7.1.1
   # sanitize-html 2.18.0 (Dependabot #96), via `emdash` (`^2.17.1`).
   "sanitize-html@>=2.0.0 <2.18.1": 2.18.1
   # body-parser 2.x < 2.4.0 (Dependabot #105), via `express@5` in
