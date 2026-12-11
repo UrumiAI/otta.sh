@@ -131,7 +131,10 @@ Options considered:
    it, finishes setup itself then: `cmsAuthHeaders(..., { finishSetup: "with-content" })` calls
    `setup/dev-bypass` (sample content included, which that script prices; EmDash skips what
    exists, and a 5xx from a cold server is retried) with the claim cookie, and signs in again,
-   so one command seeds a fresh dev store. Every other caller (the e2e specs, global setup,
+   so one command seeds a fresh dev store. A dev store in passkey mode whose setup is
+   finished but has no user also gets the 409, so this path still calls
+   `setup/dev-bypass`, which re-runs `applySeed(..., includeContent: true)`. Sample entries a
+   developer deleted come back, since only entries that still exist are skipped. Every other caller (the e2e specs, global setup,
    `seed-e2e-orders`, `add-pricing-field`) never touches setup: a `409` is the error that says
    to open the setup link first.
    A script reads `.dev.vars` only for a `SITE_URL` on `localhost`,
