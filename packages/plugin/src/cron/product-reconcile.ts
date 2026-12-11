@@ -769,14 +769,14 @@ export async function reconcileProductCommerce(
 	const anomalies: string[] = [];
 	let repaired = 0;
 	let reachedEnd = false;
-	/** The current page is done: step past it (and end the pass after the last). */
-	const advance = (): void => {
+	/** Step past the done page; after the last, end the pass (an EMPTY one: `stamp` false). */
+	const advance = (stamp = true): void => {
 		state.cursor = state.next;
 		state.next = null;
 		state.pending = [];
 		state.interrupted = {};
 		if (state.cursor === null) {
-			state.lastPassStartedAt = state.passStartedAt;
+			if (stamp) state.lastPassStartedAt = state.passStartedAt;
 			state.passStartedAt = null;
 			reachedEnd = true;
 		}
@@ -921,7 +921,7 @@ export async function reconcileProductCommerce(
 				state.pending.push(...syncs);
 				state.next = page.hasMore && page.cursor !== undefined ? page.cursor : null;
 				if (state.pending.length === 0) {
-					advance();
+					advance(page.items.length > 0 || state.cursor !== null);
 					if (reachedEnd) break;
 					// Saved now: a later page the ceiling cuts short must not cost this one again.
 					await save();
