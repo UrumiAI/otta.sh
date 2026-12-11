@@ -135,6 +135,12 @@ applies the full seed including three sample products:
 http://localhost:4321/_emdash/api/setup/dev-bypass?redirect=/_emdash/admin
 ```
 
+On a fresh dev store, step 3's `seed-demo-commerce.ts` finishes setup itself, so you can skip
+the wizard and the bypass above: with no `EMDASH_TOKEN` set, when its dev sign-in
+(`/_emdash/api/auth/dev-bypass`) answers 409 it calls `/_emdash/api/setup/dev-bypass` with the
+sample content, signs in again and prices the products, as long as it can send the setup token
+(`OTTA_SETUP_TOKEN` in `sites/staging/.dev.vars`, or in its env).
+
 The seed creates the three sample products as CMS **content** only — prices and stock are
 commerce fields it does not touch — so give them some:
 
