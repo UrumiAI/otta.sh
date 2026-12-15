@@ -67,8 +67,9 @@ export interface ReportingStore {
 	 * sku would otherwise sit in this report permanently. The kind is only
 	 * known through a live product, so an orphan sku still lists (below).
 	 *
-	 * A sku claimed ONLY by a soft-deleted product — its own sku, or one of its
-	 * variants' — is OMITTED as well (issue #713). Its product is gone, so
+	 * A sku whose LAST HOLDER is a soft-deleted product — the product, or one of
+	 * its variants, still carrying the sku, with no live product holding it — is
+	 * OMITTED as well (issue #713). Its product is gone, so
 	 * nothing can restock it, and listed it would sit in the default report for
 	 * good. The omission is decided at read time and touches no stock: a restore
 	 * that re-claims the sku brings the row back, titled, and a live product
@@ -79,8 +80,8 @@ export interface ReportingStore {
 	 * A SECOND, DELIBERATELY DIFFERENT "low stock" lives at
 	 * `ProductCommerceStore`'s `ProductListFilter.lowStockThreshold`: this
 	 * report is INVENTORY-first (an orphan sku no product holds still lists
-	 * here, unless a deleted product was its last holder), while that filter is PRODUCT-first (a rowless product is
-	 * excluded there). Both are inclusive at the boundary today, so the two
+	 * here, unless a deleted product was its last holder), while that filter
+	 * is PRODUCT-first (a rowless product is excluded there). Both are inclusive at the boundary today, so the two
 	 * agree there, but they are independent definitions — a future change to
 	 * either one's boundary or absent-row rule must update both docs. They
 	 * also differ on kind: this report omits digital skus, while that filter

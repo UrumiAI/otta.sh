@@ -224,7 +224,10 @@ export class InMemoryReportingStore implements ReportingStore {
 	async lowStock(threshold: number): Promise<LowStockRow[]> {
 		const liveProduct = (sku: string): SeedProductTitleRow | undefined =>
 			this.#products.find((p) => p.sku === sku && (p.deletedAt ?? null) === null);
-		// Only a tombstone claims it: its product was deleted (#713, port doc).
+		// Its last holder was deleted (#713, port doc). The fake keeps no claim
+		// history, so it approximates "last holder" as "some tombstone carries the
+		// sku and no live row does" — the two agree on every state the shared
+		// harness can seed (a delete, a restore, a sku re-taken by a live row).
 		const retired = (sku: string): boolean =>
 			liveProduct(sku) === undefined &&
 			this.#products.some((p) => p.sku === sku && (p.deletedAt ?? null) !== null);

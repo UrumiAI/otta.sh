@@ -357,6 +357,50 @@ describeEachDialect("EmdashReportingStore seeded aggregates", (ctx) => {
 			expect(await h.store.lowStock(5)).toEqual([]);
 		});
 
+		test("a claim left LIVE on a deleted product (a crash before the release) still retires the sku", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-crash");
+			await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-CRASH"), title: "Crash Lamp" },
+				idempotencyKey("713-crash"),
+			);
+			await zeroStock("SKU-CRASH");
+			await products.softDelete(pid, idempotencyKey("713-crash-delete"));
+			// The crash residue: the tombstone committed, the claim release did not.
+			const claims = collectionOf<SkuOwnerDoc>(bound.storage, SKU_OWNERS_COLLECTION);
+			const released = await claims.get("SKU-CRASH");
+			if (released === null) throw new Error("soft delete left no claim on SKU-CRASH");
+			expect(released.live).toBe(false);
+			await claims.put("SKU-CRASH", { ...released, live: true });
+
+			expect(await h.store.lowStock(5)).toEqual([]);
+		});
+
+		test("a sku renamed away before the delete still lists untitled; the deleted product's own sku does not", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-renamed");
+			const first = await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-FIRST"), title: "Renamed Lamp" },
+				idempotencyKey("713-rename-seed"),
+			);
+			await zeroStock("SKU-FIRST");
+			const renamed = await products.updateCommerceFields(
+				{ productId: pid, sku: brandSku("SKU-SECOND") },
+				idempotencyKey("713-rename"),
+				first.updatedAt.toISOString(),
+			);
+			expect(renamed.ok).toBe(true);
+			await zeroStock("SKU-FIRST");
+			await zeroStock("SKU-SECOND");
+			await products.softDelete(pid, idempotencyKey("713-rename-delete"));
+
+			// SKU-FIRST's released claim names a product that no longer carries it, so
+			// the delete does not retire it (the pre-#713 orphan rule, unchanged).
+			expect(await h.store.lowStock(5)).toEqual([{ sku: "SKU-FIRST", onHand: 0, title: null }]);
+		});
+
 		test("a sku a deleted product released and a live one re-took lists under the live title", async () => {
 			const h = makeReportingHarness(bound.storage);
 			const { products, zeroStock } = await productStoreWithStock(h);

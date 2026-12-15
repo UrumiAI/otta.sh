@@ -5836,8 +5836,9 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 				// its own field, or "the product is called SKU-42" would be
 				// indistinguishable from "we do not know its name" and a renderer's
 				// `(untitled)` affordance would never fire. Four distinct causes yield
-				// null (no claim, a released claim, a claim held by a variant, a live
-				// product whose own title is null), which is why the assertion admits
+				// null (no claim, a claim released by a rename or a removed variant —
+				// a deleted product's sku is omitted instead, #713 — a claim held by a
+				// variant, a live product whose own title is null), which is why the assertion admits
 				// null rather than demanding the seeded title on both tiers.
 				expect(row.title === null || typeof row.title === "string").toBe(true);
 				expect(row.title).not.toBe(row.sku);
