@@ -52,6 +52,7 @@ import {
 	MissingVariantKeyError,
 	NO_TITLE,
 	resolveTitleWrite,
+	nextWatermarkIso,
 	upsertChangesOwnedFields,
 	SkuConflictError,
 	SkuHeldStockError,
@@ -852,7 +853,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// Pricing & inventory form saveable.
 				const next: ProductCommerceDoc = {
 					...applied,
-					updatedAt: upsertChangesOwnedFields(doc, applied) ? now : doc.updatedAt,
+					updatedAt: upsertChangesOwnedFields(doc, applied)
+						? nextWatermarkIso(doc.updatedAt, new Date(now))
+						: doc.updatedAt,
 				};
 				if (current === null) throw new Error("unreachable: a read row has a revision");
 				// The claim is re-asserted HERE, adjacent to the commit, so a takeover that
@@ -901,7 +904,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				contentUpdatedAt: input.contentUpdatedAt ?? null,
 				activeUpdatedAt: null,
 				createdAt: now,
-				updatedAt: now,
+				// A shell a variant wrote already carries a stamp; never step behind it.
+				updatedAt: nextWatermarkIso(doc?.updatedAt ?? null, new Date(now)),
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -1035,7 +1039,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				productKind: nextKind,
 				downloadAsset: nextAsset,
 				idempotencyKey: key,
-				updatedAt: this.#clock.now().toISOString(),
+				updatedAt: nextWatermarkIso(doc.updatedAt, this.#clock.now()),
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -1103,7 +1107,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				publishKey: publishKeyFor(active),
 				activeUpdatedAt: contentUpdatedAt,
 				idempotencyKey: key,
-				updatedAt: this.#clock.now().toISOString(),
+				updatedAt: nextWatermarkIso(doc.updatedAt, this.#clock.now()),
 			});
 			return written.applied ? casDone(undefined) : CAS_RETRY;
 		});
@@ -1137,7 +1141,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				publishKey: "inactive",
 				deletedAt: at,
 				idempotencyKey: key,
-				updatedAt: at,
+				updatedAt: nextWatermarkIso(doc.updatedAt, new Date(at)),
 			});
 			if (!written.applied) return CAS_RETRY;
 			if (claim !== null) await this.#releaseClaimAt(claim);
@@ -1208,7 +1212,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						? doc.activeUpdatedAt
 						: contentUpdatedAt,
 				idempotencyKey: key,
-				updatedAt: at,
+				updatedAt: nextWatermarkIso(doc.updatedAt, new Date(at)),
 			});
 			return written.applied ? casDone(undefined) : CAS_RETRY;
 		});
@@ -1321,7 +1325,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				orphanedAt: resurrecting ? null : existing.orphanedAt,
 				idempotencyKey: key,
 				contentUpdatedAt: input.contentUpdatedAt ?? existing.contentUpdatedAt,
-				updatedAt: now,
+				updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
 			};
 			// The re-assertion a resurrect owes, for the same reason every other sku-taking
 			// write owes one: the claim was proven when it was taken and this commit is
@@ -1447,7 +1451,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				sku: input.sku ?? existing.sku,
 				price: input.price ?? existing.price,
 				idempotencyKey: key,
-				updatedAt: this.#clock.now().toISOString(),
+				updatedAt: nextWatermarkIso(existing.updatedAt, this.#clock.now()),
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -1511,7 +1515,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						orphanedAt: at,
 						idempotencyKey: key,
 						contentUpdatedAt,
-						updatedAt: at,
+						updatedAt: nextWatermarkIso(existing.updatedAt, new Date(at)),
 					},
 				},
 			});
@@ -1609,7 +1613,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					orphanedAt: resurrecting ? null : existing.orphanedAt,
 					idempotencyKey: declare.key,
 					contentUpdatedAt,
-					updatedAt: now,
+					updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
 				};
 				changed = true;
 			}
@@ -1636,7 +1640,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						orphanedAt: now,
 						idempotencyKey: key,
 						contentUpdatedAt,
-						updatedAt: now,
+						updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
 					};
 					changed = true;
 				}

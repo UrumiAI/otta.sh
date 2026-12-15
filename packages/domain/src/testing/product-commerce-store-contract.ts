@@ -2226,6 +2226,141 @@ export function productCommerceStoreContract(
 			expect((await h.store.getByProductId(pid))?.taxClass).toBe("standard");
 		});
 
+		// -- #707: the edit watermark strictly increases, even inside one millisecond --
+		// `updatedAt` is ISO text at millisecond resolution. Two writes that land in
+		// the same millisecond used to stamp the SAME value, so a second writer still
+		// holding the first watermark passed the stale check and silently overwrote
+		// the first. Every write that moves the watermark must move it strictly
+		// forward: the clock here is frozen and never advanced, which is exactly the
+		// same-millisecond case.
+		describe("#707 the updatedAt watermark strictly increases on a frozen clock", () => {
+			test("two guarded edits in one millisecond: the second watermark is newer, and a writer holding the first is stale", async () => {
+				const h = await makeStore();
+				const pid = productId("prod-707-edit");
+				const seeded = await seedEditable(h, "prod-707-edit", { taxClass: "standard" });
+
+				const first = await h.store.updateCommerceFields(
+					{ productId: pid, taxClass: "reduced" },
+					idempotencyKey("707-edit-1"),
+					seeded.updatedAt.toISOString(),
+				);
+				if (!first.ok) throw new Error(`first edit refused: ${first.reason}`);
+				expect(first.product.updatedAt.getTime()).toBeGreaterThan(seeded.updatedAt.getTime());
+
+				// A second writer opened the form at the seed watermark: it lost the race.
+				const lost = await h.store.updateCommerceFields(
+					{ productId: pid, taxClass: "standard" },
+					idempotencyKey("707-edit-lost"),
+					seeded.updatedAt.toISOString(),
+				);
+				expect(lost).toMatchObject({ ok: false, reason: "stale" });
+				expect((await h.store.getByProductId(pid))?.taxClass).toBe("reduced");
+
+				// The first writer's next save, from the watermark it was handed, applies
+				// and moves the watermark again.
+				const second = await h.store.updateCommerceFields(
+					{ productId: pid, taxClass: "standard" },
+					idempotencyKey("707-edit-2"),
+					first.product.updatedAt.toISOString(),
+				);
+				if (!second.ok) throw new Error(`second edit refused: ${second.reason}`);
+				expect(second.product.updatedAt.getTime()).toBeGreaterThan(
+					first.product.updatedAt.getTime(),
+				);
+				expect((await h.store.getByProductId(pid))?.updatedAt.toISOString()).toBe(
+					second.product.updatedAt.toISOString(),
+				);
+			});
+
+			test("an owned-field sync upsert in the same millisecond as the seed advances updatedAt, and the edit opened before it is stale", async () => {
+				const h = await makeStore();
+				const pid = productId("prod-707-sync");
+				const seeded = await seedEditable(h, "prod-707-sync", { taxClass: "standard" });
+
+				const synced = await h.store.upsert(
+					{
+						productId: pid,
+						title: "Renamed in the CMS",
+						contentUpdatedAt: "2026-07-26T11:00:00.000Z",
+					},
+					idempotencyKey("707-sync"),
+				);
+				expect(synced.updatedAt.getTime()).toBeGreaterThan(seeded.updatedAt.getTime());
+
+				const edit = await h.store.updateCommerceFields(
+					{ productId: pid, taxClass: "reduced" },
+					idempotencyKey("707-edit"),
+					seeded.updatedAt.toISOString(),
+				);
+				expect(edit).toMatchObject({ ok: false, reason: "stale" });
+			});
+
+			test("the publish gate, a soft delete and a restore each move updatedAt strictly forward", async () => {
+				const h = await makeStore();
+				const pid = productId("prod-707-life");
+				const seeded = await seedEditable(h, "prod-707-life");
+				const stamps = [seeded.updatedAt.getTime()];
+				const stamp = async (): Promise<void> => {
+					const row = await h.store.getByProductId(pid);
+					if (row === null) throw new Error("prod-707-life vanished");
+					stamps.push(row.updatedAt.getTime());
+				};
+
+				await h.store.activate(pid, idempotencyKey("707-act"), "2026-07-26T10:00:00.000Z");
+				await stamp();
+				await h.store.deactivate(pid, idempotencyKey("707-deact"), "2026-07-26T10:01:00.000Z");
+				await stamp();
+				await h.store.softDelete(pid, idempotencyKey("707-del"));
+				await stamp();
+				await h.store.restore(pid, idempotencyKey("707-restore"), "2099-01-01T00:00:00.000Z");
+				await stamp();
+
+				for (let i = 1; i < stamps.length; i++) {
+					expect(stamps[i]).toBeGreaterThan(stamps[i - 1] ?? Number.POSITIVE_INFINITY);
+				}
+			});
+
+			test("two guarded variant edits in one millisecond: the second watermark is newer, and a writer holding the first is stale", async () => {
+				const h = await makeStore();
+				const pid = productId("prod-707-var");
+				await seedEditable(h, "prod-707-var");
+				const declared = await h.store.upsertVariant(
+					{
+						productId: pid,
+						variantKey: "large",
+						title: "Large",
+						contentUpdatedAt: "2026-07-10T00:00:00.000Z",
+					},
+					idempotencyKey("707-declare"),
+				);
+
+				const first = await h.store.updateVariantFields(
+					{ productId: pid, variantKey: "large", price: money(cents(1100), currency("USD")) },
+					idempotencyKey("707-var-1"),
+					declared.updatedAt.toISOString(),
+				);
+				if (!first.ok) throw new Error(`first variant edit refused: ${first.reason}`);
+				expect(first.variant.updatedAt.getTime()).toBeGreaterThan(declared.updatedAt.getTime());
+
+				const lost = await h.store.updateVariantFields(
+					{ productId: pid, variantKey: "large", price: money(cents(1200), currency("USD")) },
+					idempotencyKey("707-var-lost"),
+					declared.updatedAt.toISOString(),
+				);
+				expect(lost).toMatchObject({ ok: false, reason: "stale" });
+
+				const second = await h.store.updateVariantFields(
+					{ productId: pid, variantKey: "large", price: money(cents(1300), currency("USD")) },
+					idempotencyKey("707-var-2"),
+					first.variant.updatedAt.toISOString(),
+				);
+				if (!second.ok) throw new Error(`second variant edit refused: ${second.reason}`);
+				expect(second.variant.updatedAt.getTime()).toBeGreaterThan(
+					first.variant.updatedAt.getTime(),
+				);
+			});
+		});
+
 		// One row per field `upsert` writes, so dropping any comparison from
 		// `upsertChangesOwnedFields` fails exactly its row. `prior` is an extra write
 		// a row needs to have something to change FROM (a stored rejection).
