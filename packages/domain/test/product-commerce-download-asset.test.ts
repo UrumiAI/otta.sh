@@ -125,8 +125,7 @@ describe("updateProductCommerceFields — downloadAsset validation", () => {
 				{ productCommerce, inventory },
 				{ productId: PID, downloadAsset: null },
 				idempotencyKey("detach-stale"),
-				// A watermark the row has never had (this suite's clock is fixed, so
-				// every write stamps the same instant).
+				// A watermark the row has never had.
 				"2020-01-01T00:00:00.000Z",
 			);
 			expect(res.ok).toBe(false);
