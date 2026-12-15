@@ -392,6 +392,9 @@ describeEachDialect("EmdashReportingStore seeded aggregates", (ctx) => {
 				first.updatedAt.toISOString(),
 			);
 			expect(renamed.ok).toBe(true);
+			// Deliberately put a row back under the OLD sku: this pins how the report reads
+			// a released claim naming a product that no longer carries the sku, not the
+			// exact inventory a rename leaves behind.
 			await zeroStock("SKU-FIRST");
 			await zeroStock("SKU-SECOND");
 			await products.softDelete(pid, idempotencyKey("713-rename-delete"));

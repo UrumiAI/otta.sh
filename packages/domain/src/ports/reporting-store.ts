@@ -81,8 +81,9 @@ export interface ReportingStore {
 	 * `ProductCommerceStore`'s `ProductListFilter.lowStockThreshold`: this
 	 * report is INVENTORY-first (an orphan sku no product holds still lists
 	 * here, unless a deleted product was its last holder), while that filter
-	 * is PRODUCT-first (a rowless product is excluded there). Both are inclusive at the boundary today, so the two
-	 * agree there, but they are independent definitions — a future change to
+	 * is PRODUCT-first (a rowless product is excluded there). Both are
+	 * inclusive at the boundary today, so the two agree there, but they are
+	 * independent definitions — a future change to
 	 * either one's boundary or absent-row rule must update both docs. They
 	 * also differ on kind: this report omits digital skus, while that filter
 	 * leaves kind to its own `productKind` axis.
