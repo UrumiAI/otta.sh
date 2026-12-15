@@ -54,9 +54,10 @@ overrides:
   "zod@>=4.0.0 <4.6.7": 4.6.7
   # miniflare (4.x and 5.x-alpha) and `@cloudflare/vite-plugin` 1.44.0 pin ws
   # EXACTLY at 8.21.0; `@libsql/isomorphic-ws` (`^8.13.0`) sat on it too. Below the
-  # fix in 8.23.0 (GHSA-37g9-w4hg-h9qr, Dependabot #135). Scoped to 8.x. Drop once
-  # miniflare and the vite plugin pin >= 8.23.0.
-  "ws@>=8.0.0 <8.23.0": 8.23.0
+  # fix in 8.23.2 (GHSA-37g9-w4hg-h9qr, Dependabot #135; also GHSA-rx28-c24h-x234
+  # and GHSA-w7p6-25gg-jppr). Scoped to 8.x. Drop once miniflare and the vite
+  # plugin pin >= 8.23.2.
+  "ws@>=8.0.0 <8.23.2": 8.23.2
   # The rest arrive through ranges that already admit the patched release, so the
   # lock merely sat on a vulnerable one; each pin is a floor for the vulnerable
   # line, and can go once the lock would resolve >= the fix on its own.
