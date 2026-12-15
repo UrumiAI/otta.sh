@@ -224,8 +224,15 @@ export class InMemoryReportingStore implements ReportingStore {
 	async lowStock(threshold: number): Promise<LowStockRow[]> {
 		const liveProduct = (sku: string): SeedProductTitleRow | undefined =>
 			this.#products.find((p) => p.sku === sku && (p.deletedAt ?? null) === null);
+		// Only a tombstone claims it: its product was deleted (#713, port doc).
+		const retired = (sku: string): boolean =>
+			liveProduct(sku) === undefined &&
+			this.#products.some((p) => p.sku === sku && (p.deletedAt ?? null) !== null);
 		return this.#inventory
-			.filter((r) => r.onHand <= threshold && liveProduct(r.sku)?.productKind !== "digital")
+			.filter(
+				(r) =>
+					r.onHand <= threshold && !retired(r.sku) && liveProduct(r.sku)?.productKind !== "digital",
+			)
 			.toSorted((a, b) =>
 				a.onHand === b.onHand ? a.sku.localeCompare(b.sku) : a.onHand - b.onHand,
 			)
