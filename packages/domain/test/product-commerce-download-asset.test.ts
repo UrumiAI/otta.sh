@@ -49,12 +49,16 @@ describe("updateProductCommerceFields — downloadAsset validation", () => {
 		);
 	});
 
-	function edit(downloadAsset: DownloadAsset | null, key = "edit-1", pid: ProductId = PID) {
+	// Each edit passes the row's CURRENT watermark, as an open form re-read after a
+	// save would: a second edit on the seed's watermark is stale once the first has
+	// applied (#707), even on this frozen clock.
+	async function edit(downloadAsset: DownloadAsset | null, key = "edit-1", pid: ProductId = PID) {
+		const current = await productCommerce.getByProductId(pid);
 		return updateProductCommerceFields(
 			{ productCommerce, inventory },
 			{ productId: pid, downloadAsset },
 			idempotencyKey(key),
-			seeded.updatedAt.toISOString(),
+			(current?.updatedAt ?? seeded.updatedAt).toISOString(),
 		);
 	}
 
@@ -121,8 +125,7 @@ describe("updateProductCommerceFields — downloadAsset validation", () => {
 				{ productCommerce, inventory },
 				{ productId: PID, downloadAsset: null },
 				idempotencyKey("detach-stale"),
-				// A watermark the row has never had (this suite's clock is fixed, so
-				// every write stamps the same instant).
+				// A watermark the row has never had.
 				"2020-01-01T00:00:00.000Z",
 			);
 			expect(res.ok).toBe(false);

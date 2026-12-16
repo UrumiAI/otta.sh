@@ -2,6 +2,7 @@ import { cents, currency as toCurrency, money } from "../money/cents.js";
 import type { IdempotencyKey, ProductId, Sku } from "../money/ids.js";
 import type { Clock } from "../ports/clock.js";
 import { NO_TITLE, resolveTitleWrite } from "../product-commerce/title-write.js";
+import { nextWatermark } from "../product-commerce/next-watermark.js";
 import { upsertChangesOwnedFields } from "../product-commerce/upsert-owned-fields.js";
 import type {
 	ApplyVariantSyncInput,
@@ -262,7 +263,9 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			// sync watermark above are stamped either way.
 			const updated: ProductCommerce = {
 				...applied,
-				updatedAt: upsertChangesOwnedFields(existing, applied) ? now : existing.updatedAt,
+				updatedAt: upsertChangesOwnedFields(existing, applied)
+					? nextWatermark(existing.updatedAt, now)
+					: existing.updatedAt,
 			};
 			this.#rows.set(input.productId, updated);
 			return updated;
@@ -429,7 +432,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			productKind: nextKind,
 			downloadAsset: nextAsset === null ? null : { ...nextAsset },
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		};
 		this.#rows.set(input.productId, updated);
 		return { ok: true, product: updated };
@@ -520,7 +523,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			...existing,
 			active: true,
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		});
 		this.#activeWatermark.set(productId, contentUpdatedAt);
 	}
@@ -545,7 +548,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			...existing,
 			active: false,
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		});
 		this.#activeWatermark.set(productId, contentUpdatedAt);
 	}
@@ -568,7 +571,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			active: false,
 			deletedAt: this.#clock.now(),
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		});
 	}
 
@@ -593,7 +596,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			sku: keep ? s : null,
 			deletedAt: null,
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		});
 		// The draft's gate watermark: a publish older than the restore is stale. It
 		// never moves BACKWARDS, so a newer publish's watermark survives a late restore.
@@ -819,7 +822,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 				idempotencyKey: key,
 				contentUpdatedAt:
 					input.contentUpdatedAt !== undefined ? input.contentUpdatedAt : existing.contentUpdatedAt,
-				updatedAt: now,
+				updatedAt: nextWatermark(existing.updatedAt, now),
 			};
 			this.#variants.set(id, updated);
 			return updated;
@@ -909,7 +912,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			sku: input.sku !== undefined ? input.sku : existing.sku,
 			price: input.price !== undefined ? input.price : existing.price,
 			idempotencyKey: key,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		};
 		this.#variants.set(id, updated);
 		return { ok: true, variant: updated };
@@ -939,7 +942,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			orphanedAt: this.#clock.now(),
 			idempotencyKey: key,
 			contentUpdatedAt,
-			updatedAt: this.#clock.now(),
+			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
 		});
 	}
 

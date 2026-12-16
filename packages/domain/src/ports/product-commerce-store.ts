@@ -551,6 +551,10 @@ export interface ProductCommerce {
 	 * `upsertChangesOwnedFields`, issue #153): a CMS save that re-sends what the
 	 * row already holds stamps its key and `contentUpdatedAt` and leaves this
 	 * alone, so it cannot make a form that conflicts with nothing stale.
+	 *
+	 * A write that DOES move it moves it STRICTLY forward (`nextWatermark`, issue
+	 * #707): two writes in one millisecond never share a stamp, so a writer still
+	 * holding the earlier one is always `stale`.
 	 */
 	updatedAt: Date;
 }
@@ -1459,6 +1463,8 @@ export interface ProductVariant {
 	 *  correct here where the product's publish gate needed a second. */
 	contentUpdatedAt: string | null;
 	createdAt: Date;
+	/** The guarded variant edit's compare-and-set watermark; every write that
+	 *  stamps it moves it STRICTLY forward (`nextWatermark`, issue #707). */
 	updatedAt: Date;
 }
 
