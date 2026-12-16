@@ -1309,32 +1309,31 @@ having lines, or by being checked out). Known residuals, left as follow-ups:
 
 **Draining a backlog writes rows.** Each declared index is an expression index over the whole
 shared `_plugin_storage` table (see "Deploying it builds one index" below), so every row carries an
-entry in each of Otta's declared indexes, plus the table row, its composite primary key's autoindex and the
-host's own list index. Otta declares **50** indexes (counted by `storage-index-sync-cost.test.ts`),
-so writing or deleting one row is about 53 rows written on D1 (50 + the table row + the autoindex +
-the list index), before any other plugin's indexes; the MCP add-on's audit log adds a 51st, so 54
-with it. A pruned cart deletes two (the cart and its create-key record), about 106 (2 × 53). That is
-why a Free budget caps the drain at 300 carts a day: about 31,800 rows written (300 × 106), under a
-third of D1 Free's 100,000 a day, which once spent fails every write (add-to-cart and checkout
-included) until the UTC reset. A store with
-N abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
+entry in each of Otta's declared indexes, plus the table row, its composite primary key's autoindex
+and the host's own list index. Otta declares **50** indexes (counted by
+`storage-index-sync-cost.test.ts`), so writing or deleting one row is about 53 rows written on D1
+(50 + the table row + the autoindex + the list index), before any other plugin's indexes; the MCP
+add-on's audit log adds a 51st, so 54 with it. A pruned cart deletes two (the cart and its
+create-key record), about 106 (2 × 53). That is why a Free budget caps the drain at 300 carts a
+day: about 31,800 rows written (300 × 106), under a third of D1 Free's 100,000 a day, which once
+spent fails every write (add-to-cart and checkout included) until the UTC reset. A store with N
+abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
 budget above 50) there is no daily cap (D1 bills rows written per million and has no daily
 ceiling). There the leg deletes at most 50 carts a cadence, counted in its cursor across every run
-since it was last stamped. The leg's share stops a run sooner (about two dozen carts at the Paid preset,
-600); that run goes again in the same tick's second pass, on what the tick has left, or the next
-minute, with only what is left of the 50. So a backlog drains at most about 4,800 carts a day (96
-fifteen-minute cadences of 50), about 508,800 rows written (4,800 × 106), idle or under load. That
-holds when one tick, second pass included, reaches the 50 (an idle store at the Paid preset does)
-and the cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or
-16). When other legs use the tick and the second pass cannot finish the 50, the cap lands a
-minute or two later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the
-budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
-abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100
-days). A code change raising
-`ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also Free's per-run
-cap and the overlap overshoot), at about 106 rows written a cart. These figures are derived from
-the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a cadence's, by
-one run (50 carts) per overlapping tick.
+since it was last stamped. The leg's share stops a run sooner (about two dozen carts at the Paid
+preset, 600); that run goes again in the same tick's second pass, on what the tick has left, or the
+next minute, with only what is left of the 50. So a backlog drains at most about 4,800 carts a day
+(96 fifteen-minute cadences of 50), about 508,800 rows written (4,800 × 106), idle or under load.
+That holds when one tick, second pass included, reaches the 50 (an idle store at the Paid preset
+does) and the cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15
+or 16). When other legs use the tick and the second pass cannot finish the 50, the cap lands a
+minute or two later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the budget:
+a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose abandoned-cart
+inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100 days). A code
+change raising `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also
+Free's per-run cap and the overlap overshoot), at about 106 rows written a cart. These figures are
+derived from the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a
+cadence's, by one run (50 carts) per overlapping tick.
 
 The cap keys off the **Background work per minute** setting, not the plan: 50 or less (every
 budget Workers Free can run) counts as Free. So a Workers Paid store left at 50 or below is capped
@@ -1640,14 +1639,13 @@ allowance. On Workers Paid there is no daily cap.
 Together the three capped legs bound the sweep's **daily rows written on Free** at about
 81,000–86,000 (81,090–86,390): `prune-carts` about 31,800 (300 carts), `product-reconcile` about
 33,400 (200 syncs and the reserve of 30 deactivations) and the Reports backfill about 15,900–21,200
-(100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910)
-of D1 Free's 100,000 for the store's own
-traffic (carts, checkouts, orders, admin edits) and the sweep's own cursor and tick-state writes. On
-the deploy day of a new index layout none of the three spends its allowance (see "Deploying the
-Reports month cache" above). All three caps key off the **Background work per minute** setting the
-same way — 50 or less counts as Free — and all three are derived from the index model, not measured
-on D1.
-Overlapping ticks can pass the day's repair cap by at most one run's repairs.
+(100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910) of D1 Free's
+100,000 for the store's own traffic (carts, checkouts, orders, admin edits) and the sweep's own
+cursor and tick-state writes. On the deploy day of a new index layout none of the three spends its
+allowance (see "Deploying the Reports month cache" above). All three caps key off the **Background
+work per minute** setting the same way — 50 or less counts as Free — and all three are derived from
+the index model, not measured on D1. Overlapping ticks can pass the day's repair cap by at most one
+run's repairs.
 
 What it does not repair: a **leaked price** from before PR 1b (the sync carries no commercial
 field and the published content holds no price to compare against — re-price it in Pricing &
