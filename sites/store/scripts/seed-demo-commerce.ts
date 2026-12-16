@@ -177,24 +177,40 @@ function trimUrl(value: string): string {
 }
 
 /**
+ * A thrown fetch as one line. Node's fetch (undici) throws `TypeError("fetch
+ * failed")` and keeps the real reason on `error.cause`, so add the cause's
+ * message and `code`. Only those two strings: never the error object itself.
+ */
+function describeFetchError(error: Error): string {
+	const cause: unknown = error.cause;
+	if (!(cause instanceof Error)) return error.message;
+	const code = (cause as Error & { code?: unknown }).code;
+	const detail =
+		typeof code === "string" && !cause.message.includes(code)
+			? `${cause.message} [${code}]`
+			: cause.message;
+	return `${error.message} (${detail})`;
+}
+
+/**
  * Why `/_emdash/api/auth/dev-bypass` gave no session, as a message. Since EmDash
  * 1.5.0 (emdash #4711) it answers 409 SETUP_REQUIRED until setup is complete.
  * Only a caller that opts in (`finishSetup`) finishes setup itself; for any other,
- * or when that attempt failed, this message is the result. `setupStatus` is the
- * attempt's HTTP status, when it was made.
+ * or when that attempt failed, this message is the result. `setupOutcome` is the
+ * attempt's HTTP status, or the error its fetch threw, when it was made.
  */
 export function devBypassRefusal(
 	siteUrl: string,
 	status: number,
-	setupStatus?: number | Error,
+	setupOutcome?: number | Error,
 ): string {
 	const why =
 		status === 409
-			? setupStatus === undefined
+			? setupOutcome === undefined
 				? ` — setup is not complete: on a store not yet claimed, open the setup link first (the [otta-setup] log line, or ${siteUrl}/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), then ${siteUrl}/_emdash/api/setup/dev-bypass (or ?content=0 to skip the sample content) in that browser`
-				: setupStatus instanceof Error
-					? ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) failed: ${setupStatus.message}`
-					: ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) answered HTTP ${String(setupStatus)}${setupStatus === 403 ? ": on a store not yet claimed, open the setup link first (the [otta-setup] log line, or " + siteUrl + "/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), or set OTTA_SETUP_TOKEN for this script" : ""}`
+				: setupOutcome instanceof Error
+					? ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) failed: ${describeFetchError(setupOutcome)}`
+					: ` — setup is not complete, and finishing it (${siteUrl}/_emdash/api/setup/dev-bypass) answered HTTP ${String(setupOutcome)}${setupOutcome === 403 ? ": on a store not yet claimed, open the setup link first (the [otta-setup] log line, or " + siteUrl + "/_emdash/admin/setup?setup_token= followed by OTTA_SETUP_TOKEN), or set OTTA_SETUP_TOKEN for this script" : ""}`
 			: status === 403
 				? " — that route is development-only"
 				: "";
@@ -209,7 +225,7 @@ export interface CmsAuthOptions {
 	 *  the sample entries; EmDash skips what is already there) and sign in again.
 	 *  Only the seed script that needs those entries opts in. */
 	finishSetup?: "with-content";
-	/** Wait between tries of the setup call on a 5xx; tests shorten it. */
+	/** Wait between tries of the setup call on a 5xx or a thrown fetch; tests shorten it. */
 	retryDelayMs?: number;
 }
 
@@ -273,7 +289,8 @@ export async function cmsAuthHeaders(
 			if (setupError === undefined && setupStatus < 500) break;
 			if (attempt < SETUP_ATTEMPTS) await new Promise((r) => setTimeout(r, retryDelayMs));
 		}
-		if (setupError !== undefined) throw new Error(devBypassRefusal(siteUrl, 409, setupError));
+		if (setupError !== undefined)
+			throw new Error(devBypassRefusal(siteUrl, 409, setupError), { cause: setupError });
 		if (setupStatus >= 400) throw new Error(devBypassRefusal(siteUrl, 409, setupStatus));
 		console.info("[otta] completed the store's setup (setup dev-bypass)");
 		res = await signIn();

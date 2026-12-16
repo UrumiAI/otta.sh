@@ -32,14 +32,19 @@ afterEach(() => {
 });
 
 describe("a fresh dev store whose setup call throws a network error", () => {
-	test("the error says the setup call failed with the real message, not HTTP 599", async () => {
+	test("the error says the setup call failed with the cause, not HTTP 599", async () => {
 		let setupCalls = 0;
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string) => {
 				if (url.includes("/setup/dev-bypass")) {
 					setupCalls++;
-					throw new TypeError("fetch failed: ECONNREFUSED");
+					// undici's real shape: a generic message, the reason on `cause`.
+					throw new TypeError("fetch failed", {
+						cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:4500"), {
+							code: "ECONNREFUSED",
+						}),
+					});
 				}
 				return new Response(null, { status: 409 });
 			}),
@@ -54,7 +59,8 @@ describe("a fresh dev store whose setup call throws a network error", () => {
 
 		expect(setupCalls).toBe(SETUP_ATTEMPTS);
 		expect(message).toContain(`finishing it (${LOCAL}/_emdash/api/setup/dev-bypass) failed:`);
-		expect(message).toMatch(/failed: .*ECONNREFUSED/);
+		expect(message).toMatch(/failed: fetch failed .*ECONNREFUSED/);
+		expect(message).toContain("connect ECONNREFUSED 127.0.0.1:4500");
 		expect(message).not.toMatch(/HTTP 599/);
 	});
 });
