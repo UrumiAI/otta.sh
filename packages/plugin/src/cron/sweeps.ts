@@ -245,6 +245,7 @@ import {
 	readBackgroundWork,
 	WORKERS_FREE_MAX_QUERY_BUDGET,
 } from "./background-work-setting.js";
+import { mergedStaysQuiet } from "./leg-outcome-merge.js";
 import type { SweepCursorStore } from "./sweep-cursor-store.js";
 import {
 	CONTENT_LIST_QUERIES,
@@ -1503,8 +1504,7 @@ export async function runCommerceSweeps(
 				: {}),
 		};
 		if (outcome.incomplete !== true) delete (legs[earlier] as { incomplete?: true }).incomplete;
-		// Quiet only while the LAST go was: a second go that stopped for another reason is news.
-		if (outcome.quiet !== true) delete (legs[earlier] as { quiet?: true }).quiet;
+		if (!mergedStaysQuiet(first, outcome)) delete (legs[earlier] as { quiet?: true }).quiet;
 	};
 
 	const run = async (
