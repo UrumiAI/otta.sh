@@ -12,6 +12,7 @@ import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { BACKGROUND_WORK_KEY } from "../src/cron/background-work-setting.js";
 import { runCommerceSweeps, SWEEP_TASK_NAME } from "../src/cron/index.js";
+import { mergedStaysQuiet } from "../src/cron/leg-outcome-merge.js";
 import { reconcileProductCommerce } from "../src/cron/product-reconcile.js";
 import { fakeCms, memoryCursors, sweepContext } from "./cron-sweep-fixtures.js";
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
@@ -79,5 +80,56 @@ describe("the second pass merging a quiet run into a news run", () => {
 
 		const lines = vi.mocked(console.log).mock.calls.map((args) => String(args[0]));
 		expect(lines.some((line) => line.includes("cron sweep used"))).toBe(true);
+	});
+
+	test("a share-stopped quiet run then a quiet second go stays quiet: the merged leg keeps quiet and the tick logs no summary line", async () => {
+		const stub = vi.mocked(reconcileProductCommerce);
+		// First pass: its share stopped it at the lap's page gate, nothing repaired — quiet.
+		stub.mockImplementationOnce(async (_ctx, _rows, _content, _cursors, legBudget) => {
+			legBudget.stopped = true;
+			return { count: 0, incomplete: true as const, quiet: true as const };
+		});
+		// Second pass: on what the tick had left, it reached the page gate again — quiet.
+		stub.mockImplementationOnce(async () => ({
+			count: 0,
+			incomplete: true as const,
+			quiet: true as const,
+		}));
+
+		const cms = fakeCms();
+		cms.listEmpty = true;
+		const ctx = sweepContext(storage, undefined, { [BACKGROUND_WORK_KEY]: PAID }, cms);
+		const summary = await runCommerceSweeps(ctx, SWEEP_TASK_NAME, {
+			cursors: memoryCursors(),
+			now: NOW,
+		});
+
+		expect(stub).toHaveBeenCalledTimes(2);
+		expect(errors).toEqual([]);
+
+		const merged = summary.legs.find((entry) => entry.leg === "product-reconcile");
+		if (merged === undefined) throw new Error("no product-reconcile leg in the summary");
+		expect(merged.count).toBe(0);
+		expect(merged.incomplete).toBe(true);
+		expect(merged.quiet).toBe(true);
+
+		const lines = vi.mocked(console.log).mock.calls.map((args) => String(args[0]));
+		expect(lines.some((line) => line.includes("cron sweep used"))).toBe(false);
+	});
+});
+
+describe("mergedStaysQuiet", () => {
+	const quiet = { incomplete: true, quiet: true } as const;
+	const news = { incomplete: true } as const;
+	test.each([
+		["quiet then quiet", quiet, quiet, true],
+		["news (incomplete, not quiet) then quiet", news, quiet, false],
+		["quiet then news", quiet, news, false],
+		["news then news", news, news, false],
+		// A complete first run is never re-run, so this is unreachable today; pinned so
+		// the rule stays total if a second pass ever follows one.
+		["complete, not quiet, then quiet (unreachable today)", {}, quiet, true],
+	])("%s", (_name, first, second, expected) => {
+		expect(mergedStaysQuiet(first, second)).toBe(expected);
 	});
 });
