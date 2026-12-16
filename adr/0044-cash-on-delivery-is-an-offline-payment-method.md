@@ -264,10 +264,11 @@ orders on the next tick. The Settings copy says so.
        isolate and needs no read; a fresh isolate writes once more. The time shown can be up
        to a minute old.
      - Saving the Cash on delivery settings clears the record (fail-soft), so the line speaks
-       only of refusals under the caps as last saved. The save clears only its own isolate's
-       memo: a checkout isolate that wrote the same cap(s) in the last minute stays silent for
-       up to 60 s, so a refusal right after a save can take up to a minute to show in Store
-       settings. The log line still appears at once.
+       only of refusals under the caps as last saved. The save deletes the record but resets
+       the throttle only in its own isolate: a checkout isolate that wrote the same cap(s) in
+       the last minute records nothing until that minute is up, so a refusal right after a
+       save may not show in Store settings at all. The line comes back with the next refusal
+       after that minute, or one handled by another isolate. The log line appears at once.
      - DEPLOYMENT.md §3 says how to read both and how to raise a cap.
    - The caps are soft under a true race: two simultaneous placements may both pass. The per-IP
      write limit bounds that.
