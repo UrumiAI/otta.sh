@@ -1312,23 +1312,25 @@ shared `_plugin_storage` table (see "Deploying it builds one index" below), so e
 entry in each of Otta's declared indexes, plus the table row, its composite primary key's autoindex and the
 host's own list index. Otta declares **50** indexes (counted by `storage-index-sync-cost.test.ts`),
 so writing or deleting one row is about 53 rows written on D1 (50 + the table row + the autoindex +
-the list index), before any other plugin's indexes; the MCP add-on's audit log adds a 51st, so 54 with
-it. A pruned cart deletes two (the cart and its create-key record), about 106 (2 × 53). That is why a Free budget caps the
-drain at 300 carts a day: about 31,800 rows written (300 × 106), under a third of D1 Free's 100,000 a day, which
-once spent fails every write (add-to-cart and checkout included) until the UTC reset. A store with
+the list index), before any other plugin's indexes; the MCP add-on's audit log adds a 51st, so 54
+with it. A pruned cart deletes two (the cart and its create-key record), about 106 (2 × 53). That is
+why a Free budget caps the drain at 300 carts a day: about 31,800 rows written (300 × 106), under a
+third of D1 Free's 100,000 a day, which once spent fails every write (add-to-cart and checkout
+included) until the UTC reset. A store with
 N abandoned carts on its first day drains them in about N / 300 days on Free. On Workers Paid (a
 budget above 50) there is no daily cap (D1 bills rows written per million and has no daily
 ceiling). There the leg deletes at most 50 carts a cadence, counted in its cursor across every run
 since it was last stamped. The leg's share stops a run sooner (about two dozen carts at the Paid preset,
 600); that run goes again in the same tick's second pass, on what the tick has left, or the next
 minute, with only what is left of the 50. So a backlog drains at most about 4,800 carts a day (96
-fifteen-minute cadences of 50), about 508,800 rows written (4,800 × 106), roughly 510,000, idle or under load. That holds when
-one tick, second pass included, reaches the 50 (an idle store at the Paid preset does) and the
-cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or 16). When
-other legs use the tick and the second pass cannot finish the 50, the cap lands a minute or two
-later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the budget: a Paid store
-with N abandoned carts drains them in N / ~4,500 days, and one whose abandoned-cart inflow exceeds
-~4,500 a day never clears (a 500,000-cart backlog takes over 100 days). A code change raising
+fifteen-minute cadences of 50), about 508,800 rows written (4,800 × 106), idle or under load. That
+holds when one tick, second pass included, reaches the 50 (an idle store at the Paid preset does)
+and the cadence then restarts about 15 minutes later (the stamp is the tick's own time, so 15 or
+16). When other legs use the tick and the second pass cannot finish the 50, the cap lands a
+minute or two later and a day drains about 4,000–4,500. The cap is fixed, not scaled to the
+budget: a Paid store with N abandoned carts drains them in N / ~4,500 days, and one whose
+abandoned-cart inflow exceeds ~4,500 a day never clears (a 500,000-cart backlog takes over 100
+days). A code change raising
 `ABANDONED_CARTS_PER_RUN` is the lever (it is a constant, not a setting, and also Free's per-run
 cap and the overlap overshoot), at about 106 rows written a cart. These figures are derived from
 the index model, not measured on D1. Overlapping ticks can pass the day's cap, or a cadence's, by
@@ -1579,13 +1581,13 @@ product at once.
 
 **Rows written, and the daily repair cap.** By the same index model as "Draining a backlog writes
 rows" above, every `_plugin_storage` document write is about 53 rows written (50 declared indexes
-+ 3), and a repair's sync is about three document writes (the upsert, the activate, the
-variant write) plus its SKU claims — about **159 rows written a product** (3 × 53). At the leg's own pace
-(about 460 repairs a day) a first install over an existing catalogue, where every product has no
-commerce row, would write about 70,000 rows a day for days on end, which beside `prune-carts` and
-the store's own traffic passes D1 Free's 100,000 a day, after which every write fails until the UTC
-reset. So on the Workers Free preset the leg makes at most **200 syncs a UTC day** (counted in its
-cursor document): about 31,800 rows written (200 × 159).
+plus 3), and a repair's sync is about three document writes (the upsert, the activate, the
+variant write) plus its SKU claims — about **159 rows written a product** (3 × 53). At the leg's
+own pace (about 460 repairs a day) a first install over an existing catalogue, where every product
+has no commerce row, would write about 73,000 rows a day for days on end, which beside
+`prune-carts` and the store's own traffic passes D1 Free's 100,000 a day, after which every
+write fails until the UTC reset. So on the Workers Free preset the leg makes at most **200 syncs a
+UTC day** (counted in its cursor document): about 31,800 rows written (200 × 159).
 
 The count is kept in thirds of a repair: a sync spends three, a lost unpublish's deactivation (one
 document write against a sync's three) spends one. Syncs stop at 600; deactivations may also spend a
@@ -1638,7 +1640,8 @@ allowance. On Workers Paid there is no daily cap.
 Together the three capped legs bound the sweep's **daily rows written on Free** at about
 81,000–86,000 (81,090–86,390): `prune-carts` about 31,800 (300 carts), `product-reconcile` about
 33,400 (200 syncs and the reserve of 30 deactivations) and the Reports backfill about 15,900–21,200
-(100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910) of D1 Free's 100,000 for the store's own
+(100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910)
+of D1 Free's 100,000 for the store's own
 traffic (carts, checkouts, orders, admin edits) and the sweep's own cursor and tick-state writes. On
 the deploy day of a new index layout none of the three spends its allowance (see "Deploying the
 Reports month cache" above). All three caps key off the **Background work per minute** setting the
