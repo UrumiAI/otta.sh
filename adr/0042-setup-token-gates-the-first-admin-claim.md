@@ -126,12 +126,20 @@ Options considered:
    process env, so a seed script run on its own against a fresh dev store sends the right
    cookie too. `.dev.vars` is parsed the way wrangler parses it (dotenv: an optional `export `,
    an unquoted value ends at `#`, quotes keep it), so the script and the dev Worker see the
-   same token. On EmDash 1.5 the dev sign-in answers `409` until setup is finished (also for
-   a store whose setup is complete but has no user yet). `seed-demo-commerce.ts`, and only
-   it, finishes setup itself then: `cmsAuthHeaders(..., { finishSetup: "with-content" })` calls
+   same token. On EmDash 1.5 the dev sign-in answers `409` until setup is finished (also for a
+   store whose setup is complete but has no user yet). `seed-demo-commerce.ts`, and only it,
+   finishes setup itself then: `cmsAuthHeaders(..., { finishSetup: "with-content" })` calls
    `setup/dev-bypass` (sample content included, which that script prices; EmDash skips what
-   exists, and a 5xx from a cold server is retried) with the claim cookie, and signs in again,
-   so one command seeds a fresh dev store. Every other caller (the e2e specs, global setup,
+   exists, except menu items, and a 5xx from a cold server is retried) with the claim cookie,
+   and signs in again, so one command seeds a fresh dev store. On a set-up passkey-mode store
+   with no user, this path still calls `setup/dev-bypass`. That re-runs `applySeed(...,
+   includeContent: true)` with `onConflict: "skip"`. Sample entries deleted permanently (or
+   given a new slug) come back; entries that exist or are in the trash are skipped. The seeded
+   `primary` menu's items are deleted and reinserted from the seed, so menu edits are lost. It
+   always rewrites `emdash:site_url` (`getPublicOrigin`: the configured `siteUrl`, the dev
+   server's `EMDASH_SITE_URL` or `SITE_URL`, else the origin the script called). It also
+   creates the `dev@emdash.local` admin. With no user, that admin takes the first-admin slot,
+   so the store is claimed from then on. Every other caller (the e2e specs, global setup,
    `seed-e2e-orders`, `add-pricing-field`) never touches setup: a `409` is the error that says
    to open the setup link first.
    A script reads `.dev.vars` only for a `SITE_URL` on `localhost`,
