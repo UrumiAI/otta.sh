@@ -263,8 +263,12 @@ orders on the next tick. The Settings copy says so.
        than a minute ago writes nothing. The memo is module scope, so the throttle is per
        isolate and needs no read; a fresh isolate writes once more. The time shown can be up
        to a minute old.
-     - Saving the Cash on delivery settings clears the record (fail-soft), so the line speaks
-       only of refusals under the caps as last saved.
+     - Saving the Cash on delivery settings clears the record (fail-soft), so, as a rule, the
+       line speaks only of refusals under the caps as last saved. The record is rewritten at
+       most once a minute per isolate for the same cap(s) and never expires, so its time can
+       be up to a minute old. The save deletes it, but right after a save the line can be
+       missing, or can still show a refusal from just before the save, until the next refusal
+       is recorded or the next save. The log line appears at once.
      - DEPLOYMENT.md §3 says how to read both and how to raise a cap.
    - The caps are soft under a true race: two simultaneous placements may both pass. The per-IP
      write limit bounds that.
