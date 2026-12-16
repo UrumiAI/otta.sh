@@ -1180,15 +1180,10 @@ neither counts as revenue, and neither expires at the checkout hold:
   group in Store settings shows the last refusal: "Cash on delivery: last refused by the cap on
   unpaid orders per network at 2026-12-02 10:15 UTC" (or per buyer email, or both), from the
   plugin kv record `state:codLastCapRefusal`. The record is rewritten at most once a minute
-  for the same cap per isolate, so its time can be up to a minute old, and saving the Cash on
-  delivery settings clears it. The save resets the throttle only in the isolate that handled
-  it: a checkout isolate that wrote the same cap(s) in the last minute records nothing until
-  the minute since its last write is up, so a refusal right after a save may not show in Store
-  settings at all. The line comes back with the next refusal that isn't throttled: one naming
-  other cap(s), one after that minute, or one handled by an isolate that hasn't recorded the
-  same cap(s) in the last minute (such as the one that handled the save). A refusal write
-  already under way when the save runs can still land after it, so the line can briefly show a
-  refusal from just before the save. The worker log has a line for every refusal,
+  per isolate for the same cap(s) and never expires, so its time can be up to a minute old.
+  Saving the Cash on delivery settings deletes it, but right after a save the line can be
+  missing, or can still show a refusal from just before the save, until the next refusal is
+  recorded or the next save. The worker log has a line for every refusal,
   `[domain] cash on delivery refused OFFLINE_ORDER_LIMIT: the per-network cap fired`, with the
   open counts and the caps (`byBuyer`, `perBuyer`, `byNetwork`, `perNetwork`); in a Cloudflare
   deployment, find it in the worker's logs (`wrangler tail`, or Workers Logs). Neither records
