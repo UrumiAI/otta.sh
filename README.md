@@ -118,7 +118,8 @@ pnpm --filter @urumi.ai/otta-site-staging dev
 
 A fresh store is **locked until it is claimed** with its one-time setup token
 ([ADR-0042](./adr/0042-setup-token-gates-the-first-admin-claim.md)), locally too: without it,
-every `/_emdash` URL (the bypass below included) answers 403. Claim it first, either way:
+every `/_emdash` URL (the bypass below included) answers 403. Claim it first, either way (or
+let step 3 finish setup, see below):
 
 - open the link the dev server prints on the first `/_emdash` request, a console line
   starting `[otta-setup]` (`http://localhost:4321/_emdash/admin/setup?setup_token=…`); or
@@ -142,10 +143,20 @@ commerce fields it does not touch — so give them some:
 # 3. Price, stock and activate the demo products (second terminal).
 #    It reads the products' real ids from the CMS (matching the seed's slugs),
 #    then prices and stocks each one through the SITE's own admin API — the same
-#    route the product editor's Pricing & stock section uses, so the site URL is all it needs.
+#    route the product editor's Pricing & stock section uses, so once the store is claimed the
+#    site URL is all it needs.
 SITE_URL=http://localhost:4321 \
   pnpm dlx tsx@4 sites/store/scripts/seed-demo-commerce.ts
 ```
+
+On a fresh dev store step 3 also finishes the setup itself, with the sample content, so you can
+skip the wizard and the bypass above, as long as `OTTA_SETUP_TOKEN` is set in
+`sites/staging/.dev.vars` before the server starts (or, if that file doesn't set it, the token
+from the `[otta-setup]` line is in the script's environment). It sends the `.dev.vars` token
+only when `SITE_URL` is localhost, `127.0.0.1` or `[::1]`, as in the step above. The same
+fallback also runs on a set-up store that has no user yet, where it re-adds any missing sample
+content and so changes the store ([ADR-0042](./adr/0042-setup-token-gates-the-first-admin-claim.md),
+decision 5).
 
 `/products` now renders a priced catalog and add-to-cart takes a real inventory hold. In the
 admin, **Content › Products** lists each product's price and stock; open a product and use its
