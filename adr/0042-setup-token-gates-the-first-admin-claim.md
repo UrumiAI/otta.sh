@@ -131,12 +131,16 @@ Options considered:
    it, finishes setup itself then: `cmsAuthHeaders(..., { finishSetup: "with-content" })` calls
    `setup/dev-bypass` (sample content included, which that script prices; EmDash skips what
    exists, and a 5xx from a cold server is retried) with the claim cookie, and signs in again,
-   so one command seeds a fresh dev store. A dev store in passkey mode whose setup is
-   finished but has no user also gets the 409, so this path still calls
-   `setup/dev-bypass`, which re-runs `applySeed(..., includeContent: true)`. Sample entries a
-   developer deleted come back, since only entries that still exist are skipped. Every other caller (the e2e specs, global setup,
-   `seed-e2e-orders`, `add-pricing-field`) never touches setup: a `409` is the error that says
-   to open the setup link first.
+   so one command seeds a fresh dev store. On a set-up store with no user, this path still
+   calls `setup/dev-bypass`. That re-runs `applySeed(..., includeContent: true)` with
+   `onConflict: "skip"`. Sample entries deleted permanently come back; entries that exist or
+   are in the trash are skipped. The seeded `primary` menu's items are deleted and reinserted
+   from the seed, so menu edits are lost. It always rewrites `emdash:site_url` to the origin
+   the script called (`getPublicOrigin`: the configured `siteUrl`, `EMDASH_SITE_URL` or
+   `SITE_URL`, else the request origin). It also creates the `dev@emdash.local` admin. With no
+   user, that admin takes the first-admin slot, so the store is claimed from then on. Every
+   other caller (the e2e specs, global setup, `seed-e2e-orders`, `add-pricing-field`) never
+   touches setup: a `409` is the error that says to open the setup link first.
    A script reads `.dev.vars` only for a `SITE_URL` on `localhost`,
    `127.0.0.1` or `[::1]` (not `*.localhost`, which Node may resolve through DNS); any
    other site gets only an `OTTA_SETUP_TOKEN` set explicitly in the env. That throwaway token,
