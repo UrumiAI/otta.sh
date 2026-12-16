@@ -179,17 +179,28 @@ function trimUrl(value: string): string {
 /**
  * A thrown fetch as one line. Node's fetch (undici) throws `TypeError("fetch
  * failed")` and keeps the real reason on `error.cause`, so add the cause's
- * message and `code`. Only those two strings: never the error object itself.
+ * message and `code`. On dual-stack localhost the cause is an AggregateError with
+ * an empty message and one error per address in `.errors`, so those messages are
+ * used then. Only message and code strings: never the error object itself.
  */
 function describeFetchError(error: Error): string {
 	const cause: unknown = error.cause;
 	if (!(cause instanceof Error)) return error.message;
 	const code = (cause as Error & { code?: unknown }).code;
-	const detail =
-		typeof code === "string" && !cause.message.includes(code)
-			? `${cause.message} [${code}]`
-			: cause.message;
-	return `${error.message} (${detail})`;
+	const inner: unknown = (cause as Error & { errors?: unknown }).errors;
+	const innerMessages = Array.isArray(inner)
+		? inner.flatMap((item: unknown) =>
+				item instanceof Error && item.message !== "" ? [item.message] : [],
+			)
+		: [];
+	const message = cause.message !== "" ? cause.message : innerMessages.join("; ");
+	const codeText = typeof code === "string" && code !== "" ? code : "";
+	let detail = message;
+	if (codeText !== "") {
+		if (message === "") detail = codeText;
+		else if (!message.includes(codeText)) detail = `${message} [${codeText}]`;
+	}
+	return detail === "" ? error.message : `${error.message} (${detail})`;
 }
 
 /**

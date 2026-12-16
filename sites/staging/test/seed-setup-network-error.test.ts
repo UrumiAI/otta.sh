@@ -13,6 +13,9 @@ import { SETUP_TOKEN_SECRET } from "../../store/src/lib/setup-claim-contract.js"
 const LOCAL = "http://127.0.0.1:4500";
 const SETUP_ATTEMPTS = 4;
 
+const refused = (address: string) =>
+	Object.assign(new Error(`connect ECONNREFUSED ${address}`), { code: "ECONNREFUSED" });
+
 let dir: string;
 let devVars: string;
 
@@ -62,5 +65,48 @@ describe("a fresh dev store whose setup call throws a network error", () => {
 		expect(message).toMatch(/failed: fetch failed .*ECONNREFUSED/);
 		expect(message).toContain("connect ECONNREFUSED 127.0.0.1:4500");
 		expect(message).not.toMatch(/HTTP 599/);
+	});
+
+	/** Run the seed against a setup call that always throws `thrown`. */
+	async function seedWithSetupError(thrown: Error): Promise<Error> {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string) => {
+				if (url.includes("/setup/dev-bypass")) throw thrown;
+				return new Response(null, { status: 409 });
+			}),
+		);
+		try {
+			await seedAuthHeaders(LOCAL, { devVarsPath: devVars }, { retryDelayMs: 1 });
+		} catch (error) {
+			return error as Error;
+		}
+		throw new Error("seedAuthHeaders did not throw");
+	}
+
+	test("keeps the thrown fetch error as the cause of the raised error", async () => {
+		const err = await seedWithSetupError(
+			new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED 127.0.0.1:4500") }),
+		);
+		expect(err.cause).toBeInstanceOf(TypeError);
+	});
+
+	test("a dual-stack refusal lists each address's error, not an empty message", async () => {
+		// undici's shape for localhost: an AggregateError with an empty message.
+		const cause = Object.assign(
+			new AggregateError([refused("::1:4321"), refused("127.0.0.1:4321")], ""),
+			{ code: "ECONNREFUSED" },
+		);
+		const err = await seedWithSetupError(new TypeError("fetch failed", { cause }));
+		expect(err.message).toContain(
+			"fetch failed (connect ECONNREFUSED ::1:4321; connect ECONNREFUSED 127.0.0.1:4321)",
+		);
+		expect(err.message).not.toContain("( [");
+	});
+
+	test("appends the cause's code when the message does not already hold it", async () => {
+		const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+		const err = await seedWithSetupError(new TypeError("fetch failed", { cause }));
+		expect(err.message).toContain("fetch failed (other side closed [UND_ERR_SOCKET])");
 	});
 });
