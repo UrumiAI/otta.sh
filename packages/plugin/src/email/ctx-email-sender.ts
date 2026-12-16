@@ -357,9 +357,11 @@ const MAILBOX_FAILURE = String.raw`\s{1,3}(?:unknown|not\s+found|(?:does\s+not|d
  *  "recipient address rejected johnsmith". */
 const FAILURE_THEN_MAILBOX = String.raw`\b(?:unknown|not\s+found|(?:does\s+not|doesn't|doesn’t)\s+exist|rejected|invalid|disabled|inactive|bounced)\s{0,3}[:=]?\s{0,3}`;
 /** The start of the reason (after any leading whitespace, which is collapsed only
- *  later), or an SMTP status ("550", "550 5.1.1", "550-5.1.1"). A "550-johnsmith"
- *  stays: `-` is a local-part character, so the name is not a whole token there. */
+ *  later), or an SMTP status ("550", "550 5.1.1", "550-5.1.1"). */
 const REASON_START = String.raw`(?:^\s*|\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})?)\s{0,3}`;
+/** An SMTP status followed by a continuation dash ("550-johnsmith"): the `-`
+ *  belongs to the status, not to the local part. */
+const SMTP_DASH = String.raw`\b[245]\d\d(?:[\s-][245]\.\d{1,3}\.\d{1,3})?-`;
 
 /** The recipient's local part (#677, #693). The baseline is to redact it; the
  *  one relaxation is an ordinary word in a reason that does not refer to the
@@ -399,7 +401,8 @@ function redactLocalPart(text: string, local: string, named: boolean): string {
 		.map((a) => `${whole}(?=${a})`)
 		.join("|");
 	const afterFor = `(?<=\\bfor\\s{1,3})${whole}(?![\\s.!]*$)`;
-	return text.replace(new RegExp(`${before}|${after}|${afterFor}`, "gi"), "[address]");
+	const afterDash = `(?<=${SMTP_DASH})${escaped}(?![${LOCAL_PART_CHAR}])`;
+	return text.replace(new RegExp(`${before}|${after}|${afterFor}|${afterDash}`, "gi"), "[address]");
 }
 
 /** `needle` replaced in `text` regardless of case, as a literal. */
