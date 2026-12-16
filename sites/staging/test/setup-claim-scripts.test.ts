@@ -239,6 +239,31 @@ describe("the claim cookie a script sends", () => {
 			expect(setupCalls).toBe(3);
 		});
 
+		test("a thrown setup fetch is retried, and a later success recovers", async () => {
+			let setupCalls = 0;
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (url: string) => {
+					if (url.includes("/setup/dev-bypass")) {
+						setupCalls++;
+						if (setupCalls < 3) {
+							throw new TypeError("fetch failed", {
+								cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:4500"), {
+									code: "ECONNREFUSED",
+								}),
+							});
+						}
+						return new Response(null, { status: 302 });
+					}
+					return setupCalls === 0 ? new Response(null, { status: 409 }) : signedIn();
+				}),
+			);
+			await expect(
+				seedAuthHeaders(LOCAL, { devVarsPath: devVars }, { retryDelayMs: 1 }),
+			).resolves.toEqual({ Cookie: `astro-session=abc; ${SETUP_CLAIM_COOKIE}=tok` });
+			expect(setupCalls).toBe(3);
+		});
+
 		test("a store whose setup is finished is never sent to the setup bypass", async () => {
 			const fetchMock = vi.fn(async () => signedIn());
 			vi.stubGlobal("fetch", fetchMock);
