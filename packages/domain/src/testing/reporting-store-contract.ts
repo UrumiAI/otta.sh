@@ -52,8 +52,10 @@ export interface ReportingStoreHarness {
 	/** Seed a `product_commerce` row behind a sku, for `lowStock`'s title join.
 	 *  Several rows MAY share one sku as long as at most one is live — that is
 	 *  exactly what the partial unique index permits, and the case the join's
-	 *  `deleted_at IS NULL` predicate exists to survive. `productKind` defaults
-	 *  to `"physical"`, the column default. */
+	 *  `deleted_at IS NULL` predicate exists to survive. A tombstone is seeded
+	 *  as a soft delete leaves it: the product row, plus the sku's released
+	 *  claim naming it unless a live row already holds the sku. `productKind`
+	 *  defaults to `"physical"`, the column default. */
 	seedProduct(row: {
 		sku: string;
 		title: string | null;
@@ -327,7 +329,6 @@ export function reportingStoreContract(
 				{ sku: "SKU-A", onHand: 0, title: "Alpha Widget" },
 				{ sku: "SKU-B", onHand: 3, title: null },
 				{ sku: "SKU-C", onHand: 5, title: "Gamma Sprocket" },
-				{ sku: "SKU-E", onHand: 5, title: null },
 			]);
 			expect(await store.lowStock(3)).toEqual([
 				{ sku: "SKU-A", onHand: 0, title: "Alpha Widget" },
@@ -348,7 +349,7 @@ export function reportingStoreContract(
 			expect(bySku.get("SKU-B")?.title).not.toBe("SKU-B");
 		});
 
-		test("lowStock: a soft-deleted product sharing a live sku neither duplicates the row nor titles it", async () => {
+		test("lowStock: a soft-deleted product neither duplicates, titles nor keeps a row of its sku (#713)", async () => {
 			const { store } = await seeded();
 			const rows = await store.lowStock(5);
 			// SKU-C is claimed by one LIVE row and one tombstone (legal — live-sku
@@ -356,10 +357,10 @@ export function reportingStoreContract(
 			// join must be 1:1 against the live row only.
 			expect(rows.filter((r) => r.sku === "SKU-C")).toHaveLength(1);
 			expect(rows.find((r) => r.sku === "SKU-C")?.title).toBe("Gamma Sprocket");
-			// SKU-E is claimed ONLY by a tombstone: the low-stock row still lists
-			// (inventory is the driving table) but a dead product cannot title it.
-			expect(rows.filter((r) => r.sku === "SKU-E")).toHaveLength(1);
-			expect(rows.find((r) => r.sku === "SKU-E")?.title).toBeNull();
+			// SKU-E is claimed ONLY by a tombstone: its product was deleted, so nothing
+			// can restock it, and a row there would sit in the report for good (#713).
+			// It leaves the report; a restore that re-claims the sku brings it back.
+			expect(rows.filter((r) => r.sku === "SKU-E")).toHaveLength(0);
 		});
 
 		test("lowStock omits a LIVE digital product's sku — it holds no stock, so it could never clear", async () => {
@@ -372,10 +373,8 @@ export function reportingStoreContract(
 			await h.seedInventory({ sku: "SKU-EBOOK", onHand: 0 });
 			await h.seedProduct({ sku: "SKU-EBOOK", title: "Field Guide (PDF)", productKind: "digital" });
 			expect(await h.store.lowStock(5)).toEqual(before);
-			// A SOFT-DELETED digital product's sku still lists, untitled: with no live
-			// owner its kind is unknown, so it falls under the orphan rule. Whether a
-			// tombstone should hide its sku is undecided (issue #158) — this pins the
-			// current answer so changing it is deliberate.
+			// A SOFT-DELETED digital product's sku is omitted too — by the tombstone
+			// rule (#713), whatever its kind: only a tombstone claims it.
 			await h.seedInventory({ sku: "SKU-OLD-EBOOK", onHand: 0 });
 			await h.seedProduct({
 				sku: "SKU-OLD-EBOOK",
@@ -383,11 +382,7 @@ export function reportingStoreContract(
 				productKind: "digital",
 				deletedAt: "2026-07-01T00:00:00.000Z",
 			});
-			expect((await h.store.lowStock(5)).find((r) => r.sku === "SKU-OLD-EBOOK")).toEqual({
-				sku: "SKU-OLD-EBOOK",
-				onHand: 0,
-				title: null,
-			});
+			expect((await h.store.lowStock(5)).find((r) => r.sku === "SKU-OLD-EBOOK")).toBeUndefined();
 			// The control: the same seed as a PHYSICAL product does list, so the
 			// omission is the kind rule and not the seed path.
 			await h.seedInventory({ sku: "SKU-POSTER", onHand: 0 });
@@ -423,6 +418,32 @@ export function reportingStoreContract(
 			await h.seedInventory({ sku: "SKU-ORPHAN", onHand: 1 });
 			const row = (await h.store.lowStock(5)).find((r) => r.sku === "SKU-ORPHAN");
 			expect(row).toEqual({ sku: "SKU-ORPHAN", onHand: 1, title: null });
+		});
+
+		test("lowStock (#713): a deleted product's sku leaves the report; one a live product holds again lists under the live title", async () => {
+			const h = await makeStore();
+			// Deleted at zero stock: the merchant can no longer restock it.
+			await h.seedInventory({ sku: "SKU-GONE", onHand: 0 });
+			await h.seedProduct({
+				sku: "SKU-GONE",
+				title: "Discontinued Lamp",
+				deletedAt: "2026-07-03T00:00:00.000Z",
+			});
+			// The same history, but a live product has since taken the sku back.
+			await h.seedInventory({ sku: "SKU-REUSED", onHand: 1 });
+			await h.seedProduct({
+				sku: "SKU-REUSED",
+				title: "Old Shade",
+				deletedAt: "2026-07-03T00:00:00.000Z",
+			});
+			await h.seedProduct({ sku: "SKU-REUSED", title: "New Shade" });
+			// Stock no product ever held still lists: it is the inventory-first report.
+			await h.seedInventory({ sku: "SKU-UNSYNCED", onHand: 2 });
+
+			expect(await h.store.lowStock(5)).toEqual([
+				{ sku: "SKU-REUSED", onHand: 1, title: "New Shade" },
+				{ sku: "SKU-UNSYNCED", onHand: 2, title: null },
+			]);
 		});
 
 		test("revenueByPeriod on an empty window returns no buckets", async () => {

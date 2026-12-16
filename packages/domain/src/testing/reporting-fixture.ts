@@ -195,8 +195,8 @@ export const FIXTURE_INVENTORY: SeedInventoryRow[] = [
  *    row holding the SAME sku (legal — live-sku uniqueness is a partial index,
  *    so a soft delete releases the sku). The row must appear exactly ONCE and
  *    carry the LIVE title, never the tombstone's.
- *  - `SKU-E` — ONLY a tombstone claims it: the row still appears (inventory is
- *    the driving table) with `title: null`, never the sku.
+ *  - `SKU-E` — ONLY a tombstone claims it: its product was deleted, so the row
+ *    is OMITTED (#713) — nothing can restock a deleted product's sku.
  *  - `SKU-D` — above the threshold, so it never reaches a low-stock assertion.
  */
 export const FIXTURE_PRODUCT_TITLES: SeedProductTitleRow[] = [

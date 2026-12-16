@@ -15,7 +15,8 @@
  * ordersByStatus   the same documents (months included), folded over `stateCounts`
  * topProducts      the product lines those documents carry, BUILT from the orders;
  *                  a day whose lines are dirty or unbuilt is a scan of its `orders`
- * lowStock         a scan of `inventory`, titled through the live sku claim
+ * lowStock         a scan of `inventory`, titled through the live sku claim; a sku a
+ *                  deleted product last held is left out (#713)
  * ```
  *
  * **Why top products are built rather than counted.** One event can move any number of
@@ -1705,6 +1706,15 @@ export class EmdashReportingStore implements ReportingStore {
 	 * Without a live claim the kind is unknown and the row lists, untitled — the
 	 * orphan rule above, unchanged.
 	 *
+	 * **A sku a SOFT-DELETED product last held is omitted** (issue #713). The product
+	 * is gone, so the sku can never be restocked, and it would otherwise sit in the
+	 * default report for good. "Last held" is read off the same claim document: a soft
+	 * delete releases the claim but leaves it naming the product, so a claim (live or
+	 * released) whose owner is a tombstone still holding the sku — its own or one of
+	 * its variants' — retires the row. Nothing is written: a restore re-claims the sku
+	 * and the row returns, titled; a live product that takes the sku over re-points the
+	 * claim and the row lists under its title. Stock no product ever held still lists.
+	 *
 	 * The claims and their owners are read in BATCHES — one `sku in [...]` query and
 	 * one `productId in [...]` query per fifty low skus — never a read per row.
 	 */
@@ -1729,12 +1739,13 @@ export class EmdashReportingStore implements ReportingStore {
 			if (!page.hasMore || page.cursor === undefined) break;
 			cursor = page.cursor;
 		}
-		const owners = await this.#liveOwnersOf(low.map((doc) => doc.sku));
+		const { live: owners, retired } = await this.#ownersOf(low.map((doc) => doc.sku));
 		const rows: LowStockRow[] = [];
 		for (const doc of low.toSorted((a, b) =>
 			a.onHand === b.onHand ? a.sku.localeCompare(b.sku) : a.onHand - b.onHand,
 		)) {
 			const owner = owners.get(doc.sku);
+			if (owner === undefined && retired.has(doc.sku)) continue;
 			if (owner?.product.productKind === "digital") continue;
 			rows.push({ sku: doc.sku, onHand: doc.onHand, title: liveTitleOf(owner) });
 		}
@@ -1742,27 +1753,37 @@ export class EmdashReportingStore implements ReportingStore {
 	}
 
 	/**
-	 * Each sku's LIVE claim paired with the not-soft-deleted document it names, in
-	 * batches. A sku with no live claim, or whose owner is gone, tombstoned or no
-	 * longer holds the sku, is absent from the map.
+	 * What each sku's claim says about it, in batches.
+	 *
+	 * `live` pairs a LIVE claim with the not-soft-deleted document it names. A sku with
+	 * no live claim, or whose owner is gone, tombstoned or no longer holds the sku, is
+	 * absent from it.
+	 *
+	 * `retired` holds the skus whose claim — live or released — names a SOFT-DELETED
+	 * product that still holds the sku, as its own or as a variant's (#713). A soft
+	 * delete releases the product's claim but never deletes it, and nothing re-points
+	 * it until another owner takes the sku, so the claim's owner is the sku's last
+	 * holder. A claim whose owner document never held the sku (crash residue) retires
+	 * nothing: the row lists, untitled, as before.
 	 */
-	async #liveOwnersOf(skus: readonly string[]): Promise<Map<string, LiveSkuOwner>> {
-		const claims = (await queryIn(this.#skuOwners, "sku", [...new Set(skus)])).filter(
-			(claim) => claim.live,
-		);
+	async #ownersOf(
+		skus: readonly string[],
+	): Promise<{ live: Map<string, LiveSkuOwner>; retired: Set<string> }> {
+		const claims = await queryIn(this.#skuOwners, "sku", [...new Set(skus)]);
 		const products = new Map(
-			(await queryIn(this.#products, "productId", [...new Set(claims.map((c) => c.ownerId))]))
-				.filter((product) => product.deletedAt === null)
-				.map((product) => [product.productId, product]),
+			(await queryIn(this.#products, "productId", [...new Set(claims.map((c) => c.ownerId))])).map(
+				(product) => [product.productId, product],
+			),
 		);
-		const owners = new Map<string, LiveSkuOwner>();
+		const live = new Map<string, LiveSkuOwner>();
+		const retired = new Set<string>();
 		for (const claim of claims) {
 			const product = products.get(claim.ownerId);
-			if (product !== undefined && holdsClaimedSku(product, claim)) {
-				owners.set(claim.sku, { claim, product });
-			}
+			if (product === undefined || !holdsClaimedSku(product, claim)) continue;
+			if (product.deletedAt !== null) retired.add(claim.sku);
+			else if (claim.live) live.set(claim.sku, { claim, product });
 		}
-		return owners;
+		return { live, retired };
 	}
 
 	// -- the scans -------------------------------------------------------------

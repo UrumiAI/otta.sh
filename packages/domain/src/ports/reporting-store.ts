@@ -67,12 +67,23 @@ export interface ReportingStore {
 	 * sku would otherwise sit in this report permanently. The kind is only
 	 * known through a live product, so an orphan sku still lists (below).
 	 *
+	 * A sku whose LAST HOLDER is a soft-deleted product — the product, or one of
+	 * its variants, still carrying the sku, with no live product holding it — is
+	 * OMITTED as well (issue #713). Its product is gone, so
+	 * nothing can restock it, and listed it would sit in the default report for
+	 * good. The omission is decided at read time and touches no stock: a restore
+	 * that re-claims the sku brings the row back, titled, and a live product
+	 * that takes the sku over lists it under its own title. A sku NO product
+	 * ever held (stock received before its product was synced) still lists,
+	 * untitled — the inventory-first rule below.
+	 *
 	 * A SECOND, DELIBERATELY DIFFERENT "low stock" lives at
 	 * `ProductCommerceStore`'s `ProductListFilter.lowStockThreshold`: this
-	 * report is INVENTORY-first (an orphan sku with no live product still
-	 * lists here), while that filter is PRODUCT-first (a rowless product is
-	 * excluded there). Both are inclusive at the boundary today, so the two
-	 * agree there, but they are independent definitions — a future change to
+	 * report is INVENTORY-first (an orphan sku no product holds still lists
+	 * here, unless a deleted product was its last holder), while that filter
+	 * is PRODUCT-first (a rowless product is excluded there). Both are
+	 * inclusive at the boundary today, so the two agree there, but they are
+	 * independent definitions — a future change to
 	 * either one's boundary or absent-row rule must update both docs. They
 	 * also differ on kind: this report omits digital skus, while that filter
 	 * leaves kind to its own `productKind` axis.
@@ -167,8 +178,9 @@ export interface LowStockRow {
 	 * The LIVE product's title for this sku, so a low-stock report is readable
 	 * without an operator carrying a sku→title map in their head.
 	 *
-	 * `null` when no live product claims the sku (never synced, soft-deleted,
-	 * or the product's own title is null) — and `null` is the ONLY fallback:
+	 * `null` when no live product claims the sku (never synced, or the
+	 * product's own title is null; a sku only a soft-deleted product claims is
+	 * not listed at all, #713) — and `null` is the ONLY fallback:
 	 * the sku must NEVER be substituted as a stand-in title. The sku is already
 	 * its own field on this row, so echoing it into `title` would make "the
 	 * product is called SKU-42" indistinguishable from "we don't know its

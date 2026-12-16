@@ -29,6 +29,7 @@ import {
 import { describe, expect, test } from "vitest";
 import {
 	collectionOf,
+	EmdashProductCommerceStore,
 	INVENTORY_COLLECTION,
 	isScanPageLimitError,
 	newShellProductDoc,
@@ -288,6 +289,139 @@ describeEachDialect("EmdashReportingStore seeded aggregates", (ctx) => {
 			});
 		});
 	}
+
+	// #713: driven through the REAL product store, so the documents a soft delete
+	// leaves (the tombstone and the released sku claim naming it) are the ones the
+	// report reads — not a hand-built approximation of them.
+	describe("lowStock after a real soft delete (#713)", () => {
+		async function productStoreWithStock(h: ReportingHarness) {
+			const products = new EmdashProductCommerceStore({ storage: bound.storage, clock: h.clock });
+			const inventory = collectionOf<InventoryDoc>(bound.storage, INVENTORY_COLLECTION);
+			const zeroStock = async (sku: string): Promise<void> => {
+				const doc: InventoryDoc = { sku, onHand: 0, holds: {} };
+				await inventory.put(sku, doc);
+			};
+			return { products, zeroStock };
+		}
+
+		test("a deleted product's sku leaves the report, and a restore brings it back titled", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-lamp");
+			await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-LAMP"), title: "Desk Lamp" },
+				idempotencyKey("713-seed"),
+			);
+			await zeroStock("SKU-LAMP");
+			expect(await h.store.lowStock(5)).toEqual([
+				{ sku: "SKU-LAMP", onHand: 0, title: "Desk Lamp" },
+			]);
+
+			await products.softDelete(pid, idempotencyKey("713-delete"));
+			expect(await h.store.lowStock(5)).toEqual([]);
+
+			await products.restore(pid, idempotencyKey("713-restore"), "2099-01-01T00:00:00.000Z");
+			expect(await h.store.lowStock(5)).toEqual([
+				{ sku: "SKU-LAMP", onHand: 0, title: "Desk Lamp" },
+			]);
+		});
+
+		test("a deleted product's VARIANT sku leaves the report too", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-mugs");
+			await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-MUG"), title: "Mug" },
+				idempotencyKey("713-mug"),
+			);
+			const declared = await products.upsertVariant(
+				{
+					productId: pid,
+					variantKey: "red",
+					title: "Red",
+					contentUpdatedAt: "2026-07-10T00:00:00.000Z",
+				},
+				idempotencyKey("713-red"),
+			);
+			const priced = await products.updateVariantFields(
+				{ productId: pid, variantKey: "red", sku: brandSku("SKU-MUG-RED") },
+				idempotencyKey("713-red-sku"),
+				declared.updatedAt.toISOString(),
+			);
+			expect(priced.ok).toBe(true);
+			await zeroStock("SKU-MUG");
+			await zeroStock("SKU-MUG-RED");
+			expect((await h.store.lowStock(5)).map((row) => row.sku)).toEqual(["SKU-MUG", "SKU-MUG-RED"]);
+
+			await products.softDelete(pid, idempotencyKey("713-mug-delete"));
+			expect(await h.store.lowStock(5)).toEqual([]);
+		});
+
+		test("a claim left LIVE on a deleted product (a crash before the release) still retires the sku", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-crash");
+			await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-CRASH"), title: "Crash Lamp" },
+				idempotencyKey("713-crash"),
+			);
+			await zeroStock("SKU-CRASH");
+			await products.softDelete(pid, idempotencyKey("713-crash-delete"));
+			// The crash residue: the tombstone committed, the claim release did not.
+			const claims = collectionOf<SkuOwnerDoc>(bound.storage, SKU_OWNERS_COLLECTION);
+			const released = await claims.get("SKU-CRASH");
+			if (released === null) throw new Error("soft delete left no claim on SKU-CRASH");
+			expect(released.live).toBe(false);
+			await claims.put("SKU-CRASH", { ...released, live: true });
+
+			expect(await h.store.lowStock(5)).toEqual([]);
+		});
+
+		test("a sku renamed away before the delete still lists untitled; the deleted product's own sku does not", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			const pid = brandProductId("p-renamed");
+			const first = await products.upsert(
+				{ productId: pid, sku: brandSku("SKU-FIRST"), title: "Renamed Lamp" },
+				idempotencyKey("713-rename-seed"),
+			);
+			await zeroStock("SKU-FIRST");
+			const renamed = await products.updateCommerceFields(
+				{ productId: pid, sku: brandSku("SKU-SECOND") },
+				idempotencyKey("713-rename"),
+				first.updatedAt.toISOString(),
+			);
+			expect(renamed.ok).toBe(true);
+			// Deliberately put a row back under the OLD sku: this pins how the report reads
+			// a released claim naming a product that no longer carries the sku, not the
+			// exact inventory a rename leaves behind.
+			await zeroStock("SKU-FIRST");
+			await zeroStock("SKU-SECOND");
+			await products.softDelete(pid, idempotencyKey("713-rename-delete"));
+
+			// SKU-FIRST's released claim names a product that no longer carries it, so
+			// the delete does not retire it (the pre-#713 orphan rule, unchanged).
+			expect(await h.store.lowStock(5)).toEqual([{ sku: "SKU-FIRST", onHand: 0, title: null }]);
+		});
+
+		test("a sku a deleted product released and a live one re-took lists under the live title", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const { products, zeroStock } = await productStoreWithStock(h);
+			await products.upsert(
+				{ productId: brandProductId("p-old"), sku: brandSku("SKU-SHADE"), title: "Old Shade" },
+				idempotencyKey("713-old"),
+			);
+			await zeroStock("SKU-SHADE");
+			await products.softDelete(brandProductId("p-old"), idempotencyKey("713-old-delete"));
+			await products.upsert(
+				{ productId: brandProductId("p-new"), sku: brandSku("SKU-SHADE"), title: "New Shade" },
+				idempotencyKey("713-new"),
+			);
+			expect(await h.store.lowStock(5)).toEqual([
+				{ sku: "SKU-SHADE", onHand: 0, title: "New Shade" },
+			]);
+		});
+	});
 
 	describe("lowStock over a VARIANT's sku (issue #158)", () => {
 		/** A live product of `kind` with one live variant holding `variantSku`, the

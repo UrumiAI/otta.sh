@@ -380,17 +380,19 @@ export function makeReportingHarness(
 				publishKey: publishKeyFor(true),
 				deletedAt: row.deletedAt ?? null,
 			});
-			// The live-sku claim, written for a LIVE row only: a tombstone releases the
-			// sku, which is exactly what makes a live row and any number of tombstones
-			// able to share one (the partial-index rule the SQL join's `deleted_at IS
-			// NULL` half exists for).
-			if ((row.deletedAt ?? null) === null) {
+			// The sku's claim, as the product store leaves it. A LIVE row holds it live. A
+			// tombstone leaves it RELEASED (`live: false`), still naming the deleted product
+			// — what `softDelete` writes — unless a live row already holds the sku: one
+			// claim per sku, so a live row and any number of tombstones can share it (the
+			// partial-index rule the SQL join's `deleted_at IS NULL` half exists for).
+			const live = (row.deletedAt ?? null) === null;
+			if (live || (await skuOwners.get(row.sku))?.live !== true) {
 				const claim: SkuOwnerDoc = {
 					sku: row.sku,
 					ownerKind: "product",
 					ownerId: productId,
 					variantKey: null,
-					live: true,
+					live,
 					claimedAt: at,
 				};
 				await skuOwners.put(row.sku, claim);
