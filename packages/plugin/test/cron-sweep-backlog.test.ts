@@ -316,10 +316,10 @@ async function seedEveryLeg(): Promise<void> {
 			storage,
 			`stranded-${String(i)}`,
 			new Date(START.getTime() + DAY_MS),
-			// At START, a second apart: rows sharing one instant are not the case here, and
-			// a closed day's rollup heal (the midnight straddle below) is not this leg's
-			// backlog to add to.
-			new Date(START.getTime() + i * 1000),
+			// All three at START, one instant: `order-sku-index` walks past a run of rows
+			// sharing a `createdAt` (#651). Not on a closed day: its rollup heal (the
+			// midnight straddle below) is not this leg's backlog to add to.
+			START,
 		);
 		await strandOrder(storage, placed.id, "cancelled", START);
 	}

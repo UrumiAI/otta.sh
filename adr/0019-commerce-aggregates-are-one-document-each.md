@@ -1475,7 +1475,8 @@ every critical leg one tick advances about one unit of whichever leads it — ro
 or one order a minute, each leading one minute in three. The scans, and `coupon-orphans` especially
 (last in the tick, and only after a finished order expiry), may run much less often than every
 fifteen minutes while Free works through a backlog. A forward cursor cut short by the budget steps to
-1 ms before its newest handled row when its overlap would not advance it, so on such a walk a row
+1 ms before its newest handled row when its overlap would not advance it, and to that row's place
+inside its instant (`(createdAt, id)`, #651) when even that would not, so on such a walk a row
 written late with a `createdAt` already behind the cursor can be stepped over — the residual the
 overlap otherwise covers; for `coupon-orphans` that is an orphaned redemption left holding a use (the
 safe direction: a coupon looks one use fuller than it is). A store that

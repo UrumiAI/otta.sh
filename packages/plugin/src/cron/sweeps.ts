@@ -47,7 +47,8 @@
  *
  *  - `order_sku_index` and the coupon orphans walk FORWARD: the cursor is the last
  *    `createdAt` read, less a small overlap so a row written slightly out of order
- *    is still seen, and a tick that runs out of budget resumes where it stopped.
+ *    is still seen, and a tick that runs out of budget resumes where it stopped —
+ *    inside an instant, by document id, when more rows share it than a tick handles.
  *  - the product catalog ROTATES: there is no "swept" marker on a product to narrow
  *    by, so the cursor advances to the end and then wraps to the beginning. Every
  *    product is reached within one rotation regardless of catalog size. Two legs
@@ -3267,7 +3268,81 @@ function legResult(
 }
 
 /**
- * The next lower bound for a FORWARD cursor after a walk.
+ * Where a FORWARD cursor stands: every row at or before it, in the host's
+ * `(createdAt, id)` order, is behind it.
+ *
+ * `id: null` is the whole instant — rows with `createdAt > at` are ahead — and is
+ * stored as the plain timestamp every release before #651 wrote, so a cursor
+ * already in `ctx.kv` reads as the same bound it always was. A non-null `id` is a
+ * place INSIDE the instant `at`: its rows up to and including document `id` are
+ * behind, the rest ahead. It is stored as `{"at","id"}` JSON and written only when
+ * a walk the budget cut short ended inside a run of rows sharing one instant.
+ */
+interface ForwardCursor {
+	readonly at: string;
+	readonly id: string | null;
+}
+
+/** A stored forward cursor: a plain timestamp (`id: null`), or the `{at, id}` JSON
+ *  of a place inside an instant. Anything else reads as no cursor — a lost cursor
+ *  costs a re-read, never correctness. */
+function parseForwardCursor(raw: string | null): ForwardCursor | null {
+	if (raw === null || raw === "") return null;
+	if (!raw.startsWith("{")) return { at: raw, id: null };
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (typeof parsed !== "object" || parsed === null) return null;
+		const { at, id } = parsed as { at?: unknown; id?: unknown };
+		return typeof at === "string" && typeof id === "string" ? { at, id } : null;
+	} catch {
+		return null;
+	}
+}
+
+function serializeForwardCursor(cursor: ForwardCursor): string {
+	return cursor.id === null ? cursor.at : JSON.stringify({ at: cursor.at, id: cursor.id });
+}
+
+/** The `createdAt` bound that reads every row ahead of `cursor`: `gt` the whole
+ *  instant, or `gte` it when the cursor stands inside it (the rows already behind
+ *  are dropped by {@link aheadOfCursor} — the filter algebra has no OR). */
+function forwardBound(cursor: ForwardCursor): { gt: string } | { gte: string } {
+	return cursor.id === null ? { gt: cursor.at } : { gte: cursor.at };
+}
+
+/**
+ * The rows of a window read with {@link forwardBound} that are ahead of `cursor`.
+ *
+ * The rows at the cursor's instant come first, in the host's own order, and are
+ * dropped through document `id`. Found by POSITION, not by comparing ids in
+ * JavaScript, so a database whose collation orders ids differently cannot make
+ * this skip a row the walk never handled. Only if that row is no longer there do
+ * the ids decide.
+ */
+function aheadOfCursor<T extends { createdAt?: string }>(
+	window: ScannedWindow<T>,
+	cursor: ForwardCursor | null,
+): ScannedWindow<T> {
+	if (cursor === null || cursor.id === null) return window;
+	const { at, id } = cursor;
+	const found = window.items.findIndex((item) => item.id === id && item.data.createdAt === at);
+	const items =
+		found >= 0
+			? window.items.slice(found + 1)
+			: window.items.filter((item) => item.data.createdAt !== at || item.id > id);
+	return { ...window, items };
+}
+
+/** Is `a` strictly ahead of `b`? `null` is the start of the collection. */
+function cursorAhead(a: ForwardCursor, b: ForwardCursor | null): boolean {
+	if (b === null || a.at !== b.at) return b === null || a.at > b.at;
+	// The same instant: the whole of it is past any place inside it.
+	if (a.id === null) return b.id !== null;
+	return b.id !== null && a.id > b.id;
+}
+
+/**
+ * The next FORWARD cursor after a walk.
  *
  * A complete walk rewinds from its newest row by the overlap, as always. A walk
  * the budget CUT SHORT must still make progress: on a tight budget the rows one
@@ -3277,17 +3352,29 @@ function legResult(
  * prevent. So a partial walk keeps the overlap only when that still moves the
  * cursor forward, and otherwise steps to 1 ms before its newest handled row
  * (`gt`, so that row's own instant is re-read: a tie is never stepped over).
+ *
+ * And when even that does not move it — every row handled shares the instant the
+ * cursor already stands at, because more rows share it than one tick handles
+ * (#651) — the cursor goes INSIDE the instant, to the last row handled. The walk
+ * is in the host's `(createdAt, id)` order, so that row is the furthest one, and
+ * every row before it was handled.
  */
 function nextCursorAfterWalk(
-	handled: readonly { data: { createdAt?: string } }[],
+	handled: readonly { id: string; data: { createdAt?: string } }[],
 	incomplete: boolean,
-	previous: string | null,
-): string | null {
+	previous: ForwardCursor | null,
+): ForwardCursor | null {
 	const rewound = nextForwardCursor(handled);
-	if (!incomplete || rewound === null) return rewound;
-	if (previous === null || rewound > previous) return rewound;
+	if (rewound === null) return null;
+	const overlapped: ForwardCursor = { at: rewound, id: null };
+	if (!incomplete || cursorAhead(overlapped, previous)) return overlapped;
 	const newest = nextForwardCursor(handled, 1);
-	return newest !== null && newest > previous ? newest : previous;
+	if (newest !== null && cursorAhead({ at: newest, id: null }, previous)) {
+		return { at: newest, id: null };
+	}
+	const last = handled.at(-1);
+	const at = last?.data.createdAt;
+	return last !== undefined && typeof at === "string" ? { at, id: last.id } : previous;
 }
 
 /** The newest `createdAt` a window read, rewound by `overlapMs` — the next tick's
@@ -3427,15 +3514,19 @@ async function healOrderSkuIndex(
 	const floor = new Date(
 		now.getTime() - (options.skuIndexLookbackMs ?? DEFAULT_SKU_INDEX_LOOKBACK_MS),
 	).toISOString();
-	const saved = await cursors.read(SKU_INDEX_CURSOR);
-	const since = saved !== null && saved > floor ? saved : floor;
+	const raw = await cursors.read(SKU_INDEX_CURSOR);
+	const saved = parseForwardCursor(raw);
+	const since: ForwardCursor = saved !== null && saved.at > floor ? saved : { at: floor, id: null };
 	const anomalies: string[] = [];
 	let written = 0;
-	const window = await scanWindow<OrderDoc>(
-		orders,
-		{ where: { createdAt: { gt: since } }, orderBy: { createdAt: "asc" } },
-		options,
-		budget,
+	const window = aheadOfCursor(
+		await scanWindow<OrderDoc>(
+			orders,
+			{ where: { createdAt: forwardBound(since) }, orderBy: { createdAt: "asc" } },
+			options,
+			budget,
+		),
+		since,
 	);
 	const walked = await walkWindow(window, budget, "order-sku-index", async (item) => {
 		const doc = item.data;
@@ -3452,7 +3543,9 @@ async function healOrderSkuIndex(
 		}
 	});
 	const next = nextCursorAfterWalk(walked.handled, walked.incomplete, saved);
-	if (next !== null && next !== saved) await cursors.write(SKU_INDEX_CURSOR, next);
+	if (next !== null && serializeForwardCursor(next) !== raw) {
+		await cursors.write(SKU_INDEX_CURSOR, serializeForwardCursor(next));
+	}
 	return legResult(written, walked.incomplete, anomalies);
 }
 
@@ -4622,13 +4715,17 @@ async function releaseOrphanedRedemptions(
 		now.getTime() - (options.couponGraceMs ?? DEFAULT_COUPON_GRACE_MS),
 	).toISOString();
 	const nowIso = now.toISOString();
-	const from = await cursors.read(COUPON_CURSOR);
-	const createdAt = from === null ? { lt: cutoff } : { gt: from, lt: cutoff };
-	const window = await scanWindow<CouponRedemptionDoc>(
-		redemptions,
-		{ where: { createdAt, holdsUse: "yes" }, orderBy: { createdAt: "asc" } },
-		options,
-		budget,
+	const raw = await cursors.read(COUPON_CURSOR);
+	const from = parseForwardCursor(raw);
+	const createdAt = from === null ? { lt: cutoff } : { ...forwardBound(from), lt: cutoff };
+	const window = aheadOfCursor(
+		await scanWindow<CouponRedemptionDoc>(
+			redemptions,
+			{ where: { createdAt, holdsUse: "yes" }, orderBy: { createdAt: "asc" } },
+			options,
+			budget,
+		),
+		from,
 	);
 	let released = 0;
 	/** The oldest redemption skipped for an order still inside its hold. */
@@ -4684,10 +4781,15 @@ async function releaseOrphanedRedemptions(
 	// window — after which the order is paid, expired, or the walk stops at it. Until
 	// then each run re-reads from there; a page full of rows behind it waits as long.
 	if (heldBack !== undefined) {
-		const before = new Date(Date.parse(heldBack) - 1).toISOString();
-		if (next === null || next > before) next = before;
+		const before: ForwardCursor = {
+			at: new Date(Date.parse(heldBack) - 1).toISOString(),
+			id: null,
+		};
+		if (next === null || cursorAhead(next, before)) next = before;
 	}
-	if (next !== null && next !== from) await cursors.write(COUPON_CURSOR, next);
+	if (next !== null && serializeForwardCursor(next) !== raw) {
+		await cursors.write(COUPON_CURSOR, serializeForwardCursor(next));
+	}
 	return legResult(released, walked.incomplete);
 }
 
