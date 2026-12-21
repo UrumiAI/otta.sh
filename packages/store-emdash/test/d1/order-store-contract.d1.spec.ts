@@ -85,4 +85,7 @@ orderListCases(() => bound.storage);
 // call's order, never CART_CHECKED_OUT. Case 3 pins that a key whose order is
 // another cart's, first seen at the cart-state fence, is refused
 // IDEMPOTENCY_KEY_REUSED, as at the short-circuit (#786).
-sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), { dialect: "d1" });
+sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), {
+	dialect: "d1",
+	claimStep: true,
+});

@@ -219,7 +219,8 @@ export async function createOrderFromCart(
 	// usesCount>=maxUses / expiresAt check that would wrongly reject a replay of a
 	// checkout that consumed the coupon's last use (or whose coupon has since
 	// expired). Re-issuing the payment intent is idempotent under the same key.
-	const already = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
+	const already = await keyedOrder(deps, command);
+	if (already !== null && "refused" in already) return { ok: false, reason: already.refused };
 	if (already !== null) return replayKeyedOrder(deps, command, gateway, already);
 
 	// Validate + normalize the ship-to snapshot (ADR-0009, ADR-0021) BEFORE
@@ -263,22 +264,15 @@ export async function createOrderFromCart(
 		// `checkout:<cartId>` (refusing any other as CHECKOUT_STALE), so a key
 		// there always names the cart it is placed with; only a direct caller of
 		// this use-case can. No order under the key is a second checkout of a
-		// placed cart ⇒ CART_CHECKED_OUT.
+		// placed cart ⇒ CART_CHECKED_OUT; so is a key still only CLAIMED for a cart
+		// another order has since placed (#793).
 		//
-		// The key is PEEKED, not resolved: `getByIdempotencyKey` may write (a store
-		// completes a claimed key, re-asserts derived pointers), and both refusals
-		// here must leave the store as they found it. Only the path that replays
-		// THIS cart's order takes the healing read — a claimed key's order must be
-		// completed before it is replayed. A claim's prepared order carries the
-		// same cartId the completed one will, so the peek decides correctly.
-		const peeked = await deps.orderStore.peekByIdempotencyKey(command.idempotencyKey);
-		if (peeked === null) return { ok: false, reason: "CART_CHECKED_OUT" };
-		if (peeked.order.cartId !== command.cartId) {
-			return replayKeyedOrder(deps, command, gateway, peeked.order);
-		}
-		const placed = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
-		if (placed !== null) return replayKeyedOrder(deps, command, gateway, placed);
-		return { ok: false, reason: "CART_CHECKED_OUT" };
+		// `keyedOrder` PEEKS first and resolves only THIS cart's order, so both
+		// refusals here leave the store as they found it (#786): see there.
+		const placed = await keyedOrder(deps, command);
+		if (placed === null) return { ok: false, reason: "CART_CHECKED_OUT" };
+		if ("refused" in placed) return { ok: false, reason: placed.refused };
+		return replayKeyedOrder(deps, command, gateway, placed);
 	}
 
 	// Snapshot price + title + fulfillment_kind from product_commerce (§4). This
@@ -513,6 +507,61 @@ export async function createOrderFromCart(
 }
 
 /**
+ * The order stored under the command's key, read for both key reads of the
+ * checkout (the short-circuit and the cart-state fence). The key is PEEKED first,
+ * write-free, and only THIS cart's order is RESOLVED — `getByIdempotencyKey`
+ * completes a claim whose create died before its order document landed and
+ * re-asserts derived pointers, so it writes. In order:
+ *
+ * - no key ⇒ `null`;
+ * - a key still only CLAIMED whose cart has since handed off to ANOTHER order
+ *   (#793) ⇒ refused, never completed: completing it would write a second order
+ *   for a placed cart. `CART_CHECKED_OUT` for that cart, `IDEMPOTENCY_KEY_REUSED`
+ *   when the key is sent with another cart (#133). The claim's coupon use is freed
+ *   by the coupon sweep, which treats a claim past its hold as an orphan;
+ * - the key's order (minted or claimed) is ANOTHER cart's ⇒ that peeked order,
+ *   unresolved: `replayKeyedOrder` refuses it IDEMPOTENCY_KEY_REUSED before any
+ *   side effect, so the refusal writes nothing (#786). A claim for that cart is
+ *   left for that cart's own retry to complete;
+ * - otherwise ⇒ resolved, completing a claim, and replayed. A minted order needs
+ *   no cart check here: its replay re-runs the adoption and the cart flip, and
+ *   `finishCheckout` refuses there when another order holds the cart.
+ */
+async function keyedOrder(
+	deps: CreateOrderDeps,
+	command: CreateOrderCommand,
+): Promise<Order | { refused: "CART_CHECKED_OUT" | "IDEMPOTENCY_KEY_REUSED" } | null> {
+	const peeked = await deps.orderStore.peekByIdempotencyKey(command.idempotencyKey);
+	if (peeked === null) return null;
+	const keyed = peeked.order;
+	if (
+		peeked.state === "claimed" &&
+		keyed.cartId !== null &&
+		(await cartTakenByAnother(deps, keyed.cartId, keyed.id))
+	) {
+		return {
+			refused: keyed.cartId === command.cartId ? "CART_CHECKED_OUT" : "IDEMPOTENCY_KEY_REUSED",
+		};
+	}
+	if (keyed.cartId !== command.cartId) return keyed;
+	return deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
+}
+
+/**
+ * True iff the cart has handed off to an order OTHER than `orderId`. A NULL stamp
+ * proves nothing (see `CartStore.checkout`), so only a different recorded order
+ * counts.
+ */
+async function cartTakenByAnother(
+	deps: CreateOrderDeps,
+	cartId: string,
+	orderId: string,
+): Promise<boolean> {
+	const cart = await deps.cartStore.get(cartId);
+	return cart !== null && cart.orderId !== null && cart.orderId !== orderId;
+}
+
+/**
  * The same-key replay: `already` is the order stored under the command's key. Taken
  * by the idempotency short-circuit, and by the cart fence for ANY order under the
  * key: a duplicate that read the key before its first call's order landed (#649),
@@ -555,6 +604,7 @@ async function replayKeyedOrder(
 	});
 	if (finished.outcome === "left") return leftCheckoutWindow(finished.order, gateway);
 	if (finished.outcome === "lost") return { ok: false, reason: "RESERVATION_LOST" };
+	if (finished.outcome === "taken") return { ok: false, reason: "CART_CHECKED_OUT" };
 	let intent: PaymentIntentHandle;
 	try {
 		// Same builder as the fresh path (`finalizeOrder`) — the replay must describe the SAME
@@ -725,6 +775,7 @@ async function finalizeOrder(
 	const finished = await finishCheckout(deps, order, command.cartId, ctx.onFailure);
 	if (finished.outcome === "left") return leftCheckoutWindow(finished.order, ctx.gateway);
 	if (finished.outcome === "lost") return { ok: false, reason: "RESERVATION_LOST" };
+	if (finished.outcome === "taken") return { ok: false, reason: "CART_CHECKED_OUT" };
 
 	// 4. Begin payment; hand the buyer-facing next-action back to the caller.
 	const intentInput = intentInputFor(order, command.idempotencyKey);
@@ -829,34 +880,7 @@ async function finishCheckout(
 	const current = await deps.orderStore.getById(order.id);
 	if (current !== null && current.state !== "pending") return leftPending(deps, current);
 
-	if (result.lost.length > 0) {
-		// Abandon the order now — the expiry sweep's own guarded flip, early, and
-		// without its email (the buyer is being told synchronously). Losing it means
-		// the order left `pending` after the read above: answered the same way.
-		const flip = await deps.orderStore.transition({
-			orderId: order.id,
-			fromState: "pending",
-			toState: "expired",
-			idempotencyKey: order.idempotencyKey,
-			enqueueEmail: false,
-		});
-		if (!flip.transitioned) {
-			const moved = flip.order ?? (await deps.orderStore.getById(order.id));
-			if (moved !== null && moved.state !== "pending") return leftPending(deps, moved);
-		}
-		// DELIBERATE ASYMMETRY with PAYMENT_INTENT_FAILED (the callers): recovery from a
-		// lost hold is a NEW cart with a NEW key (this order can never be paid), so
-		// the use must be freed immediately; an intent failure recovers by REPLAYING
-		// the same key against this very order, which must keep its discount.
-		// The coupon goes FIRST, before the holds: nothing else will ever free it
-		// once the order is `expired` (`expireOrders` lists only `pending` orders),
-		// so a throw in the hold release (a contended hot SKU) must not strand it.
-		// A crash between the flip and this line is healed by the next same-key call
-		// (`healCouponOf`).
-		await releaseCoupon();
-		await releaseAdoptedHolds(deps, order);
-		return { outcome: "lost" };
-	}
+	if (result.lost.length > 0) return abandon(deps, order, releaseCoupon, "lost");
 
 	// 3. Secondary fence: flip the cart out of `active` (idempotent on replay),
 	//    STAMPING the order it handed off to in the same statement (issue #132) —
@@ -866,14 +890,24 @@ async function finishCheckout(
 	//    the loser's insert is deduped by `orders.idempotency_key` and its
 	//    `order.id` is the WINNER's — that is the id the cart must record.
 	//
-	//    A `false` return is deliberately silent (a replay legitimately loses the
-	//    flip). Note the stamp lands here, BEFORE `gateway.createIntent()`, so a
-	//    stamped cart proves only "this cart became that order", never that the
-	//    order was paid. And because a call can die between the order insert and
-	//    this line (healed only when the same key is replayed), a NULL `orderId`
-	//    does NOT prove no order exists — see the port's JSDoc; `orders.cart_id`
-	//    is the complete answer.
-	if (cartId !== null) await deps.cartStore.checkout(cartId, order.id);
+	//    A `false` return is a replay that legitimately loses the flip — unless the
+	//    cart recorded ANOTHER order (#793): a checkout under a different key placed
+	//    it first. With physical lines the adoption above already arbitrated that
+	//    (whoever adopted the holds is the only one that can flip); a cart with none
+	//    has only this fence, so the order is abandoned exactly as a lost hold's is,
+	//    and never handed an intent. Note the stamp lands here, BEFORE
+	//    `gateway.createIntent()`, so a stamped cart proves only "this cart became
+	//    that order", never that the order was paid. And because a call can die
+	//    between the order insert and this line (healed only when the same key is
+	//    replayed), a NULL `orderId` does NOT prove no order exists — see the
+	//    port's JSDoc; `orders.cart_id` is the complete answer.
+	if (
+		cartId !== null &&
+		!(await deps.cartStore.checkout(cartId, order.id)) &&
+		(await cartTakenByAnother(deps, cartId, order.id))
+	) {
+		return abandon(deps, order, releaseCoupon, "taken");
+	}
 
 	// 4. Re-check, immediately before the caller mints the intent. A concurrent
 	//    same-key call whose (later) `now` classed a hold lost can win the
@@ -887,6 +921,44 @@ async function finishCheckout(
 	}
 
 	return { outcome: "finished" };
+}
+
+/**
+ * Abandon an order that can never be paid — a hold lost, or its cart placed by
+ * another order (#793) — AT ONCE, exactly as the expiry sweep would: the guarded
+ * `pending → expired` flip (without its email: the buyer is being told
+ * synchronously), its coupon use freed, then whatever it adopted released. Losing
+ * the flip means the order left `pending` underneath: answered as `left`.
+ */
+async function abandon(
+	deps: CreateOrderDeps,
+	order: Order,
+	releaseCoupon: () => Promise<void>,
+	outcome: "lost" | "taken",
+): Promise<FinishOutcome> {
+	const flip = await deps.orderStore.transition({
+		orderId: order.id,
+		fromState: "pending",
+		toState: "expired",
+		idempotencyKey: order.idempotencyKey,
+		enqueueEmail: false,
+	});
+	if (!flip.transitioned) {
+		const moved = flip.order ?? (await deps.orderStore.getById(order.id));
+		if (moved !== null && moved.state !== "pending") return leftPending(deps, moved);
+	}
+	// DELIBERATE ASYMMETRY with PAYMENT_INTENT_FAILED (the callers): recovery from a
+	// lost hold is a NEW cart with a NEW key (this order can never be paid), so
+	// the use must be freed immediately; an intent failure recovers by REPLAYING
+	// the same key against this very order, which must keep its discount.
+	// The coupon goes FIRST, before the holds: nothing else will ever free it
+	// once the order is `expired` (`expireOrders` lists only `pending` orders),
+	// so a throw in the hold release (a contended hot SKU) must not strand it.
+	// A crash between the flip and this line is healed by the next same-key call
+	// (`healCouponOf`).
+	await releaseCoupon();
+	await releaseAdoptedHolds(deps, order);
+	return { outcome };
 }
 
 /**
@@ -933,13 +1005,15 @@ async function releaseAdoptedHolds(deps: CreateOrderDeps, order: Order): Promise
 }
 
 /**
- * What {@link finishCheckout} decided: every step done; a hold lost (order
- * expired, holds and coupon already released); or the order LEFT `pending`
+ * What {@link finishCheckout} decided: every step done; a hold lost, or the cart
+ * placed by another order (#793) — either way the order expired, holds and coupon
+ * already released; or the order LEFT `pending`
  * underneath it (paid / expired / cancelled concurrently), carried as re-read.
  */
 type FinishOutcome =
 	| { outcome: "finished" }
 	| { outcome: "lost" }
+	| { outcome: "taken" }
 	| { outcome: "left"; order: Order };
 
 /**

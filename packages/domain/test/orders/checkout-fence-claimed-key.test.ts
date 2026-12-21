@@ -36,19 +36,25 @@ test("a key peeked CLAIMED for this cart at the fence is resolved through the he
 	// short-circuit read; the fence's peek then reports that order as a claim.
 	let first: CreateOrderFromCartResult | undefined;
 	let resolves = 0;
+	// The pause fires on whichever key read comes first — since #793 the
+	// short-circuit PEEKS, and resolves only a key that exists.
+	const pause = async (): Promise<void> => {
+		if (first === undefined) first = await createOrderFromCart(h.createDeps, command);
+	};
 	const orderStore = new Proxy(h.createDeps.orderStore, {
 		get(target, prop) {
 			if (prop === "getByIdempotencyKey") {
 				return async (k: IdempotencyKey) => {
 					resolves++;
 					const seen = await target.getByIdempotencyKey(k);
-					if (first === undefined) first = await createOrderFromCart(h.createDeps, command);
+					await pause();
 					return seen;
 				};
 			}
 			if (prop === "peekByIdempotencyKey") {
 				return async (k: IdempotencyKey) => {
 					const peeked = await target.peekByIdempotencyKey(k);
+					await pause();
 					return peeked === null ? null : { state: "claimed" as const, order: peeked.order };
 				};
 			}
@@ -62,6 +68,7 @@ test("a key peeked CLAIMED for this cart at the fence is resolved through the he
 	expect(res.ok, JSON.stringify(res)).toBe(true);
 	if (!res.ok) return;
 	expect(res.order.id).toBe(first.order.id);
-	// The short-circuit's read, then the fence's healing read for the claim.
-	expect(resolves).toBe(2);
+	// Only the fence's healing read for the claim: the short-circuit peeked no key
+	// and so resolved nothing (#793).
+	expect(resolves).toBe(1);
 });

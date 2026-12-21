@@ -124,14 +124,21 @@ describeEachDialect("checkout fence is write-free", (ctx) => {
 		let paused = false;
 		const orderStore = new Proxy(h.createDeps.orderStore, {
 			get(target, prop) {
-				if (prop === "getByIdempotencyKey") {
+				// The pause fires on whichever key read comes first: since #793 the
+				// short-circuit PEEKS, and resolves only a key that exists.
+				const pause = async (): Promise<void> => {
+					if (paused) return;
+					paused = true;
+					placedB = await createOrderFromCart(h.createDeps, cmd(cartB, "k-b"));
+					meter.start();
+				};
+				if (prop === "getByIdempotencyKey" || prop === "peekByIdempotencyKey") {
 					return async (key: IdempotencyKey) => {
-						const seen = await target.getByIdempotencyKey(key);
-						if (!paused) {
-							paused = true;
-							placedB = await createOrderFromCart(h.createDeps, cmd(cartB, "k-b"));
-							meter.start();
-						}
+						const seen =
+							prop === "getByIdempotencyKey"
+								? await target.getByIdempotencyKey(key)
+								: await target.peekByIdempotencyKey(key);
+						await pause();
 						return seen;
 					};
 				}
@@ -167,23 +174,27 @@ describeEachDialect("checkout fence is write-free", (ctx) => {
 		const peeks: (string | null)[] = [];
 		const orderStore = new Proxy(h.createDeps.orderStore, {
 			get(target, prop) {
+				// The pause fires on whichever key read comes first: since #793 the
+				// short-circuit PEEKS, and resolves only a key that exists.
+				const pause = async (): Promise<void> => {
+					if (paused) return;
+					paused = true;
+					first = await createOrderFromCart(h.createDeps, cmd(cartId, "k-claimed"));
+					if (!first.ok) throw new Error(first.reason);
+					const doc = await orders.get(first.order.id);
+					if (doc === null) throw new Error("the first call's order must exist");
+					await keys.put(key, {
+						state: "claimed",
+						orderId: doc.orderId,
+						doc,
+						claimedAt: doc.createdAt,
+					});
+					await orders.delete(doc.orderId);
+				};
 				if (prop === "getByIdempotencyKey") {
 					return async (k: IdempotencyKey) => {
 						const seen = await target.getByIdempotencyKey(k);
-						if (!paused) {
-							paused = true;
-							first = await createOrderFromCart(h.createDeps, cmd(cartId, "k-claimed"));
-							if (!first.ok) throw new Error(first.reason);
-							const doc = await orders.get(first.order.id);
-							if (doc === null) throw new Error("the first call's order must exist");
-							await keys.put(key, {
-								state: "claimed",
-								orderId: doc.orderId,
-								doc,
-								claimedAt: doc.createdAt,
-							});
-							await orders.delete(doc.orderId);
-						}
+						await pause();
 						return seen;
 					};
 				}
@@ -191,6 +202,7 @@ describeEachDialect("checkout fence is write-free", (ctx) => {
 					return async (k: IdempotencyKey) => {
 						const peeked = await target.peekByIdempotencyKey(k);
 						peeks.push(peeked?.state ?? null);
+						await pause();
 						return peeked;
 					};
 				}
@@ -204,7 +216,8 @@ describeEachDialect("checkout fence is write-free", (ctx) => {
 		);
 
 		if (first === undefined || !first.ok) throw new Error(`first: ${JSON.stringify(first)}`);
-		expect(peeks).toEqual(["claimed"]);
+		// The short-circuit's peek (nothing yet), then the fence's (#793).
+		expect(peeks).toEqual([null, "claimed"]);
 		expect(res.ok, JSON.stringify(res)).toBe(true);
 		if (!res.ok) return;
 		expect(res.order.id).toBe(first.order.id);

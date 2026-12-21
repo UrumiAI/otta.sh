@@ -236,16 +236,22 @@ export class InMemoryOrderStore implements OrderStore {
 	}
 
 	async getByIdempotencyKey(key: IdempotencyKey): Promise<Order | null> {
+		return this.#byKeyOrNull(key);
+	}
+
+	/** No claim step here, so a key is either minted or unknown. Read directly, not
+	 *  through `getByIdempotencyKey`, so the two stay separate reads to a spec that
+	 *  instruments one of them. */
+	async peekByIdempotencyKey(key: IdempotencyKey): Promise<OrderKeyPeek | null> {
+		const order = this.#byKeyOrNull(key);
+		return order === null ? null : { state: "minted", order };
+	}
+
+	#byKeyOrNull(key: IdempotencyKey): Order | null {
 		const orderId = this.#byKey.get(key);
 		if (orderId === undefined) return null;
 		const stored = this.#orders.get(orderId);
 		return stored === undefined ? null : this.#clone(stored.order);
-	}
-
-	/** No claim step here, so a key is either minted or unknown. */
-	async peekByIdempotencyKey(key: IdempotencyKey): Promise<OrderKeyPeek | null> {
-		const order = await this.getByIdempotencyKey(key);
-		return order === null ? null : { state: "minted", order };
 	}
 
 	async markPaid(
