@@ -1378,11 +1378,12 @@ once and the check is one query again. **On Workers Free it never converges:** t
 `coupon_redemptions` only at about its 74th query, the 50-query cap cuts it off first every
 time, nothing it tracks changes, and every Otta request of every new isolate (all of them are
 POSTs: product pages, carts, checkout, Stripe webhooks) answers `503 STORAGE_INDEXES_NOT_READY`
-indefinitely, while each cron tick spends its allowance on the same failed sync. At the
-`0.3.0` deploy, take one of the two routes in [`UPGRADING.md`](./UPGRADING.md) ("Otta 0.3.0
-renames three coupon indexes"): a Workers Paid window, or the three renames applied with
-`wrangler d1 execute --remote`. Either builds the three composites at about three rows written per
-plugin-storage row, every plugin's rows included.
+indefinitely, while each cron tick spends its allowance on the same failed sync. Take one of the
+two routes in [`UPGRADING.md`](./UPGRADING.md) ("Otta 0.3.0 renames three coupon indexes"): a
+Workers Paid window for the deploy, or the three renames applied before the push with
+`wrangler d1 execute --remote`. The second suits only a store with about 30,000 plugin-storage rows or
+fewer, because the three builds write about three rows per plugin-storage row (every plugin's rows
+included) against Free's 100,000 a day.
 
 **Deploying the Reports month cache (#572, [ADR-0041](./adr/0041-reporting-month-cache-and-product-lines.md))
 builds three indexes and starts a backfill.** `reporting-heal` lists the days whose top-products

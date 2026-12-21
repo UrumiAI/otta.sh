@@ -149,9 +149,26 @@ idx_plugin_otta_coupon_redemptions_redemptionId
 and `SELECT count(*) FROM _plugin_indexes WHERE plugin_id = 'otta'` must return 50 (51 with
 `mcp: true`). Then the check costs one query again and the store can go back to Free.
 
-**Route (b): rename them yourself, from your machine.** For a store whose count is exactly 50
-(51 with `mcp: true`). `wrangler d1 execute` goes through Cloudflare's API, not the Worker, so the
-Worker's query cap does not apply. Save this as `otta-0.3.0-coupon-indexes.sql`:
+**Route (b): rename them yourself, from your machine, before you push.** `wrangler d1 execute`
+goes through Cloudflare's API, not the Worker, so the Worker's query cap does not apply. Take it
+only when both hold; otherwise take route (a):
+
+- the count of Otta's tracked indexes is exactly 50 (51 with `mcp: true` already on), and
+- the store's writes fit in one UTC day. The three `CREATE INDEX` statements write about one
+  index row per row of `_plugin_storage` each, every plugin's rows included, so about three
+  rows written per row. Measure it:
+
+  ```bash
+  npx wrangler d1 execute <your-database-name> --remote \
+    --command "SELECT count(*) AS storage_rows FROM _plugin_storage"
+  ```
+
+  Three times `storage_rows`, plus the store's normal writes for that day, must stay under
+  Workers Free's **100,000 rows written a day**: in practice, about **30,000** `storage_rows`
+  or fewer. Past the limit every D1 write fails, orders included, until 00:00 UTC. Run it
+  **early in the UTC day**, never after a sale.
+
+Save this as `otta-0.3.0-coupon-indexes.sql`:
 
 ```sql
 CREATE INDEX IF NOT EXISTS "idx_plugin_otta_coupon_redemptions_couponId_holdsUse" ON _plugin_storage(plugin_id, collection, json_extract(data, '$.couponId'), json_extract(data, '$.holdsUse'));
@@ -164,20 +181,38 @@ DROP INDEX IF EXISTS "idx_plugin_otta_coupon_redemptions_idempotencyKey";
 DELETE FROM _plugin_indexes WHERE plugin_id = 'otta' AND collection = 'coupon_redemptions' AND index_name IN ('idx_plugin_otta_coupon_redemptions_couponId', 'idx_plugin_otta_coupon_redemptions_orderId', 'idx_plugin_otta_coupon_redemptions_idempotencyKey');
 ```
 
-Push the bump, and as soon as the deploy is live run it (until it runs, Otta answers `503`, so
-have it ready):
+Run it **before** pushing the bump: after the database migrations ("EmDash 1.3.1 to 1.5.0",
+step 3), and before the push.
 
 ```bash
 npx wrangler d1 execute <your-database-name> --remote --file otta-0.3.0-coupon-indexes.sql
 ```
 
-Then run route (a)'s two checks: the same seven names, and 50 (51). The next Otta request's
-check is one query and passes. The `CREATE INDEX` statements are EmDash's own (its
-`generateCreateIndexSql`), so EmDash treats the result exactly as if it had built them; each
-writes about one index row per row of `_plugin_storage` (every plugin's rows), so on a large
-Free store run it early in the UTC day, clear of the 100,000 rows-written daily limit.
-`packages/plugin/test/storage-index-sync-cost.test.ts` replays this exact block, from this file,
-against a store synced with `0.2.0`'s layout and shows EmDash's check then passes in one query.
+**If it errors partway, run it again.** Every statement is safe to repeat (`IF NOT EXISTS`,
+`IF EXISTS`, an upsert, a delete), and a second run leaves exactly the same indexes.
+
+Running it first is safe for the `0.2.0` store still serving. Its EmDash (1.3.1) has no index
+check on requests. Its coupon reads either never used the three dropped indexes, or move to the
+new composites: the delete guard counts through `(couponId, holdsUse)`, and the
+`releaseByOrder` and `release` lookups already read the host's own `created_at` index. Its
+writes do not depend on which indexes exist. 1.3.1's only index work is a sync once per Worker
+process at the end of a scheduled tick. On Workers Free that sync is cut off long before it
+reaches `coupon_redemptions`. If it ever got there, it would put the three old indexes back; the
+first `503` after the push would show that, and running the script again fixes it.
+
+Then push the bump, and once the deploy is live run route (a)'s two checks: the same seven
+names, and 50 (51). The first Otta request's check is then one query, and it passes. **If a
+product page or cart answers `503 STORAGE_INDEXES_NOT_READY` after the push, run the script
+again** and reload. The `CREATE INDEX` statements are EmDash's own (its `generateCreateIndexSql`),
+so EmDash treats the result exactly as if it had built them.
+
+How this was checked:
+- `packages/plugin/test/storage-index-sync-cost.test.ts` replays this exact block, read from this
+  file, against a store synced with `0.2.0`'s layout. It shows EmDash 1.5's check then passes in
+  one query, and that a second run changes nothing.
+- `packages/store-emdash/test/coupon-index-rename-preflight.test.ts` runs `0.2.0`'s own coupon
+  reads before and after the block. They return the same answers, and none plans worse.
+- Both ran on SQLite with EmDash's schema, not on a real D1 database.
 
 ## EmDash 1.3.1 to 1.5.0
 
@@ -261,7 +296,8 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    for this bump, whatever its count.**
 
    The count says which route. At exactly 50 (51 with `mcp: true` already on), the store is
-   otherwise fully indexed and either route works. Any other count means other indexes are
+   otherwise fully indexed and either route works (route (b) only for a store with about 30,000
+   rows of plugin storage or fewer; it says how to count them). Any other count means other indexes are
    missing too, and only route (a), a Workers Paid window, fixes that. A store that has run on
    Workers Free under 1.3.x is likely to be short: 1.3.x ran the same sync under the same cap and
    never retried it within a Worker process. **On Workers Free, turn on `mcp: true` in a later
