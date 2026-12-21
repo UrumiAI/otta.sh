@@ -1366,6 +1366,25 @@ INDEX` holds writes to that table until it finishes. A large store on Workers Fr
 well clear of its daily write ceiling (early in the UTC day, not after a sale), and a large
 Postgres store at a quiet hour.
 
+**Deploying #652 (Otta `0.3.0`) renames three indexes, and on Workers Free it needs a step from
+you.** On `coupon_redemptions`, the lone `couponId`, `orderId` and `idempotencyKey` indexes become
+the composites `(couponId, holdsUse)`, `(orderId, holdsUse)` and `(idempotencyKey, holdsUse)`.
+Before it, releasing an order's coupon uses (on its cancellation or expiry, or one redemption by
+id) read every redemption in the store: with 300 other redemptions on Miniflare D1, 307 rows read
+per lookup, against 1 after. The count stays at 50 indexes, but EmDash 1.5.x checks tracked index
+NAMES, so a fully indexed `0.2.0` store pays the full re-sync on its first request (145 queries:
+the 139 above plus dropping and untracking the three old indexes). On Workers Paid that finishes
+once and the check is one query again. **On Workers Free it never converges:** the sync reaches
+`coupon_redemptions` only at about its 74th query, the 50-query cap cuts it off first every
+time, nothing it tracks changes, and every Otta request of every new isolate (all of them are
+POSTs: product pages, carts, checkout, Stripe webhooks) answers `503 STORAGE_INDEXES_NOT_READY`
+indefinitely, while each cron tick spends its allowance on the same failed sync. Take one of the
+two routes in [`UPGRADING.md`](./UPGRADING.md) ("Otta 0.3.0 renames three coupon indexes"): a
+Workers Paid window for the deploy, or the three renames applied before the push with
+`wrangler d1 execute --remote`. The second suits only a store with about 30,000 plugin-storage rows or
+fewer, because the three builds write about three rows per plugin-storage row (every plugin's rows
+included) against Free's 100,000 a day.
+
 **Deploying the Reports month cache (#572, [ADR-0041](./adr/0041-reporting-month-cache-and-product-lines.md))
 builds three indexes and starts a backfill.** `reporting-heal` lists the days whose top-products
 lines need building by a new `(productsDirty, date)` index on `reporting_daily`, counts a month's

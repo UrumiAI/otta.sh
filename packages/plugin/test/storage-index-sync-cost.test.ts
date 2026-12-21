@@ -33,7 +33,8 @@
  * reproduces that state by running the sync under a small cap, then shows 1.5.0's
  * gate re-syncs everything rather than costing one query.
  */
-import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
+import { readFileSync } from "node:fs";
+import { executeRawStatement, makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	COMMERCE_STORAGE_COLLECTIONS,
@@ -65,6 +66,12 @@ interface StorageIndexesModule {
 		fields: string[],
 		options?: { unique?: boolean },
 	): string;
+	generateCreateIndexSql(
+		db: unknown,
+		pluginId: string,
+		collection: string,
+		fields: string[],
+	): { compile(db: unknown): { sql: string } };
 }
 
 /** The host database as far as this file uses it: Kysely's `withPlugin` and builders. */
@@ -182,6 +189,64 @@ async function trackedIndexes(db: HostDb): Promise<number> {
 }
 
 const COMMERCE = () => hostStorage(COMMERCE_STORAGE_COLLECTIONS);
+
+/** The collection whose indexes `0.3.0` renames (#652). */
+const REDEMPTIONS = "coupon_redemptions";
+/** `coupon_redemptions` as Otta `0.2.0` declared it; the rest of the layout is unchanged since. */
+const V020_REDEMPTION_INDEXES = [
+	"couponId",
+	"orderId",
+	"idempotencyKey",
+	"createdAt",
+	"redemptionId",
+	"holdsUse",
+	["couponId", "state"],
+];
+/** The layout a fully indexed `0.2.0` store tracks. */
+const V020 = () => {
+	const storage = COMMERCE();
+	storage[REDEMPTIONS] = { indexes: V020_REDEMPTION_INDEXES };
+	return storage;
+};
+
+/** The index names EmDash tracks for one Otta collection, sorted. */
+async function trackedNames(db: HostDb, collection: string): Promise<string[]> {
+	const rows: Array<{ index_name: string }> = await db
+		.selectFrom("_plugin_indexes")
+		.select("index_name")
+		.where("plugin_id", "=", OTTA_PLUGIN_ID)
+		.where("collection", "=", collection)
+		.execute();
+	return rows.map((row) => row.index_name).toSorted();
+}
+
+/** The physical `_plugin_storage` indexes named after `collection`, sorted. */
+async function physicalNames(db: HostDb, collection: string): Promise<string[]> {
+	const rows: Array<{ name: string }> = await db
+		.selectFrom("sqlite_master")
+		.select("name")
+		.where("type", "=", "index")
+		.where("name", "like", `idx_plugin_${OTTA_PLUGIN_ID}_${collection}_%`)
+		.execute();
+	return rows.map((row) => row.name).toSorted();
+}
+
+/** SQL with its whitespace runs collapsed, to compare statements as text. */
+function squash(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+/** UPGRADING.md's route (b) SQL block ("Otta 0.3.0 renames three coupon indexes"), as statements. */
+function upgradingRenameStatements(): string[] {
+	const upgrading = readFileSync(new URL("../../../UPGRADING.md", import.meta.url), "utf8");
+	const blocks = [...upgrading.matchAll(/```sql\n([\s\S]*?)```/g)].map((match) => match[1] ?? "");
+	const rename = blocks.filter((block) => block.includes("INSERT INTO _plugin_indexes"));
+	expect(rename).toHaveLength(1);
+	return (rename[0] ?? "")
+		.split(/;\s*\n/)
+		.map((statement) => statement.trim().replace(/;$/, ""))
+		.filter((statement) => statement.length > 0);
+}
 const WITH_MCP = () =>
 	hostStorage({ ...COMMERCE_STORAGE_COLLECTIONS, ...MCP_AUDIT_STORAGE_COLLECTIONS });
 
@@ -315,5 +380,88 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		const after = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
 		expect(await firstNonGetRequest(after.db, COMMERCE())).toBe(true);
 		expect(after.sent()).toBe(1);
+	});
+
+	describe("0.3.0 renames three coupon_redemptions indexes (#652)", () => {
+		test("on a fully indexed 0.2.0 store the rename re-syncs everything, and capped at Free's 50 it never reaches coupon_redemptions", async () => {
+			const db = await freshDb();
+			expect(await firstNonGetRequest(db, V020())).toBe(true);
+			expect(await trackedIndexes(db)).toBe(50);
+			const before = await trackedNames(db, REDEMPTIONS);
+			// 0.2.0 on 1.5.0: the one-query check.
+			const settled = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+			expect(await firstNonGetRequest(settled.db, V020())).toBe(true);
+			expect(settled.sent()).toBe(1);
+
+			// Where coupon_redemptions sits in the sync: one SELECT for the gate, then per
+			// collection one SELECT of its tracked indexes and two statements per index.
+			let reached = 1;
+			for (const [collection, config] of Object.entries(COMMERCE())) {
+				if (collection === REDEMPTIONS) break;
+				reached += 1 + 2 * host.getStorageIndexDefinitions(config.indexes, config).length;
+			}
+			expect(reached).toBeGreaterThan(FREE_D1_QUERIES_PER_INVOCATION);
+
+			// 0.3.0 on Workers Free: every attempt is cut off before coupon_redemptions, so
+			// nothing it tracks changes and the gate fails the same way each time (503).
+			for (let attempt = 0; attempt < 3; attempt += 1) {
+				const capped = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+				expect(await firstNonGetRequest(capped.db, COMMERCE())).toBe(false);
+				expect(capped.sent()).toBe(FREE_D1_QUERIES_PER_INVOCATION);
+				expect(await trackedNames(db, REDEMPTIONS)).toEqual(before);
+			}
+
+			// Route (a), Workers Paid: the full re-sync finishes, three orphans dropped (+6).
+			const paid = invocation(db);
+			expect(await firstNonGetRequest(paid.db, COMMERCE())).toBe(true);
+			expect(paid.sent()).toBe(fullSyncQueries(COMMERCE()) + 2 * 3);
+			expect(paid.sent()).toBe(145);
+			const after = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+			expect(await firstNonGetRequest(after.db, COMMERCE())).toBe(true);
+			expect(after.sent()).toBe(1);
+		});
+
+		test("route (b): UPGRADING.md's SQL, run uncapped, leaves the gate at one query with nothing to re-sync", async () => {
+			const db = await freshDb();
+			expect(await firstNonGetRequest(db, V020())).toBe(true);
+
+			const statements = upgradingRenameStatements();
+			// Each CREATE is EmDash's own statement for that index, whitespace aside.
+			const creates = statements.filter((statement) => statement.startsWith("CREATE INDEX"));
+			expect(creates).toHaveLength(3);
+			for (const fields of [
+				["couponId", "holdsUse"],
+				["orderId", "holdsUse"],
+				["idempotencyKey", "holdsUse"],
+			]) {
+				const emdash = host
+					.generateCreateIndexSql(db, OTTA_PLUGIN_ID, REDEMPTIONS, fields)
+					.compile(db).sql;
+				expect(creates.map(squash)).toContain(squash(emdash));
+			}
+			for (const statement of statements) await executeRawStatement(db, statement);
+
+			const expected = [
+				"idx_plugin_otta_coupon_redemptions_couponId_holdsUse",
+				"idx_plugin_otta_coupon_redemptions_couponId_state",
+				"idx_plugin_otta_coupon_redemptions_createdAt",
+				"idx_plugin_otta_coupon_redemptions_holdsUse",
+				"idx_plugin_otta_coupon_redemptions_idempotencyKey_holdsUse",
+				"idx_plugin_otta_coupon_redemptions_orderId_holdsUse",
+				"idx_plugin_otta_coupon_redemptions_redemptionId",
+			];
+			expect(await trackedNames(db, REDEMPTIONS)).toEqual(expected);
+			expect(await physicalNames(db, REDEMPTIONS)).toEqual(expected);
+			expect(await trackedIndexes(db)).toBe(50);
+
+			// The 0.3.0 gate, under Free's cap: one query, and ready (no 503).
+			const capped = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
+			expect(await firstNonGetRequest(capped.db, COMMERCE())).toBe(true);
+			expect(capped.sent()).toBe(1);
+
+			// Run twice (an operator retrying), it changes nothing.
+			for (const statement of statements) await executeRawStatement(db, statement);
+			expect(await trackedNames(db, REDEMPTIONS)).toEqual(expected);
+		});
 	});
 });

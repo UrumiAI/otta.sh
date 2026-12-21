@@ -80,15 +80,27 @@ export interface CouponCollectionIndexDeclaration {
  * `coupon_redemptions` declares seven indexes, and every one of them is a port
  * method's only handle:
  *
- * - `couponId` — the delete guard counts the coupon's redemptions.
- * - `orderId` — `releaseByOrder` finds them by order.
- * - `idempotencyKey` — `releaseByOrder` also finds them by the order's creation
- *   key: a same-key checkout replay can persist the order under a different id
- *   than its redemption names (issue #598).
- * - `createdAt` — `listRedemptionsCreatedBefore` both RANGES and ORDERS on it.
+ * - `["couponId", "holdsUse"]` — the delete guard counts the coupon's
+ *   redemptions that hold a use.
+ * - `["orderId", "holdsUse"]` — `releaseByOrder` finds them by order.
+ * - `["idempotencyKey", "holdsUse"]` — `releaseByOrder` also finds them by the
+ *   order's creation key: a same-key checkout replay can persist the order under
+ *   a different id than its redemption names (issue #598).
+ * - `createdAt` — `listRedemptionsCreatedBefore` both RANGES and ORDERS on it, and
+ *   `releaseByOrder` orders its two scans on it.
  * - `redemptionId` — `release` is given the generated id, not the document id.
- * - `holdsUse` — the text mirror that keeps a REFUSED key out of all three of
- *   those reads (see {@link holdsUseFor}).
+ * - `holdsUse` — the text mirror that keeps a REFUSED key out of the delete
+ *   guard, `releaseByOrder` and the reconciliation read (see {@link holdsUseFor}).
+ *   It is the second field of the three composites above; the reconciliation
+ *   read filters on it beside a `createdAt` range.
+ * - The three composites were lone `couponId`, `orderId` and `idempotencyKey`
+ *   indexes until issue #652, for the same reason `["couponId", "state"]` below
+ *   is a composite. Each lone index binds one equality term, so with no planner
+ *   statistics SQLite/D1 broke the tie with the lone `holdsUse` index by taking
+ *   the one created last, `holdsUse`, and read every holding redemption in the
+ *   store. A composite binds both terms and wins whatever the creation order;
+ *   its prefix still serves a query on its first field alone, so no lone index
+ *   is kept beside it. `coupon-redemption-index-plan.test.ts` pins those plans.
  * - `["couponId", "state"]` — `recountUses` (issue #619) COUNTS a coupon's
  *   `applied` and `bumping` redemptions, two `count()` calls instead of paging
  *   every redemption the coupon ever had. Every redemption document carries
@@ -122,9 +134,9 @@ export const COUPON_COLLECTIONS: Readonly<Record<string, CouponCollectionIndexDe
 	[COUPON_CODES_COLLECTION]: {},
 	[COUPON_REDEMPTIONS_COLLECTION]: {
 		indexes: [
-			"couponId",
-			"orderId",
-			"idempotencyKey",
+			["couponId", "holdsUse"],
+			["orderId", "holdsUse"],
+			["idempotencyKey", "holdsUse"],
 			"createdAt",
 			"redemptionId",
 			"holdsUse",

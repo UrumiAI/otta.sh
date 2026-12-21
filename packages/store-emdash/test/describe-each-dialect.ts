@@ -133,6 +133,14 @@ export function hostShapedCollection<T>(repo: StorageCollection<T>): StorageColl
 	};
 }
 
+/**
+ * Run one SQL statement exactly as written, as an operator's `wrangler d1 execute`
+ * would (UPGRADING.md's manual index steps are replayed through this).
+ */
+export async function executeRawStatement(db: HostDb, statement: string): Promise<void> {
+	await sql.raw(statement).execute(db);
+}
+
 /** Fresh in-memory SQLite, migrated to latest. */
 export async function makeSqliteStorage(layout: StorageLayout): Promise<DialectDb> {
 	const db = new Kysely({

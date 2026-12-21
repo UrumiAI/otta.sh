@@ -518,17 +518,29 @@ export class EmdashCouponStore implements CouponStore {
 	 * replay can persist the order under a different id than the redemption names).
 	 * Two indexed scans, merged by document id so a redemption matching both is
 	 * released once; `#releaseClaim` is idempotent regardless.
+	 *
+	 * Each scan ORDERS on the declared `createdAt` field, though the merge needs no
+	 * order (issue #652). With no `orderBy` the host orders on its own `created_at`
+	 * column, and SQLite/D1 serves that order from the host's
+	 * `idx_plugin_storage_list` index, reading every redemption in the store to
+	 * find one order's. No index serves the `createdAt` order: EmDash compiles it
+	 * as `ORDER BY (CASE WHEN json_extract(data, '$.createdAt') IS NULL THEN 1 ELSE
+	 * 0 END), json_extract(data, '$.createdAt'), id`, and the leading CASE term is
+	 * in no index, the declared `createdAt` one included (its plans always add a
+	 * `USE TEMP B-TREE FOR ORDER BY`). So the WHERE picks the plan: the
+	 * `(orderId, holdsUse)` and `(idempotencyKey, holdsUse)` composites
+	 * (`coupon-redemption-index-plan.test.ts`).
 	 */
 	async releaseByOrder(order: RedemptionOrderRef): Promise<number> {
 		const byId = await this.#scanRedemptions(
 			"releaseByOrder",
 			{ orderId: order.id, holdsUse: "yes" },
-			{},
+			{ createdAt: "asc" },
 		);
 		const byKey = await this.#scanRedemptions(
 			"releaseByOrder",
 			{ idempotencyKey: order.idempotencyKey, holdsUse: "yes" },
-			{},
+			{ createdAt: "asc" },
 		);
 		const found = new Map([...byId, ...byKey].map((entry) => [entry.docId, entry]));
 		let released = 0;
@@ -1273,11 +1285,23 @@ export class EmdashCouponStore implements CouponStore {
 		return bumped ? { ...settled, state: "applied" } : settled;
 	}
 
-	/** The redemption a generated id names — the port's `release` handle. */
+	/**
+	 * The redemption a generated id names — the port's `release` handle.
+	 *
+	 * Ordered on the declared `createdAt` for the plan, not the result (one id names
+	 * one redemption): with no `orderBy` the host's `created_at` order is served by
+	 * its `idx_plugin_storage_list` index, which reads redemptions oldest first until
+	 * the match, so every one in the store for a recent id (issue #652). No index
+	 * serves the `createdAt` order (see `releaseByOrder`), so `redemptionId` does.
+	 */
 	async #findByRedemptionId(
 		redemptionId: string,
 	): Promise<{ docId: string; doc: CouponRedemptionDoc } | null> {
-		const page = await this.#redemptions.query({ where: { redemptionId }, limit: 1 });
+		const page = await this.#redemptions.query({
+			where: { redemptionId },
+			orderBy: { createdAt: "asc" },
+			limit: 1,
+		});
 		const first = page.items[0];
 		if (first === undefined) return null;
 		return { docId: first.id, doc: normalizeRedemptionDoc(first.data) };
