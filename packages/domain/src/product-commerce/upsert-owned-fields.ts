@@ -56,3 +56,44 @@ export function upsertChangesOwnedFields(
 		before.productKind !== after.productKind
 	);
 }
+
+/**
+ * The variant-row fields a CMS declare (`upsertVariant`, and each declare of
+ * `applyVariantSync`) can write — as opposed to the replay key and the
+ * `contentUpdatedAt` ordering watermark the same write also stamps. A declare
+ * writes the title; a resurrect also clears `orphanedAt` and may revalidate the
+ * sku and the price away.
+ *
+ * `orphanedAt` is a `Date` in the fake and ISO text in the document store; both
+ * compare by instant.
+ */
+export interface UpsertVariantOwnedFields {
+	readonly title: string | null;
+	readonly sku: Sku | null;
+	readonly price: Money | null;
+	readonly orphanedAt: Date | string | null;
+}
+
+function instantOf(at: Date | string | null): number | null {
+	if (at === null) return null;
+	return typeof at === "string" ? Date.parse(at) : at.getTime();
+}
+
+/**
+ * Whether an applying variant declare changed anything the variant row owns
+ * (issue #581, the variant grain of #153). The variant's `updatedAt` is the
+ * watermark an open variant edit form carries, so it moves only when one of
+ * these fields does; a content-only save still applies — key and
+ * `contentUpdatedAt` stamped — but leaves the form saveable.
+ */
+export function upsertVariantChangesOwnedFields(
+	before: UpsertVariantOwnedFields,
+	after: UpsertVariantOwnedFields,
+): boolean {
+	return (
+		before.title !== after.title ||
+		before.sku !== after.sku ||
+		!sameMoney(before.price, after.price) ||
+		instantOf(before.orphanedAt) !== instantOf(after.orphanedAt)
+	);
+}

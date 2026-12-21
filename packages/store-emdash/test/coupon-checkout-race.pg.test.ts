@@ -13,10 +13,10 @@
  *   exist, one per winning key;
  * - every call of a losing key is refused `COUPON_EXHAUSTED` — a refused key's
  *   recorded refusal never lets its own retry through;
- * - no call of a winning key is refused `COUPON_EXHAUSTED`, and every call of it that
- *   succeeds answers the same order. A duplicate that read the key before its order
- *   landed and the cart after it flipped answers `CART_CHECKED_OUT`, the checkout's
- *   pre-existing same-key race, which is not a coupon answer.
+ * - every call of a winning key succeeds and answers the same order: no duplicate is
+ *   refused at all. A duplicate that read the key before its order landed and the
+ *   cart after it flipped replays that order rather than answering `CART_CHECKED_OUT`
+ *   (issue #649).
  *
  * The real `EmdashCouponStore` and `EmdashOrderStore` share one schema and one clock,
  * and the pool gives every caller its own connection, so the writers really contend.
@@ -38,7 +38,7 @@ const LOOPS = 6;
 const USD = currency("USD");
 
 describe.skipIf(!PG_ENABLED)("coupon cap through checkout [postgres]", () => {
-	test(`${String(K)} keys x ${String(D)} same-key calls race the last ${String(M)} uses: exactly ${String(M)} keys win, and no winner's duplicate is refused COUPON_EXHAUSTED`, async () => {
+	test(`${String(K)} keys x ${String(D)} same-key calls race the last ${String(M)} uses: exactly ${String(M)} keys win, and every call of a winning key answers its order`, async () => {
 		const db = await makePgStorage(COUPON_LIFECYCLE_LAYOUT, K * D + 4);
 		try {
 			for (let loop = 0; loop < LOOPS; loop++) {
@@ -108,12 +108,12 @@ describe.skipIf(!PG_ENABLED)("coupon cap through checkout [postgres]", () => {
 					}
 					winners++;
 					expect(order?.totals.discount, who).toBe(500);
-					const placed = mine.filter((r) => r.ok);
-					expect(placed.length, `${who}: at least one call placed`).toBeGreaterThan(0);
-					for (const r of placed) expect(r.order.id, who).toBe(order?.id);
-					// The #627 refusal must never reach a key that holds its use.
-					const refusals = mine.flatMap((r) => (r.ok ? [] : [r.reason]));
-					for (const reason of refusals) expect(reason, who).toBe("CART_CHECKED_OUT");
+					// Neither the #627 refusal nor the #649 one reaches a key that holds its
+					// use: every one of its calls answers its order.
+					expect(
+						mine.map((r) => (r.ok ? r.order.id : r.reason)),
+						who,
+					).toEqual(Array.from({ length: D }, () => order?.id));
 				}
 				expect(winners, `${label}: keys holding a use`).toBe(M);
 				expect((await coupons.store.findById("cpn"))?.usesCount, label).toBe(M);

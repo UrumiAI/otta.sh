@@ -54,6 +54,7 @@ import {
 	resolveTitleWrite,
 	nextWatermarkIso,
 	upsertChangesOwnedFields,
+	upsertVariantChangesOwnedFields,
 	SkuConflictError,
 	SkuHeldStockError,
 	SkuStockConflictError,
@@ -1317,7 +1318,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					if (productCurrency !== null && productCurrency !== price.currency) price = null;
 				}
 			}
-			const updated: ProductVariantDoc = {
+			const applied: ProductVariantDoc = {
 				...existing,
 				title: input.title !== undefined ? input.title : existing.title,
 				sku,
@@ -1325,7 +1326,15 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				orphanedAt: resurrecting ? null : existing.orphanedAt,
 				idempotencyKey: key,
 				contentUpdatedAt: input.contentUpdatedAt ?? existing.contentUpdatedAt,
-				updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
+			};
+			// `updatedAt` is the variant edit form's watermark, so it moves only when an
+			// owned field did (#581, the variant grain of #153). A content-only save still
+			// stamps the key and the sync watermark above, but leaves the form saveable.
+			const updated: ProductVariantDoc = {
+				...applied,
+				updatedAt: upsertVariantChangesOwnedFields(existing, applied)
+					? nextWatermarkIso(existing.updatedAt, new Date(now))
+					: existing.updatedAt,
 			};
 			// The re-assertion a resurrect owes, for the same reason every other sku-taking
 			// write owes one: the claim was proven when it was taken and this commit is
@@ -1605,7 +1614,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						if (productCurrency !== null && productCurrency !== price.currency) price = null;
 					}
 				}
-				variants[declare.variantKey] = {
+				const applied: ProductVariantDoc = {
 					...existing,
 					title: declare.title !== undefined ? declare.title : existing.title,
 					sku,
@@ -1613,7 +1622,13 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					orphanedAt: resurrecting ? null : existing.orphanedAt,
 					idempotencyKey: declare.key,
 					contentUpdatedAt,
-					updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
+				};
+				// The watermark moves only on an owned-field change (#581), as in `upsertVariant`.
+				variants[declare.variantKey] = {
+					...applied,
+					updatedAt: upsertVariantChangesOwnedFields(existing, applied)
+						? nextWatermarkIso(existing.updatedAt, new Date(now))
+						: existing.updatedAt,
 				};
 				changed = true;
 			}
