@@ -747,7 +747,9 @@ export {
 export { NO_TITLE, resolveTitleWrite, type TitleState } from "./product-commerce/title-write.js";
 export {
 	type UpsertOwnedFields,
+	type UpsertVariantOwnedFields,
 	upsertChangesOwnedFields,
+	upsertVariantChangesOwnedFields,
 } from "./product-commerce/upsert-owned-fields.js";
 export { nextWatermark, nextWatermarkIso } from "./product-commerce/next-watermark.js";
 export {

@@ -1464,8 +1464,15 @@ export interface ProductVariant {
 	 *  correct here where the product's publish gate needed a second. */
 	contentUpdatedAt: string | null;
 	createdAt: Date;
-	/** The guarded variant edit's compare-and-set watermark; every write that
-	 *  stamps it moves it STRICTLY forward (`nextWatermark`, issue #707). */
+	/**
+	 * The guarded variant edit's compare-and-set watermark; every write that
+	 * stamps it moves it STRICTLY forward (`nextWatermark`, issue #707). An
+	 * applied CMS declare (`upsertVariant`, or a declare in `applyVariantSync`)
+	 * stamps it ONLY when an owned field changed — title, sku, price, orphanedAt
+	 * (`upsertVariantChangesOwnedFields`, issue #581): a content-only save stamps
+	 * its key and `contentUpdatedAt` and leaves this alone, so an open variant
+	 * form stays saveable.
+	 */
 	updatedAt: Date;
 }
 
