@@ -3,7 +3,10 @@ import type { IdempotencyKey, ProductId, Sku } from "../money/ids.js";
 import type { Clock } from "../ports/clock.js";
 import { NO_TITLE, resolveTitleWrite } from "../product-commerce/title-write.js";
 import { nextWatermark } from "../product-commerce/next-watermark.js";
-import { upsertChangesOwnedFields } from "../product-commerce/upsert-owned-fields.js";
+import {
+	upsertChangesOwnedFields,
+	upsertVariantChangesOwnedFields,
+} from "../product-commerce/upsert-owned-fields.js";
 import type {
 	ApplyVariantSyncInput,
 	ProductCommerce,
@@ -813,7 +816,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 					if (productCurrency !== null && productCurrency !== price.currency) price = null;
 				}
 			}
-			const updated: ProductVariant = {
+			const applied: ProductVariant = {
 				...existing,
 				title: input.title !== undefined ? input.title : existing.title,
 				sku,
@@ -822,7 +825,14 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 				idempotencyKey: key,
 				contentUpdatedAt:
 					input.contentUpdatedAt !== undefined ? input.contentUpdatedAt : existing.contentUpdatedAt,
-				updatedAt: nextWatermark(existing.updatedAt, now),
+			};
+			// The edit watermark moves only on an owned-field change (#581); the key and
+			// the sync watermark above are stamped either way.
+			const updated: ProductVariant = {
+				...applied,
+				updatedAt: upsertVariantChangesOwnedFields(existing, applied)
+					? nextWatermark(existing.updatedAt, now)
+					: existing.updatedAt,
 			};
 			this.#variants.set(id, updated);
 			return updated;

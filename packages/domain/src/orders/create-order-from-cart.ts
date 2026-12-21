@@ -220,62 +220,7 @@ export async function createOrderFromCart(
 	// checkout that consumed the coupon's last use (or whose coupon has since
 	// expired). Re-issuing the payment intent is idempotent under the same key.
 	const already = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
-	if (already !== null) {
-		// Issue #133: a key is a replay only of the request it first carried. The
-		// same key aimed at ANOTHER cart (a stale/second tab whose form still holds
-		// the old cart's key) is not a replay — returning `already` would report
-		// success for an order this cart has nothing to do with. Checked before the
-		// state branch: a paid order is no more this cart's than a pending one.
-		if (already.cartId !== command.cartId) return { ok: false, reason: "IDEMPOTENCY_KEY_REUSED" };
-		// Nor, while it is pending, of a request for ANOTHER method (see
-		// `storedUnderAnotherMethod`).
-		if (storedUnderAnotherMethod(already, gateway)) {
-			return { ok: false, reason: "IDEMPOTENCY_KEY_REUSED" };
-		}
-		if (already.state !== "pending") {
-			// Already left the checkout window: nothing to pay for (see the helper).
-			// A dead order's coupon use is re-freed here too — the self-heal for a
-			// call that died between its expiry flip and its coupon release.
-			await healCouponOf(deps, already);
-			return leftCheckoutWindow(already, gateway);
-		}
-		// A `pending` order does NOT prove the checkout finished — finish it first
-		// (see `finishCheckout`). The cart flipped is the one the ORDER was made
-		// from, never the command's.
-		// KNOWN FOLLOW-UP (pre-existing): a cart line edited between the failed call
-		// and this replay (qty adjusted on the same hold) is adopted as edited for an
-		// order that snapshotted the old lines.
-		const finished = await finishCheckout(deps, already, already.cartId, async () => {
-			await deps.couponStore.releaseByOrder(already);
-		});
-		if (finished.outcome === "left") return leftCheckoutWindow(finished.order, gateway);
-		if (finished.outcome === "lost") return { ok: false, reason: "RESERVATION_LOST" };
-		let intent: PaymentIntentHandle;
-		try {
-			// Same builder as the fresh path below — the replay must describe the SAME
-			// goods, byte-for-byte, or the provider's same-key retry is rejected.
-			intent = await gateway.createIntent(
-				intentInputFor(
-					already,
-					command.idempotencyKey,
-					await recordedCustomer(deps, already, gateway.id),
-				),
-			);
-		} catch (err) {
-			// ONLY a typed intent failure is a clean checkout failure; every other
-			// throw is a bug and must keep propagating. The replayed order is
-			// untouched — nothing to release, nothing to roll back.
-			if (!(err instanceof PaymentIntentError)) throw err;
-			logIntentFailure(deps, err, already.id);
-			return { ok: false, reason: intentFailureReason(err) };
-		}
-		await rememberIntent(deps, already, intent);
-		const placed = await placeOffline(deps, already);
-		if (placed !== null && placed.state !== "awaiting_payment") {
-			return leftCheckoutWindow(placed, gateway);
-		}
-		return { ok: true, order: placed ?? already, intent };
-	}
+	if (already !== null) return replayKeyedOrder(deps, command, gateway, already);
 
 	// Validate + normalize the ship-to snapshot (ADR-0009, ADR-0021) BEFORE
 	// minting anything: a malformed address must reject the checkout cleanly,
@@ -304,10 +249,18 @@ export async function createOrderFromCart(
 	if (cart.state !== "active") {
 		// Cart-state fence at the checkout entrance (§5, review G2): a checked-out
 		// cart never mints a SECOND order (two tabs with per-click keys would
-		// otherwise snapshot reservations the first order already adopted). A
-		// same-key REPLAY was already returned above by the idempotency
-		// short-circuit, so reaching here with a NON-active cart is always a
-		// distinct-key second checkout ⇒ reject.
+		// otherwise snapshot reservations the first order already adopted). But a
+		// non-active cart is NOT proof of a distinct-key second checkout (#649): a
+		// same-key duplicate (the double-clicked Place) can read its key above
+		// before the first call's order lands, and the cart here after that call
+		// flipped it. So the key is read again: an order under it FOR THIS CART is
+		// the one that checked the cart out, and the duplicate replays it. Anything
+		// else — no order, or the key's order for another cart — is a second
+		// checkout of a placed cart ⇒ reject.
+		const placed = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
+		if (placed !== null && placed.cartId === command.cartId) {
+			return replayKeyedOrder(deps, command, gateway, placed);
+		}
 		return { ok: false, reason: "CART_CHECKED_OUT" };
 	}
 
@@ -540,6 +493,73 @@ export async function createOrderFromCart(
 		}
 		throw err;
 	}
+}
+
+/**
+ * The same-key replay: `already` is the order stored under the command's key. Taken
+ * by the idempotency short-circuit, and by the cart fence for a duplicate that read
+ * the key before its first call's order landed (#649).
+ */
+async function replayKeyedOrder(
+	deps: CreateOrderDeps,
+	command: CreateOrderCommand,
+	gateway: PaymentGateway,
+	already: Order,
+): Promise<CreateOrderFromCartResult> {
+	// Issue #133: a key is a replay only of the request it first carried. The
+	// same key aimed at ANOTHER cart (a stale/second tab whose form still holds
+	// the old cart's key) is not a replay — returning `already` would report
+	// success for an order this cart has nothing to do with. Checked before the
+	// state branch: a paid order is no more this cart's than a pending one.
+	if (already.cartId !== command.cartId) return { ok: false, reason: "IDEMPOTENCY_KEY_REUSED" };
+	// Nor, while it is pending, of a request for ANOTHER method (see
+	// `storedUnderAnotherMethod`).
+	if (storedUnderAnotherMethod(already, gateway)) {
+		return { ok: false, reason: "IDEMPOTENCY_KEY_REUSED" };
+	}
+	if (already.state !== "pending") {
+		// Already left the checkout window: nothing to pay for (see the helper).
+		// A dead order's coupon use is re-freed here too — the self-heal for a
+		// call that died between its expiry flip and its coupon release.
+		await healCouponOf(deps, already);
+		return leftCheckoutWindow(already, gateway);
+	}
+	// A `pending` order does NOT prove the checkout finished — finish it first
+	// (see `finishCheckout`). The cart flipped is the one the ORDER was made
+	// from, never the command's.
+	// KNOWN FOLLOW-UP (pre-existing): a cart line edited between the failed call
+	// and this replay (qty adjusted on the same hold) is adopted as edited for an
+	// order that snapshotted the old lines.
+	const finished = await finishCheckout(deps, already, already.cartId, async () => {
+		await deps.couponStore.releaseByOrder(already);
+	});
+	if (finished.outcome === "left") return leftCheckoutWindow(finished.order, gateway);
+	if (finished.outcome === "lost") return { ok: false, reason: "RESERVATION_LOST" };
+	let intent: PaymentIntentHandle;
+	try {
+		// Same builder as the fresh path (`finalizeOrder`) — the replay must describe the SAME
+		// goods, byte-for-byte, or the provider's same-key retry is rejected.
+		intent = await gateway.createIntent(
+			intentInputFor(
+				already,
+				command.idempotencyKey,
+				await recordedCustomer(deps, already, gateway.id),
+			),
+		);
+	} catch (err) {
+		// ONLY a typed intent failure is a clean checkout failure; every other
+		// throw is a bug and must keep propagating. The replayed order is
+		// untouched — nothing to release, nothing to roll back.
+		if (!(err instanceof PaymentIntentError)) throw err;
+		logIntentFailure(deps, err, already.id);
+		return { ok: false, reason: intentFailureReason(err) };
+	}
+	await rememberIntent(deps, already, intent);
+	const placed = await placeOffline(deps, already);
+	if (placed !== null && placed.state !== "awaiting_payment") {
+		return leftCheckoutWindow(placed, gateway);
+	}
+	return { ok: true, order: placed ?? already, intent };
 }
 
 /** A same-key request still in flight is not a failure (see the reason's doc). */
