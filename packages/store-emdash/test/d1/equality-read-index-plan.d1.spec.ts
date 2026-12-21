@@ -65,6 +65,8 @@ interface D1Binding {
 
 /** Rows in each collection that no read below asks for. */
 const OTHER = 300;
+/** Claims on one day: several pages of them. */
+const DAY_CLAIMS = 450;
 
 const LAYOUT = {
 	...IDENTITY_LAYOUT,
@@ -144,6 +146,40 @@ async function measure(
 	return read;
 }
 
+/** Rows inserted so far: each row's `created_at` is a second after the last one's. */
+let inserted = 0;
+
+/**
+ * Insert documents straight into the host's table, several rows a statement (D1 binds
+ * at most 100 parameters), or seeding alone would outlast the hook. Each row gets its
+ * own, later `created_at`, as a real write would: the host's cursor seeks on it.
+ */
+async function insertRows(
+	collection: string,
+	docs: readonly Record<string, unknown>[],
+	prefix: string,
+): Promise<void> {
+	const rows = docs.map((doc, i) => {
+		const at = new Date(Date.UTC(2026, 0, 1) + (inserted + i) * 1000).toISOString();
+		return {
+			plugin_id: PLAN_PLUGIN_ID,
+			collection,
+			id: `${prefix}-${String(i)}`,
+			data: JSON.stringify(doc),
+			revision: `rev-${prefix}-${String(i)}`,
+			created_at: at,
+			updated_at: at,
+		};
+	});
+	inserted += rows.length;
+	for (let start = 0; start < rows.length; start += 14) {
+		await db
+			.insertInto("_plugin_storage")
+			.values(rows.slice(start, start + 14))
+			.execute();
+	}
+}
+
 beforeAll(async () => {
 	db = new Kysely({
 		dialect: createDialect({ binding: "DB" }),
@@ -156,32 +192,19 @@ beforeAll(async () => {
 		const indexes = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
 		storage[name] = new PluginStorageRepository(db, PLAN_PLUGIN_ID, name, indexes);
 	}
-	// Inserted straight into the host's table, several rows a statement (D1 binds at
-	// most 100 parameters), or seeding alone would outlast the hook.
-	const at = "2026-01-01T00:00:00.000Z";
 	for (const [name, other] of Object.entries(OTHERS)) {
-		const rows = Array.from({ length: OTHER }, (_, i) => ({
-			plugin_id: PLAN_PLUGIN_ID,
-			collection: name,
-			id: `other-${String(i)}`,
-			data: JSON.stringify(other(i)),
-			revision: `rev-${String(i)}`,
-			created_at: at,
-			updated_at: at,
-		}));
-		for (let start = 0; start < rows.length; start += 14) {
-			await db
-				.insertInto("_plugin_storage")
-				.values(rows.slice(start, start + 14))
-				.execute();
-		}
+		await insertRows(
+			name,
+			Array.from({ length: OTHER }, (_, i) => other(i)),
+			"other",
+		);
 	}
 	identity = makeIdentityHarness(storage);
 	misc = makeMiscHarness(storage);
 	orders = makeOrderHarness(storage);
 	products = makeProductCommerceHarness(storage);
 	reporting = makeReportingHarness(storage);
-}, 120_000);
+}, 300_000);
 
 afterAll(async () => {
 	await db.destroy();
@@ -289,8 +312,31 @@ test("the reporting reads read about their own rows", async () => {
 	const currencies = await measure("reporting_daily", "date", () =>
 		reporting.store.reconcile(range),
 	);
-	const claims = await measure("reporting_applied", "date", () => reporting.store.reconcile(range));
-	for (const rows of [...owners, ...owned, ...pages, ...currencies, ...claims]) {
+	for (const rows of [...owners, ...owned, ...pages, ...currencies]) {
 		expect(rows).toBeLessThanOrEqual(3);
 	}
+});
+
+test("a day with several pages of claims is absorbed in one pass over the claims, never a sort per page", async () => {
+	// One claim per order event, so a launch day can hold thousands. Ordered on `date`,
+	// every page re-read and re-sorted the whole day (the host's null-rank sort cannot
+	// seek): about `pages × claims` rows. The `created_at` walk resumes from its cursor.
+	const day = "2026-07-08";
+	await insertRows(
+		"reporting_applied",
+		Array.from({ length: DAY_CLAIMS }, (_, i) => ({ date: day, orderId: `o-day-${String(i)}` })),
+		"claim",
+	);
+	const range = { from: `${day}T00:00:00.000Z`, to: `${day}T23:59:59.999Z` };
+	const read = await measure("reporting_applied", "date", () => reporting.store.reconcile(range));
+	const pages = Math.ceil(DAY_CLAIMS / 100);
+	expect(read).toHaveLength(pages);
+	// D1 counts an index entry and its table row each, so a row walked costs about 2.
+	// Linear: after the first page (which walks the other days' rows to reach this
+	// day's), each page reads about its own 101 rows, never the day again; the whole
+	// pass reads the collection about once. The sorted shape read 901, 801, 701, 601
+	// and 501 here: every page re-read the rest of the day.
+	for (const rows of read.slice(1)) expect(rows).toBeLessThanOrEqual(2 * 101 + 2);
+	const total = read.reduce((a, b) => a + b, 0);
+	expect(total).toBeLessThanOrEqual(2 * (OTHER + DAY_CLAIMS) + 2 * pages);
 });

@@ -302,6 +302,17 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 	 * Each page orders on `field` (#789). Left to the host's default `created_at`
 	 * order, SQLite and D1 serve the equality arm (`consumed`) by walking the host's
 	 * list index over every challenge instead of searching the index.
+	 *
+	 * The trade-off, on the `consumed` arm: each page re-queries from the start (the
+	 * page before it was deleted), and a sorted page reads and sorts the WHOLE
+	 * remaining backlog (the host's null-rank sort cannot stop early). A backlog of B
+	 * consumed challenges therefore costs B rows when it fits in one page, and about
+	 * B²/200 over its ceil(B/100) pages when it does not. The linear shape, the
+	 * unsorted `created_at` walk with a cursor, reads every challenge in the
+	 * collection once, live and unexpired ones included, on every prune. The prune
+	 * runs on the cron, so the backlog between two runs is normally under a page,
+	 * where the sorted read is the cheaper; a backlog past a page costs the square,
+	 * and `maxPrunePages` bounds it.
 	 */
 	async #pruneArm(
 		operation: string,

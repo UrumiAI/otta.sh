@@ -302,7 +302,7 @@ test("the product batch read searches the productId index", async () => {
 	});
 });
 
-test("the reporting reads search their indexes: owners, products, day documents and claims", async () => {
+test("the reporting reads search their indexes: owners, products and day documents", async () => {
 	await withPlanDb(REPORTING_LAYOUT, async (db) => {
 		const h = makeReportingHarness(db.storage);
 		await h.seedProduct({ sku: "LOW-1", title: "Low" });
@@ -327,7 +327,10 @@ test("the reporting reads search their indexes: owners, products, day documents 
 		expect(currencies.length).toBeGreaterThan(0);
 		expect(claims.length).toBeGreaterThan(0);
 		for (const plan of currencies) searchesField(plan, "date");
-		for (const plan of claims) searchesField(plan, "date");
-		walksTheList(await db.unsortedPlan("reporting_applied", { date: day }));
+		// Deliberately NOT ordered on `date`: a day holds one claim per order event, so
+		// it can run to many pages, and a sorted page re-reads and re-sorts the whole
+		// day each time (the host's null-rank sort cannot seek). The `created_at` walk
+		// resumes from its cursor and reads the collection once (see the D1 spec).
+		for (const plan of claims) walksTheList(plan);
 	});
 });

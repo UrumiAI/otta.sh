@@ -75,12 +75,20 @@ import {
 	type StoredEntitlementDoc,
 } from "./entitlement-documents.js";
 import { EntitlementScopeRequiredError } from "./entitlement-errors.js";
+import { ScanPageLimitError } from "./errors.js";
 import { foldBuyerRef } from "./order-documents.js";
 import type { StorageAccess, StorageCollection, WhereClause } from "./storage-access.js";
 import { spellingsOf } from "./well-formed-storage.js";
 
 /** One page of `check`'s scope scan. The host clamps `limit` at 100. */
 const MATCH_PAGE_SIZE = 100;
+
+/**
+ * Page ceiling for `check`'s scope scan: 10,000 grants on one order or one buyer.
+ * Reaching it is a typed {@link ScanPageLimitError}, never a `false` answered from
+ * a partial read.
+ */
+const MAX_MATCH_PAGES = 100;
 
 /** One page of `revokeByOrder`'s scan. The host clamps `limit` at 100. */
 const REVOKE_PAGE_SIZE = 100;
@@ -100,6 +108,8 @@ export interface EmdashEntitlementStoreOptions {
 	sleep?: CasRetryOptions["sleep"];
 	/** Override the backoff jitter source, to make a retry schedule deterministic. */
 	random?: CasRetryOptions["random"];
+	/** Page ceiling for `check`'s scope scan. Defaults to {@link MAX_MATCH_PAGES}. */
+	maxMatchPages?: number;
 }
 
 /** One authorization scope: which pointer it is, and how to filter for it. */
@@ -117,6 +127,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 	readonly #idGen: IdGen;
 	readonly #clock: Clock;
 	readonly #retry: CasRetryOptions;
+	readonly #maxMatchPages: number;
 
 	constructor(options: EmdashEntitlementStoreOptions) {
 		this.#grants = collectionOf<StoredEntitlementDoc>(options.storage, ENTITLEMENTS_COLLECTION);
@@ -126,6 +137,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		);
 		this.#idGen = options.idGen;
 		this.#clock = options.clock;
+		this.#maxMatchPages = options.maxMatchPages ?? MAX_MATCH_PAGES;
 		this.#retry = {
 			maxAttempts: options.maxCasAttempts,
 			onAttempts: options.onCasAttempts,
@@ -286,9 +298,21 @@ export class EmdashEntitlementStore implements EntitlementStore {
 	 * lines, or one buyer's purchases.
 	 *
 	 * Each checked value matches every spelling the storage guard's `where` would have
-	 * matched (`spellingsOf`), so a legacy row holding ill-formed text answers as it
-	 * did. Which matching grant comes back is not load-bearing: `check` only asks
-	 * whether one exists, and re-points a scope at whichever it is told.
+	 * matched (`spellingsOf`). That is not quite "as before" for a legacy row holding
+	 * ill-formed text, and the difference is in the safe direction: on SQLite and D1
+	 * the earlier SQL could never match a sku stored with a lone surrogate
+	 * (`json_extract` returns the surrogate's raw bytes, `ED A0 80`, while the bound
+	 * parameter arrives as U+FFFD, `EF BF BD`), so such a grant authorized nothing.
+	 * Compared here, on the parsed document, it authorizes what it was granted for.
+	 * On Postgres the read heals such a row to U+FFFD first, which the repaired
+	 * spelling matches, as before.
+	 *
+	 * Which matching grant comes back is not load-bearing: `check` only asks whether
+	 * one exists, and re-points a scope at whichever it is told. The scan is capped
+	 * at `maxMatchPages`; past it the answer is a {@link ScanPageLimitError}.
+	 *
+	 * The lead scope's field (`orderId`, or `buyerRefLower`) must stay declared on
+	 * `entitlements`; `sku` and `state` are no longer queried here.
 	 */
 	async #firstMatch(
 		scopes: readonly Scope[],
@@ -300,7 +324,11 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		const skus = spellingsOf(sku);
 		const others = rest.map((scope) => ({ field: scope.field, keys: spellingsOf(scope.key) }));
 		let cursor: string | undefined;
-		do {
+		let scanned = 0;
+		for (let pages = 0; ; pages++) {
+			if (pages >= this.#maxMatchPages) {
+				throw new ScanPageLimitError("checkEntitlement", pages, scanned, "maxMatchPages");
+			}
 			const page = await this.#grants.query({
 				where,
 				orderBy: { [lead.field]: "asc" },
@@ -317,9 +345,10 @@ export class EmdashEntitlementStore implements EntitlementStore {
 					}),
 			);
 			if (found !== undefined) return found;
-			cursor = page.hasMore ? page.cursor : undefined;
-		} while (cursor !== undefined);
-		return undefined;
+			scanned += page.items.length;
+			if (!page.hasMore || page.cursor === undefined) return undefined;
+			cursor = page.cursor;
+		}
 	}
 
 	/**
