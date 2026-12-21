@@ -9,6 +9,9 @@
  * possible `DerivedPointerConflictError`). The fence now PEEKS, and only the path
  * that actually replays this cart's own order takes the healing read.
  *
+ * The replay path keeps the healing read, and must: a key still CLAIMED for this
+ * cart has to be completed before its order is replayed (last case).
+ *
  * Every storage-port call is metered — on the host each one is a query — so the
  * cases pin both "no write" and the read budget of each refusal.
  */
@@ -20,7 +23,14 @@ import {
 	type OrderStore,
 } from "@urumi.ai/otta-domain";
 import { expect, test } from "vitest";
-import type { StorageAccess } from "../src/index.js";
+import {
+	collectionOf,
+	ORDER_KEYS_COLLECTION,
+	ORDERS_COLLECTION,
+	type OrderDoc,
+	type OrderKeyDoc,
+	type StorageAccess,
+} from "../src/index.js";
 import { describeEachDialect } from "./describe-each-dialect.js";
 import { ORDER_LAYOUT } from "./order-collections.js";
 import { makeOrderHarness, type OrderHarness } from "./order-harness.js";
@@ -137,5 +147,71 @@ describeEachDialect("checkout fence is write-free", (ctx) => {
 		// The cart (and its line's inventory), then the peek: the key and its order.
 		// The healing read cost five reads and a by-sku pointer write here.
 		expect(meter.reads()).toBe(4);
+	});
+
+	test("a key still CLAIMED for THIS cart, first seen at the fence, is completed and its order replayed", async () => {
+		const h = makeOrderHarness(bound.storage);
+		const cartId = await widgetCart(h);
+		const orders = collectionOf<OrderDoc>(bound.storage, ORDERS_COLLECTION);
+		const keys = collectionOf<OrderKeyDoc>(bound.storage, ORDER_KEYS_COLLECTION);
+		const key = idempotencyKey("k-claimed");
+
+		// While this call waits after its short-circuit read, the key's first call
+		// places the cart; storage is then put back to the claim-then-create seam
+		// "claim written, order document not created": the key CLAIMED and carrying
+		// the prepared order, no order document. The cart's stamp names the claim's
+		// order id — the order a completion writes. So the fence peeks `claimed`
+		// for this cart, and only the healing read can give it an order to replay.
+		let first: CreateOrderFromCartResult | undefined;
+		let paused = false;
+		const peeks: (string | null)[] = [];
+		const orderStore = new Proxy(h.createDeps.orderStore, {
+			get(target, prop) {
+				if (prop === "getByIdempotencyKey") {
+					return async (k: IdempotencyKey) => {
+						const seen = await target.getByIdempotencyKey(k);
+						if (!paused) {
+							paused = true;
+							first = await createOrderFromCart(h.createDeps, cmd(cartId, "k-claimed"));
+							if (!first.ok) throw new Error(first.reason);
+							const doc = await orders.get(first.order.id);
+							if (doc === null) throw new Error("the first call's order must exist");
+							await keys.put(key, {
+								state: "claimed",
+								orderId: doc.orderId,
+								doc,
+								claimedAt: doc.createdAt,
+							});
+							await orders.delete(doc.orderId);
+						}
+						return seen;
+					};
+				}
+				if (prop === "peekByIdempotencyKey") {
+					return async (k: IdempotencyKey) => {
+						const peeked = await target.peekByIdempotencyKey(k);
+						peeks.push(peeked?.state ?? null);
+						return peeked;
+					};
+				}
+				const value: unknown = Reflect.get(target, prop, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) satisfies OrderStore;
+		const res = await createOrderFromCart(
+			{ ...h.createDeps, orderStore },
+			cmd(cartId, "k-claimed"),
+		);
+
+		if (first === undefined || !first.ok) throw new Error(`first: ${JSON.stringify(first)}`);
+		expect(peeks).toEqual(["claimed"]);
+		expect(res.ok, JSON.stringify(res)).toBe(true);
+		if (!res.ok) return;
+		expect(res.order.id).toBe(first.order.id);
+		expect(res.order.cartId).toBe(cartId);
+		// Completed, not merely read: the order document exists again and the key is
+		// terminal.
+		expect((await orders.get(first.order.id))?.orderId).toBe(first.order.id);
+		expect((await keys.get(key))?.state).toBe("terminal");
 	});
 });

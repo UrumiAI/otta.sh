@@ -53,14 +53,21 @@ export interface OrderStore {
 	 * `createOrderFromCart` distinguish a same-key REPLAY (honored — the cart is
 	 * legitimately `checked_out` by this very order) from a distinct-key second
 	 * checkout of a checked-out cart (rejected `CART_CHECKED_OUT`, review G2).
+	 * May write (see `peekByIdempotencyKey`): the checkout's short-circuit and
+	 * the replay of THIS cart's order at its cart-state fence read through it,
+	 * because a claimed key must be completed before its order is replayed.
 	 */
 	getByIdempotencyKey(key: IdempotencyKey): Promise<Order | null>;
 	/**
-	 * What a creation key names, as a PURE read — for the sweeps (#598 review).
-	 * `getByIdempotencyKey` may write: a store whose creation is claim-then-create
-	 * (the document store) COMPLETES a key it finds still claimed, which persists the
-	 * order and reports its arrival. A sweep must never conjure an order for a
-	 * checkout that crashed mid-create, so it reads through this instead.
+	 * What a creation key names, as a PURE read — for the sweeps (#598 review) and
+	 * the checkout's cart-state fence (#786). `getByIdempotencyKey` may write: a
+	 * store whose creation is claim-then-create (the document store) COMPLETES a
+	 * key it finds still claimed, which persists the order and reports its
+	 * arrival, and re-asserts a minted order's derived pointers. A sweep must never
+	 * conjure an order for a checkout that crashed mid-create, so it reads through
+	 * this instead; the fence does so that its refusals (`CART_CHECKED_OUT`,
+	 * `IDEMPOTENCY_KEY_REUSED`) leave the store as they found it, and takes the
+	 * healing read only to replay a key whose order is THIS cart's.
 	 *
 	 * `minted`: the key's order is durable — including a claim whose order document
 	 * was written before a crash cut off the key's promotion. `claimed`: the key was

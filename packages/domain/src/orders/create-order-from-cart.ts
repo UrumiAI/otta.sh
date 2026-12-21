@@ -258,8 +258,12 @@ export async function createOrderFromCart(
 		// key's order for ANOTHER cart is handed to `replayKeyedOrder` too, whose
 		// cartId check refuses it IDEMPOTENCY_KEY_REUSED — the answer the
 		// short-circuit gives when that order is already visible there, so the
-		// refusal never depends on which read saw it (#786). No order under the
-		// key is a second checkout of a placed cart ⇒ CART_CHECKED_OUT.
+		// refusal never depends on which read saw it (#786). The storefront never
+		// reaches that branch: its Place route forces the key to
+		// `checkout:<cartId>` (refusing any other as CHECKOUT_STALE), so a key
+		// there always names the cart it is placed with; only a direct caller of
+		// this use-case can. No order under the key is a second checkout of a
+		// placed cart ⇒ CART_CHECKED_OUT.
 		//
 		// The key is PEEKED, not resolved: `getByIdempotencyKey` may write (a store
 		// completes a claimed key, re-asserts derived pointers), and both refusals
@@ -510,8 +514,11 @@ export async function createOrderFromCart(
 
 /**
  * The same-key replay: `already` is the order stored under the command's key. Taken
- * by the idempotency short-circuit, and by the cart fence for a duplicate that read
- * the key before its first call's order landed (#649).
+ * by the idempotency short-circuit, and by the cart fence for ANY order under the
+ * key: a duplicate that read the key before its first call's order landed (#649),
+ * which is replayed, and the key's order for another cart, which the cartId check
+ * below refuses `IDEMPOTENCY_KEY_REUSED` before anything is read or written — the
+ * fence hands that one over unresolved (peeked), relying on this ordering (#786).
  */
 async function replayKeyedOrder(
 	deps: CreateOrderDeps,
