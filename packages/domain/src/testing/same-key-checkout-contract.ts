@@ -195,8 +195,11 @@ async function cartOrderOf(cartStore: CartStore, cartId: string): Promise<string
  * second checkout; it is this key's own, and the duplicate replays its order.
  *
  * Only the key decides that. A call under ANOTHER key on a checked-out cart is
- * still refused `CART_CHECKED_OUT` — including one whose key has meanwhile placed
- * a DIFFERENT cart, whose order is never this cart's answer.
+ * still refused `CART_CHECKED_OUT`. A call whose key has meanwhile placed a
+ * DIFFERENT cart is refused `IDEMPOTENCY_KEY_REUSED` — the answer that key gets
+ * when its order is already visible at the first read, so the refusal never
+ * depends on timing (#786) — and the other cart's order is never this cart's
+ * answer.
  *
  * Every observation is made through the ports, so the same cases run on the
  * in-memory fakes and on every document-store dialect.
@@ -252,7 +255,7 @@ export function sameKeyCheckoutContract(
 			expect((await h.createDeps.cartStore.get(cartId))?.orderId).toBe(first.order.id);
 		});
 
-		test("a call whose key placed ANOTHER cart while it waited is refused CART_CHECKED_OUT on a cart checked out under a different key — never answered the other cart's order", async () => {
+		test("a call whose key placed ANOTHER cart while it waited is refused IDEMPOTENCY_KEY_REUSED, as when that order was visible at the first read — never answered the other cart's order", async () => {
 			const h = await makeHarness();
 			const cartA = await widgetCart(h);
 			const cartB = await h.cartWith([{ sku: "SKU-1", productId: "p1", qty: 2, kind: "physical" }]);
@@ -274,7 +277,11 @@ export function sameKeyCheckoutContract(
 			if (placedB === undefined || !placedB.ok) {
 				throw new Error(`cart B did not place: ${JSON.stringify(placedB)}`);
 			}
-			expect(res).toEqual({ ok: false, reason: "CART_CHECKED_OUT" });
+			// The same refusal the key gets when "k-b"'s order is already visible at
+			// the first read (#786): not a timing-dependent CART_CHECKED_OUT.
+			expect(res).toEqual({ ok: false, reason: "IDEMPOTENCY_KEY_REUSED" });
+			const settled = await createOrderFromCart(h.createDeps, cmd(cartA, "k-b"));
+			expect(settled).toEqual(res);
 			expect((await h.createDeps.cartStore.get(cartA))?.orderId).toBe(placedA.order.id);
 			expect((await h.createDeps.cartStore.get(cartB))?.orderId).toBe(placedB.order.id);
 		});

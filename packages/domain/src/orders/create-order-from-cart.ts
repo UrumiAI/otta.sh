@@ -200,9 +200,9 @@ function ttl(deps: CreateOrderDeps): number {
  * between the durable insert and either step is FINISHED by its retry, never
  * handed a payment intent over holds still on the cart's deadline. A replay is
  * the same key for the SAME cart: the key reused for a different cart is refused
- * `IDEMPOTENCY_KEY_REUSED` (issue #133), both at the short-circuit and — for a
- * call that raced past it — after the deduped insert, before anything is adopted
- * or stamped.
+ * `IDEMPOTENCY_KEY_REUSED` (issue #133), at the short-circuit, at the cart-state
+ * fence (#786), and — for a call that raced past both — after the deduped
+ * insert, before anything is adopted or stamped.
  */
 export async function createOrderFromCart(
 	deps: CreateOrderDeps,
@@ -255,14 +255,24 @@ export async function createOrderFromCart(
 		// same-key duplicate (the double-clicked Place) can read its key above
 		// before the first call's order lands, and the cart here after that call
 		// flipped it. So the key is read again: an order under it FOR THIS CART is
-		// the one that checked the cart out, and the duplicate replays it. Anything
-		// else — no order, or the key's order for another cart — is a second
-		// checkout of a placed cart ⇒ reject.
+		// the one that checked the cart out, and the duplicate replays it. The
+		// key's order for ANOTHER cart is handed to `replayKeyedOrder` too, whose
+		// cartId check refuses it IDEMPOTENCY_KEY_REUSED — the answer the
+		// short-circuit gives when that order is already visible there, so the
+		// refusal never depends on which read saw it (#786). The storefront never
+		// reaches that branch: its Place route forces the key to
+		// `checkout:<cartId>` (refusing any other as CHECKOUT_STALE), so a key
+		// there always names the cart it is placed with; only a direct caller of
+		// this use-case can. No order under the key is a second checkout of a
+		// placed cart ⇒ CART_CHECKED_OUT; so is a key still only CLAIMED for a cart
+		// another order has since placed (#793).
+		//
+		// `keyedOrder` PEEKS first and resolves only THIS cart's order, so both
+		// refusals here leave the store as they found it (#786): see there.
 		const placed = await keyedOrder(deps, command);
-		if (placed !== null && !("refused" in placed) && placed.cartId === command.cartId) {
-			return replayKeyedOrder(deps, command, gateway, placed);
-		}
-		return { ok: false, reason: "CART_CHECKED_OUT" };
+		if (placed === null) return { ok: false, reason: "CART_CHECKED_OUT" };
+		if ("refused" in placed) return { ok: false, reason: placed.refused };
+		return replayKeyedOrder(deps, command, gateway, placed);
 	}
 
 	// Snapshot price + title + fulfillment_kind from product_commerce (§4). This
@@ -497,17 +507,25 @@ export async function createOrderFromCart(
 }
 
 /**
- * The order stored under the command's key, COMPLETING a claim whose create died
- * before its order document landed — unless the cart that claim was made from has
- * since been checked out by ANOTHER order (#793). Completing it then would write a
- * second order for a placed cart, so it is left as it is and the call refused:
- * `CART_CHECKED_OUT` for that cart, `IDEMPOTENCY_KEY_REUSED` for any other cart the
- * key is sent with (#133). The claim's own coupon redemption is freed by the coupon
- * sweep, which treats a claim past its hold as an orphan.
+ * The order stored under the command's key, read for both key reads of the
+ * checkout (the short-circuit and the cart-state fence). The key is PEEKED first,
+ * write-free, and only THIS cart's order is RESOLVED — `getByIdempotencyKey`
+ * completes a claim whose create died before its order document landed and
+ * re-asserts derived pointers, so it writes. In order:
  *
- * The key is PEEKED first so that check runs before anything is written; only a key
- * that exists is resolved. A minted order needs no such check here: its replay
- * re-runs the adoption and the cart flip, and `finishCheckout` refuses there.
+ * - no key ⇒ `null`;
+ * - a key still only CLAIMED whose cart has since handed off to ANOTHER order
+ *   (#793) ⇒ refused, never completed: completing it would write a second order
+ *   for a placed cart. `CART_CHECKED_OUT` for that cart, `IDEMPOTENCY_KEY_REUSED`
+ *   when the key is sent with another cart (#133). The claim's coupon use is freed
+ *   by the coupon sweep, which treats a claim past its hold as an orphan;
+ * - the key's order (minted or claimed) is ANOTHER cart's ⇒ that peeked order,
+ *   unresolved: `replayKeyedOrder` refuses it IDEMPOTENCY_KEY_REUSED before any
+ *   side effect, so the refusal writes nothing (#786). A claim for that cart is
+ *   left for that cart's own retry to complete;
+ * - otherwise ⇒ resolved, completing a claim, and replayed. A minted order needs
+ *   no cart check here: its replay re-runs the adoption and the cart flip, and
+ *   `finishCheckout` refuses there when another order holds the cart.
  */
 async function keyedOrder(
 	deps: CreateOrderDeps,
@@ -515,16 +533,17 @@ async function keyedOrder(
 ): Promise<Order | { refused: "CART_CHECKED_OUT" | "IDEMPOTENCY_KEY_REUSED" } | null> {
 	const peeked = await deps.orderStore.peekByIdempotencyKey(command.idempotencyKey);
 	if (peeked === null) return null;
-	const claimed = peeked.order;
+	const keyed = peeked.order;
 	if (
 		peeked.state === "claimed" &&
-		claimed.cartId !== null &&
-		(await cartTakenByAnother(deps, claimed.cartId, claimed.id))
+		keyed.cartId !== null &&
+		(await cartTakenByAnother(deps, keyed.cartId, keyed.id))
 	) {
 		return {
-			refused: claimed.cartId === command.cartId ? "CART_CHECKED_OUT" : "IDEMPOTENCY_KEY_REUSED",
+			refused: keyed.cartId === command.cartId ? "CART_CHECKED_OUT" : "IDEMPOTENCY_KEY_REUSED",
 		};
 	}
+	if (keyed.cartId !== command.cartId) return keyed;
 	return deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
 }
 
@@ -544,8 +563,11 @@ async function cartTakenByAnother(
 
 /**
  * The same-key replay: `already` is the order stored under the command's key. Taken
- * by the idempotency short-circuit, and by the cart fence for a duplicate that read
- * the key before its first call's order landed (#649).
+ * by the idempotency short-circuit, and by the cart fence for ANY order under the
+ * key: a duplicate that read the key before its first call's order landed (#649),
+ * which is replayed, and the key's order for another cart, which the cartId check
+ * below refuses `IDEMPOTENCY_KEY_REUSED` before anything is read or written — the
+ * fence hands that one over unresolved (peeked), relying on this ordering (#786).
  */
 async function replayKeyedOrder(
 	deps: CreateOrderDeps,
