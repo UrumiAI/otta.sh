@@ -79,6 +79,11 @@ export {
 	type PaymentDeclineHarness,
 } from "./payment-decline-contract.js";
 export {
+	sameKeyCheckoutContract,
+	type SameKeyCheckoutContractOptions,
+	type SameKeyCheckoutHarness,
+} from "./same-key-checkout-contract.js";
+export {
 	paidAmountMismatchContract,
 	type PaidAmountMismatchAnomaly,
 	type PaidAmountMismatchContractOptions,
