@@ -1479,7 +1479,13 @@ fifteen minutes while Free works through a backlog. A forward cursor cut short b
 inside its instant (`(createdAt, id)`, #651) when even that would not, so on such a walk a row
 written late with a `createdAt` already behind the cursor can be stepped over — the residual the
 overlap otherwise covers; for `coupon-orphans` that is an orphaned redemption left holding a use (the
-safe direction: a coupon looks one use fuller than it is). A store that
+safe direction: a coupon looks one use fuller than it is). A forward cursor never moves back behind
+where its walk started, so a complete walk whose overlap would land behind a cut walk's place keeps
+going forward instead — the same residual, not a new one. The place inside an instant is found again
+by re-reading the instant's rows up to it, so each tick pays a page read per 100 rows already passed
+there: on Free a single millisecond shared by about 200 rows still clears a few a tick, by about 500
+one a tick, and from about 600 it practically stalls — reported `incomplete`, never a silent finish.
+A store that
 abandons more checkouts than that per minute outgrows Workers Free. On Paid the operator must choose
 the Paid preset; one who leaves the default drains at the Free pace, and one who picks Paid on Free
 gets ticks failing with D1's per-invocation cap. The every-tick legs issue their (mostly empty) discovery reads every minute. A budget-cut

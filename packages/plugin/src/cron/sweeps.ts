@@ -3275,32 +3275,41 @@ function legResult(
  * stored as the plain timestamp every release before #651 wrote, so a cursor
  * already in `ctx.kv` reads as the same bound it always was. A non-null `id` is a
  * place INSIDE the instant `at`: its rows up to and including document `id` are
- * behind, the rest ahead. It is stored as `{"at","id"}` JSON and written only when
- * a walk the budget cut short ended inside a run of rows sharing one instant.
+ * behind, the rest ahead. It is written only when a walk the budget cut short ended
+ * inside a run of rows sharing one instant.
  */
 interface ForwardCursor {
 	readonly at: string;
 	readonly id: string | null;
 }
 
-/** A stored forward cursor: a plain timestamp (`id: null`), or the `{at, id}` JSON
- *  of a place inside an instant. Anything else reads as no cursor — a lost cursor
+/**
+ * A place inside an instant is stored as `<at − 1 ms>#<id>`. An ISO timestamp never
+ * holds `#`, so the two forms cannot be confused — and a release before #651, which
+ * reads the whole string as a timestamp bound (`createdAt > saved`, compared as a
+ * string), reads it as a bound just before the instant: it re-reads that instant
+ * from its first row, exactly as its own 1 ms step did, and writes a plain cursor
+ * it understands. (A JSON form sorted after every timestamp, so such a release
+ * queried nothing and never rewrote it — dead after a downgrade; #787 review.)
+ */
+const IN_INSTANT_SEPARATOR = "#";
+
+/** A stored forward cursor. Anything unreadable reads as no cursor — a lost cursor
  *  costs a re-read, never correctness. */
 function parseForwardCursor(raw: string | null): ForwardCursor | null {
 	if (raw === null || raw === "") return null;
-	if (!raw.startsWith("{")) return { at: raw, id: null };
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (typeof parsed !== "object" || parsed === null) return null;
-		const { at, id } = parsed as { at?: unknown; id?: unknown };
-		return typeof at === "string" && typeof id === "string" ? { at, id } : null;
-	} catch {
-		return null;
-	}
+	const split = raw.indexOf(IN_INSTANT_SEPARATOR);
+	if (split < 0) return { at: raw, id: null };
+	const before = Date.parse(raw.slice(0, split));
+	const id = raw.slice(split + 1);
+	if (Number.isNaN(before) || id === "") return null;
+	return { at: new Date(before + 1).toISOString(), id };
 }
 
 function serializeForwardCursor(cursor: ForwardCursor): string {
-	return cursor.id === null ? cursor.at : JSON.stringify({ at: cursor.at, id: cursor.id });
+	if (cursor.id === null) return cursor.at;
+	const before = new Date(Date.parse(cursor.at) - 1).toISOString();
+	return `${before}${IN_INSTANT_SEPARATOR}${cursor.id}`;
 }
 
 /** The `createdAt` bound that reads every row ahead of `cursor`: `gt` the whole
@@ -3314,10 +3323,16 @@ function forwardBound(cursor: ForwardCursor): { gt: string } | { gte: string } {
  * The rows of a window read with {@link forwardBound} that are ahead of `cursor`.
  *
  * The rows at the cursor's instant come first, in the host's own order, and are
- * dropped through document `id`. Found by POSITION, not by comparing ids in
- * JavaScript, so a database whose collation orders ids differently cannot make
- * this skip a row the walk never handled. Only if that row is no longer there do
- * the ids decide.
+ * dropped through document `id` — found by POSITION, never by comparing ids in
+ * JavaScript, so a database whose collation orders ids differently from JavaScript
+ * cannot make this skip a row the walk never handled.
+ *
+ * When the row is not in the window: if the window read PAST the instant (or to
+ * its end), the row is gone — another writer took it out of the query — and the
+ * instant is read again from its first row; re-judging is a guarded no-op. If the
+ * window is nothing but rows of that instant and stopped short, the row may lie
+ * beyond what one tick reads: nothing is taken as ahead, and the leg reports
+ * itself incomplete rather than walking rows it already passed.
  */
 function aheadOfCursor<T extends { createdAt?: string }>(
 	window: ScannedWindow<T>,
@@ -3326,53 +3341,66 @@ function aheadOfCursor<T extends { createdAt?: string }>(
 	if (cursor === null || cursor.id === null) return window;
 	const { at, id } = cursor;
 	const found = window.items.findIndex((item) => item.id === id && item.data.createdAt === at);
-	const items =
-		found >= 0
-			? window.items.slice(found + 1)
-			: window.items.filter((item) => item.data.createdAt !== at || item.id > id);
-	return { ...window, items };
+	if (found >= 0) return { ...window, items: window.items.slice(found + 1) };
+	const readPast = window.reachedEnd || window.items.some((item) => item.data.createdAt !== at);
+	return readPast ? window : { ...window, items: [] };
 }
 
-/** Is `a` strictly ahead of `b`? `null` is the start of the collection. */
+/** Is `a` strictly ahead of `b`? `null` is the start of the collection. Never asked
+ *  of two places inside one instant: only a whole instant is compared with one. */
 function cursorAhead(a: ForwardCursor, b: ForwardCursor | null): boolean {
 	if (b === null || a.at !== b.at) return b === null || a.at > b.at;
 	// The same instant: the whole of it is past any place inside it.
-	if (a.id === null) return b.id !== null;
-	return b.id !== null && a.id > b.id;
+	return a.id === null && b.id !== null;
 }
 
 /**
- * The next FORWARD cursor after a walk.
+ * The next FORWARD cursor after a walk. It NEVER moves back behind `previous`.
  *
- * A complete walk rewinds from its newest row by the overlap, as always. A walk
- * the budget CUT SHORT must still make progress: on a tight budget the rows one
- * tick handles can all fall inside the overlap, and rewinding by it would park
- * the cursor where it started — the leg would re-read the same rows every tick
- * and never reach the rest, which is the starvation every cursor here exists to
- * prevent. So a partial walk keeps the overlap only when that still moves the
- * cursor forward, and otherwise steps to 1 ms before its newest handled row
- * (`gt`, so that row's own instant is re-read: a tie is never stepped over).
+ * A complete walk rewinds from its newest row by the overlap, as always — unless
+ * that lands BEHIND where it started (#787 review). That happens when a budget-cut
+ * walk had already stepped past the overlap, and rewinding there re-read, every
+ * cadence, rows already worked through: a run of 400 same-instant rows was
+ * re-walked for hours, and on Free a re-read bigger than one tick came back
+ * incomplete. Such a walk instead takes the furthest place below that is ahead of
+ * its start. The rows it no longer re-reads were stepped through by a cut walk,
+ * which is ADR-0019's accepted residual (a row written late behind the cursor),
+ * not new exposure; a quiet store whose overlap lands exactly on its start keeps it.
+ *
+ * A walk the budget CUT SHORT must still make progress: on a tight budget the rows
+ * one tick handles can all fall inside the overlap, and rewinding by it would park
+ * the cursor where it started — the leg would re-read the same rows every tick and
+ * never reach the rest, which is the starvation every cursor here exists to
+ * prevent. So it keeps the overlap only when that moves the cursor forward, and
+ * otherwise steps to 1 ms before its newest handled row (`gt`, so that row's own
+ * instant is re-read: a tie is never stepped over).
  *
  * And when even that does not move it — every row handled shares the instant the
  * cursor already stands at, because more rows share it than one tick handles
- * (#651) — the cursor goes INSIDE the instant, to the last row handled. The walk
- * is in the host's `(createdAt, id)` order, so that row is the furthest one, and
- * every row before it was handled.
+ * (#651) — the cursor goes INSIDE the instant, to the last handled row the query
+ * still returns (`remains`): the walk is in the host's order, so every row before
+ * it was handled, and a row the walk itself took out of the query (a released
+ * redemption) could only be found again by comparing ids. If the walk took out
+ * every row it handled, the cursor stays: those rows are gone from the query, so
+ * the next read starts at the rows after them anyway.
  */
-function nextCursorAfterWalk(
-	handled: readonly { id: string; data: { createdAt?: string } }[],
+function nextCursorAfterWalk<T extends { createdAt?: string }>(
+	handled: readonly { id: string; data: T }[],
 	incomplete: boolean,
 	previous: ForwardCursor | null,
+	remains: (item: { id: string; data: T }) => boolean = () => true,
 ): ForwardCursor | null {
 	const rewound = nextForwardCursor(handled);
 	if (rewound === null) return null;
 	const overlapped: ForwardCursor = { at: rewound, id: null };
-	if (!incomplete || cursorAhead(overlapped, previous)) return overlapped;
+	if (cursorAhead(overlapped, previous)) return overlapped;
+	// Complete, and the overlap lands exactly where the walk started: unchanged.
+	if (!incomplete && previous !== null && !cursorAhead(previous, overlapped)) return previous;
 	const newest = nextForwardCursor(handled, 1);
 	if (newest !== null && cursorAhead({ at: newest, id: null }, previous)) {
 		return { at: newest, id: null };
 	}
-	const last = handled.at(-1);
+	const last = handled.findLast(remains);
 	const at = last?.data.createdAt;
 	return last !== undefined && typeof at === "string" ? { at, id: last.id } : previous;
 }
@@ -3542,11 +3570,13 @@ async function healOrderSkuIndex(
 			);
 		}
 	});
-	const next = nextCursorAfterWalk(walked.handled, walked.incomplete, saved);
+	// A window cut at the page budget has more behind it, whatever the walk did.
+	const incomplete = walked.incomplete || !window.reachedEnd;
+	const next = nextCursorAfterWalk(walked.handled, incomplete, saved);
 	if (next !== null && serializeForwardCursor(next) !== raw) {
 		await cursors.write(SKU_INDEX_CURSOR, serializeForwardCursor(next));
 	}
-	return legResult(written, walked.incomplete, anomalies);
+	return legResult(written, incomplete, anomalies);
 }
 
 /**
@@ -4728,6 +4758,8 @@ async function releaseOrphanedRedemptions(
 		from,
 	);
 	let released = 0;
+	/** The claims this walk released: out of the `holdsUse` query from now on. */
+	const gone = new Set<string>();
 	/** The oldest redemption skipped for an order still inside its hold. */
 	let heldBack: string | undefined;
 	const walked = await walkWindow(window, budget, "coupon-orphans", async (item) => {
@@ -4771,11 +4803,15 @@ async function releaseOrphanedRedemptions(
 		// (review finding 2) rather than waiting on a hold deadline it never had.
 		if (order !== null && order.state !== "expired" && !autoCancelled(order)) return;
 		await stores.couponStore.release(item.data.redemptionId);
+		gone.add(item.id);
 		released++;
 	});
+	// A window cut at the page budget has more behind it, whatever the walk did.
+	const incomplete = walked.incomplete || !window.reachedEnd;
 	// Only past what was JUDGED: a row the budget left unread or unvisited must still
-	// be ahead of the cursor on the next tick.
-	let next = nextCursorAfterWalk(walked.handled, walked.incomplete, from);
+	// be ahead of the cursor on the next tick. Inside an instant, only at a claim the
+	// query still returns (see `nextCursorAfterWalk`).
+	let next = nextCursorAfterWalk(walked.handled, incomplete, from, (item) => !gone.has(item.id));
 	// Never past a redemption skipped for its order's hold: 1 ms before it (the bound
 	// is `gt`), so the next run reads it again. Bounded by that hold — the checkout
 	// window — after which the order is paid, expired, or the walk stops at it. Until
@@ -4790,7 +4826,7 @@ async function releaseOrphanedRedemptions(
 	if (next !== null && serializeForwardCursor(next) !== raw) {
 		await cursors.write(COUPON_CURSOR, serializeForwardCursor(next));
 	}
-	return legResult(released, walked.incomplete);
+	return legResult(released, incomplete);
 }
 
 /** The most coupons one run of `coupon-recount` judges — rechecks and the rotation
