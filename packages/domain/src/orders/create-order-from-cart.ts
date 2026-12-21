@@ -200,9 +200,9 @@ function ttl(deps: CreateOrderDeps): number {
  * between the durable insert and either step is FINISHED by its retry, never
  * handed a payment intent over holds still on the cart's deadline. A replay is
  * the same key for the SAME cart: the key reused for a different cart is refused
- * `IDEMPOTENCY_KEY_REUSED` (issue #133), both at the short-circuit and — for a
- * call that raced past it — after the deduped insert, before anything is adopted
- * or stamped.
+ * `IDEMPOTENCY_KEY_REUSED` (issue #133), at the short-circuit, at the cart-state
+ * fence (#786), and — for a call that raced past both — after the deduped
+ * insert, before anything is adopted or stamped.
  */
 export async function createOrderFromCart(
 	deps: CreateOrderDeps,
@@ -254,13 +254,26 @@ export async function createOrderFromCart(
 		// same-key duplicate (the double-clicked Place) can read its key above
 		// before the first call's order lands, and the cart here after that call
 		// flipped it. So the key is read again: an order under it FOR THIS CART is
-		// the one that checked the cart out, and the duplicate replays it. Anything
-		// else — no order, or the key's order for another cart — is a second
-		// checkout of a placed cart ⇒ reject.
-		const placed = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
-		if (placed !== null && placed.cartId === command.cartId) {
-			return replayKeyedOrder(deps, command, gateway, placed);
+		// the one that checked the cart out, and the duplicate replays it. The
+		// key's order for ANOTHER cart is handed to `replayKeyedOrder` too, whose
+		// cartId check refuses it IDEMPOTENCY_KEY_REUSED — the answer the
+		// short-circuit gives when that order is already visible there, so the
+		// refusal never depends on which read saw it (#786). No order under the
+		// key is a second checkout of a placed cart ⇒ CART_CHECKED_OUT.
+		//
+		// The key is PEEKED, not resolved: `getByIdempotencyKey` may write (a store
+		// completes a claimed key, re-asserts derived pointers), and both refusals
+		// here must leave the store as they found it. Only the path that replays
+		// THIS cart's order takes the healing read — a claimed key's order must be
+		// completed before it is replayed. A claim's prepared order carries the
+		// same cartId the completed one will, so the peek decides correctly.
+		const peeked = await deps.orderStore.peekByIdempotencyKey(command.idempotencyKey);
+		if (peeked === null) return { ok: false, reason: "CART_CHECKED_OUT" };
+		if (peeked.order.cartId !== command.cartId) {
+			return replayKeyedOrder(deps, command, gateway, peeked.order);
 		}
+		const placed = await deps.orderStore.getByIdempotencyKey(command.idempotencyKey);
+		if (placed !== null) return replayKeyedOrder(deps, command, gateway, placed);
 		return { ok: false, reason: "CART_CHECKED_OUT" };
 	}
 
