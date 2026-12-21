@@ -1366,6 +1366,15 @@ INDEX` holds writes to that table until it finishes. A large store on Workers Fr
 well clear of its daily write ceiling (early in the UTC day, not after a sale), and a large
 Postgres store at a quiet hour.
 
+**Deploying #652 builds three indexes and drops three.** On `coupon_redemptions`, the lone
+`couponId`, `orderId` and `idempotencyKey` indexes become the composites `(couponId, holdsUse)`,
+`(orderId, holdsUse)` and `(idempotencyKey, holdsUse)`. Before it, releasing an order's coupon uses
+(on its cancellation or expiry, or one redemption by id) read every redemption in the store: with
+300 other redemptions on Miniflare D1, 307 rows read per lookup, against 1 after. The count stays at 50 indexes, but the
+names change, so the index sync re-runs in full, and it builds the same way as the coupon index
+above, with the same Workers Free caveat: about three rows written per plugin-storage row, every
+plugin's rows included. EmDash drops the three old indexes in the same sync.
+
 **Deploying the Reports month cache (#572, [ADR-0041](./adr/0041-reporting-month-cache-and-product-lines.md))
 builds three indexes and starts a backfill.** `reporting-heal` lists the days whose top-products
 lines need building by a new `(productsDirty, date)` index on `reporting_daily`, counts a month's

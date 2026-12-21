@@ -73,6 +73,17 @@ export function statementRecorder(): {
 	};
 }
 
+/**
+ * The plugin-storage reads that filter on `field` (#652): on `holdsUse`, the delete
+ * guard and `releaseByOrder`'s scans; on `redemptionId`, `release`'s lookup.
+ */
+export function readsOn(statements: readonly SentStatement[], field: string): SentStatement[] {
+	return statements.filter(
+		(s) =>
+			/^select/i.test(s.sql) && s.sql.includes(`'$.${field}'`) && s.sql.includes("_plugin_storage"),
+	);
+}
+
 /** The recount's two counts: `count()` statements filtering on `state`. */
 export function recountCounts(statements: readonly SentStatement[]): SentStatement[] {
 	return statements.filter(
