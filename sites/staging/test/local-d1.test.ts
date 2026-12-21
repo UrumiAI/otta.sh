@@ -24,6 +24,11 @@ import {
 	PARKED_TABLE,
 } from "../e2e/local-d1.js";
 
+// Every case opens, writes and closes real SQLite files, which under machine load
+// (~10) has passed the default 5 s in full runs (#701) though each takes far less
+// alone; a timeout here is a load artefact, not a finding.
+vi.setConfig({ testTimeout: 30_000 });
+
 let dir: string;
 
 beforeEach(() => {
