@@ -523,9 +523,13 @@ export class EmdashCouponStore implements CouponStore {
 	 * order (issue #652). With no `orderBy` the host orders on its own `created_at`
 	 * column, and SQLite/D1 serves that order from the host's
 	 * `idx_plugin_storage_list` index, reading every redemption in the store to
-	 * find one order's. No index serves the `createdAt` order, so the WHERE picks
-	 * the plan: the `(orderId, holdsUse)` and `(idempotencyKey, holdsUse)`
-	 * composites (`coupon-redemption-index-plan.test.ts`).
+	 * find one order's. No index serves the `createdAt` order: EmDash compiles it
+	 * as `ORDER BY (CASE WHEN json_extract(data, '$.createdAt') IS NULL THEN 1 ELSE
+	 * 0 END), json_extract(data, '$.createdAt'), id`, and the leading CASE term is
+	 * in no index, the declared `createdAt` one included (its plans always add a
+	 * `USE TEMP B-TREE FOR ORDER BY`). So the WHERE picks the plan: the
+	 * `(orderId, holdsUse)` and `(idempotencyKey, holdsUse)` composites
+	 * (`coupon-redemption-index-plan.test.ts`).
 	 */
 	async releaseByOrder(order: RedemptionOrderRef): Promise<number> {
 		const byId = await this.#scanRedemptions(
@@ -1287,7 +1291,8 @@ export class EmdashCouponStore implements CouponStore {
 	 * Ordered on the declared `createdAt` for the plan, not the result (one id names
 	 * one redemption): with no `orderBy` the host's `created_at` order is served by
 	 * its `idx_plugin_storage_list` index, which reads redemptions oldest first until
-	 * the match, so every one in the store for a recent id (issue #652).
+	 * the match, so every one in the store for a recent id (issue #652). No index
+	 * serves the `createdAt` order (see `releaseByOrder`), so `redemptionId` does.
 	 */
 	async #findByRedemptionId(
 		redemptionId: string,
