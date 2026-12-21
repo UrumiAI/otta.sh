@@ -880,7 +880,9 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 		// entry: the two arms' first page reads; unit: one delete.
 		"prune-challenges": { entry: 2, unit: 1 },
 		"sku-transfers": { entry: 2, unit: 12 },
-		"order-sku-index": { entry: 2, unit: 3 },
+		// entry: the cursor read, the host page cursor's read when the cursor stands
+		// inside an instant (#790), and the first page.
+		"order-sku-index": { entry: 3, unit: 3 },
 		// unit: one closed day's reads (its currencies, its pin, a page of orders, a
 		// page of claims, the commit: about five) and room to absorb at least one claim
 		// (two calls) — a day owing its first heal must make PROGRESS when admitted,
@@ -891,8 +893,8 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 		// `orderHoldingRedemption`: the order read by id, and on a miss the key PEEK
 		// (the key, then the order it names) and the coupon read that confirms the key's
 		// order applied this coupon (#598) — 4 at worst, so 10 (measured; 8 when no
-		// order exists by id or key).
-		"coupon-orphans": { entry: 2, unit: 10 },
+		// order exists by id or key). entry: as `order-sku-index`'s.
+		"coupon-orphans": { entry: 3, unit: 10 },
 		// entry: the cursor state read and the one page of coupons. unit: one coupon's
 		// `recountUses` — the coupon read, its in-flight and applied counts, and the
 		// correcting write at worst (#619): 4, measured.
@@ -3179,6 +3181,22 @@ interface ScannedWindow<T> {
 	readonly reachedEnd: boolean;
 	/** True when the TICK's budget, not the page budget, ended the read. */
 	readonly outOfTime: boolean;
+	/** The host's page cursor each row's page was read with (`undefined`: the first
+	 *  page of a read started without one) — where a forward cursor resumes from to
+	 *  find that row again in one page read (#790). */
+	readonly pageOf?: ReadonlyMap<object, string | undefined>;
+	/** The host's page cursor the read would have gone on from, when it stopped short. */
+	readonly next?: string;
+}
+
+/** How a forward leg's read starts and when it stops early (#790). */
+interface ScanResume<T> {
+	/** A host page cursor stored by an earlier tick: read from it, not from the
+	 *  window's first row. Unusable (the host refuses it) falls back to the start. */
+	readonly from?: string;
+	/** Checked after each page: true when what was read is all this leg can walk
+	 *  this tick, so reading on would only spend the calls its rows need. */
+	readonly enough?: (items: readonly { id: string; data: T }[]) => boolean;
 }
 
 /**
@@ -3196,28 +3214,47 @@ async function scanWindow<T>(
 	query: { where?: Record<string, unknown>; orderBy?: Record<string, "asc" | "desc"> },
 	options: CommerceSweepOptions,
 	budget: LegBudget,
+	resume: ScanResume<T> = {},
 ): Promise<ScannedWindow<T>> {
 	const limit = options.pageSize ?? DEFAULT_PAGE_SIZE;
 	const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
 	const items: { id: string; data: T }[] = [];
-	let cursor: string | undefined;
+	const pageOf = new Map<object, string | undefined>();
+	let cursor = resume.from;
 	const gate = budget.gate();
+	const read = (at: string | undefined) =>
+		collection.query({
+			...query,
+			limit,
+			...(at === undefined ? {} : { cursor: at }),
+		} as Parameters<typeof collection.query>[0]);
 	for (let page = 0; page < maxPages; page++) {
 		// Same contract as running out of pages: what was read is handled, and the
 		// caller's cursor resumes from there.
-		if (!gate()) return { items, reachedEnd: false, outOfTime: true };
-		const result = await collection.query({
-			...query,
-			limit,
-			...(cursor === undefined ? {} : { cursor }),
-		} as Parameters<typeof collection.query>[0]);
+		if (!gate()) return { items, reachedEnd: false, outOfTime: true, pageOf, next: cursor };
+		let result: Awaited<ReturnType<typeof read>>;
+		try {
+			result = await read(cursor);
+		} catch (err) {
+			// A stored page cursor the host no longer accepts (its format changed under an
+			// upgrade) costs the read from the window's start, never the leg.
+			if (page > 0 || cursor === undefined || isSweepQueryCeilingError(err)) throw err;
+			console.warn("[otta] cron sweep: stored page cursor refused, reading from the start:", err);
+			cursor = undefined;
+			if (!gate()) return { items, reachedEnd: false, outOfTime: true, pageOf };
+			result = await read(cursor);
+		}
+		for (const item of result.items) pageOf.set(item, cursor);
 		items.push(...result.items);
 		if (!result.hasMore || result.cursor === undefined) {
-			return { items, reachedEnd: true, outOfTime: false };
+			return { items, reachedEnd: true, outOfTime: false, pageOf };
 		}
 		cursor = result.cursor;
+		if (resume.enough?.(items) === true) {
+			return { items, reachedEnd: false, outOfTime: false, pageOf, next: cursor };
+		}
 	}
-	return { items, reachedEnd: false, outOfTime: false };
+	return { items, reachedEnd: false, outOfTime: false, pageOf, next: cursor };
 }
 
 /**
@@ -3327,12 +3364,15 @@ function forwardBound(cursor: ForwardCursor): { gt: string } | { gte: string } {
  * JavaScript, so a database whose collation orders ids differently from JavaScript
  * cannot make this skip a row the walk never handled.
  *
+ * The window starts at the instant's first row, or at the host page cursor stored
+ * for the place (#790, {@link StoredPage}), whose row is never after it.
+ *
  * When the row is not in the window: if the window read PAST the instant (or to
  * its end), the row is gone — another writer took it out of the query — and the
- * instant is read again from its first row; re-judging is a guarded no-op. If the
- * window is nothing but rows of that instant and stopped short, the row may lie
- * beyond what one tick reads: nothing is taken as ahead, and the leg reports
- * itself incomplete rather than walking rows it already passed.
+ * rows are judged again from where the read started; re-judging is a guarded
+ * no-op. If the window is nothing but rows of that instant and stopped short, the
+ * row may lie beyond what was read: nothing is taken as ahead here, and
+ * {@link readForwardWindow} asks whether the row is still there.
  */
 function aheadOfCursor<T extends { createdAt?: string }>(
 	window: ScannedWindow<T>,
@@ -3344,6 +3384,132 @@ function aheadOfCursor<T extends { createdAt?: string }>(
 	if (found >= 0) return { ...window, items: window.items.slice(found + 1) };
 	const readPast = window.reachedEnd || window.items.some((item) => item.data.createdAt !== at);
 	return readPast ? window : { ...window, items: [] };
+}
+
+/**
+ * The host's own page cursor for a place inside an instant (#790), kept under its
+ * own key (`<leg>:page`) beside the forward cursor, as `{ base, page }`.
+ *
+ * Found again by re-reading the instant from its first row, a place cost one page
+ * read per 100 rows already passed there, every tick: on Workers Free a run of
+ * 500 rows at one millisecond cleared about one row a tick, and past 600 none. The
+ * host's paged query returns a cursor of its own — `(createdAt, id)` of a page's
+ * last row, which EmDash seeks by VALUE in SQL (so it holds after that row is
+ * deleted, and orders ids by the database's own collation, as its `orderBy` does)
+ * — and a read from the cursor the place's page was read with finds the place in
+ * that one page, however deep in the instant it lies.
+ *
+ * `page` is only ever a cursor whose row is AT OR BEFORE the place, so reading from
+ * it can never step over a row the walk did not handle. `base` is the forward
+ * cursor it was stored for: one that no longer matches — a release that reads only
+ * the forward cursor moved it — is ignored, and the place is found the slow way.
+ * The forward cursor itself is unchanged in form, so every older release reads what
+ * this one stores exactly as before.
+ */
+interface StoredPage {
+	readonly base: string;
+	readonly page: string;
+}
+
+const PAGE_CURSOR_SUFFIX = ":page";
+
+async function readStoredPage(
+	cursors: SweepCursorStore,
+	name: string,
+	raw: string,
+): Promise<StoredPage | null> {
+	const stored = await cursors.read(`${name}${PAGE_CURSOR_SUFFIX}`);
+	if (stored === null) return null;
+	try {
+		const { base, page } = JSON.parse(stored) as { base?: unknown; page?: unknown };
+		if (base !== raw || typeof page !== "string" || page === "") return null;
+		return { base, page };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Read a forward leg's window ahead of `cursor` (see {@link aheadOfCursor}), from the
+ * stored host page cursor when there is one, and no further than the leg can walk.
+ *
+ * When the place's row is not found and the read never got past its instant, one
+ * `get` tells the two cases apart. The row is still in the query: every row read
+ * lies before it in the host's order, so nothing is ahead, and `search` is the host
+ * cursor to go on looking from next tick — the leg reports incomplete, but moves
+ * on a read per page each tick instead of standing still. The row is gone (another
+ * writer took it out of the query): the rows read are judged again from where the
+ * read started; re-judging is a guarded no-op, and that start is one page behind
+ * the place when a page cursor was stored.
+ */
+async function readForwardWindow<T extends { createdAt?: string }>(
+	collection: ReturnType<typeof collectionOf<T>>,
+	query: { where: Record<string, unknown>; orderBy: Record<string, "asc" | "desc"> },
+	cursor: ForwardCursor | null,
+	page: StoredPage | null,
+	inQuery: (doc: T) => boolean,
+	leg: SweepLeg,
+	options: CommerceSweepOptions,
+	budget: LegBudget,
+): Promise<{ window: ScannedWindow<T>; search?: string }> {
+	const unit = LEG_QUERY_COSTS[leg].unit;
+	/** Whether `items` hold the place's own row. */
+	const holds = (items: readonly { id: string; data: T }[]): boolean =>
+		cursor !== null &&
+		items.some((item) => item.id === cursor.id && item.data.createdAt === cursor.at);
+	const scanned = await scanWindow<T>(collection, query, options, budget, {
+		...(page === null ? {} : { from: page.page }),
+		enough: (items) => {
+			const ahead = aheadOfCursor({ items, reachedEnd: false, outOfTime: false }, cursor);
+			if (ahead.items.length > 0 || cursor === null || cursor.id === null || holds(items)) {
+				return ahead.items.length * unit >= budget.remainingQueries();
+			}
+			// The place not reached yet. From a stored page it lies in the first page
+			// read, so a first page without it means it moved; otherwise read on while a
+			// call is left to tell which (below).
+			return page !== null || budget.remainingQueries() <= 2;
+		},
+	});
+	const window = aheadOfCursor(scanned, cursor);
+	if (cursor === null || cursor.id === null || window === scanned) return { window };
+	if (holds(scanned.items)) return { window };
+	if (scanned.items.length === 0 || !budget.gate()()) return { window };
+	// Not found, and only the instant read: is the row still in the query?
+	const doc = await collection.get(cursor.id);
+	if (doc === null || doc.createdAt !== cursor.at || !inQuery(doc)) return { window: scanned };
+	return { window, ...(scanned.next === undefined ? {} : { search: scanned.next }) };
+}
+
+/**
+ * Store the host page cursor for where a forward leg's cursor now stands (see
+ * {@link StoredPage}): the page its row was read with, or `search` when the walk is
+ * still looking for it. Nothing when there is none — a place in the first page of
+ * a read started without one is found by that one read anyway.
+ */
+async function writeStoredPage<T>(
+	cursors: SweepCursorStore,
+	name: string,
+	stored: StoredPage | null,
+	raw: string | null,
+	next: ForwardCursor | null,
+	handled: readonly { id: string; data: T & { createdAt?: string } }[],
+	window: ScannedWindow<T>,
+	search: string | undefined,
+): Promise<void> {
+	if (next === null || next.id === null) {
+		if (search === undefined || raw === null) return;
+		if (stored?.page === search) return;
+		await cursors.write(
+			`${name}${PAGE_CURSOR_SUFFIX}`,
+			JSON.stringify({ base: raw, page: search }),
+		);
+		return;
+	}
+	const base = serializeForwardCursor(next);
+	const row = handled.findLast((item) => item.id === next.id && item.data.createdAt === next.at);
+	const page = row === undefined ? undefined : window.pageOf?.get(row);
+	if (page === undefined || (stored?.base === base && stored.page === page)) return;
+	await cursors.write(`${name}${PAGE_CURSOR_SUFFIX}`, JSON.stringify({ base, page }));
 }
 
 /** Is `a` strictly ahead of `b`? `null` is the start of the collection. Never asked
@@ -3547,14 +3713,19 @@ async function healOrderSkuIndex(
 	const since: ForwardCursor = saved !== null && saved.at > floor ? saved : { at: floor, id: null };
 	const anomalies: string[] = [];
 	let written = 0;
-	const window = aheadOfCursor(
-		await scanWindow<OrderDoc>(
-			orders,
-			{ where: { createdAt: forwardBound(since) }, orderBy: { createdAt: "asc" } },
-			options,
-			budget,
-		),
+	const stored =
+		raw !== null && since === saved && since.id !== null
+			? await readStoredPage(cursors, SKU_INDEX_CURSOR, raw)
+			: null;
+	const { window, search } = await readForwardWindow<OrderDoc>(
+		orders,
+		{ where: { createdAt: forwardBound(since) }, orderBy: { createdAt: "asc" } },
 		since,
+		stored,
+		() => true,
+		"order-sku-index",
+		options,
+		budget,
 	);
 	const walked = await walkWindow(window, budget, "order-sku-index", async (item) => {
 		const doc = item.data;
@@ -3576,6 +3747,16 @@ async function healOrderSkuIndex(
 	if (next !== null && serializeForwardCursor(next) !== raw) {
 		await cursors.write(SKU_INDEX_CURSOR, serializeForwardCursor(next));
 	}
+	await writeStoredPage(
+		cursors,
+		SKU_INDEX_CURSOR,
+		stored,
+		raw,
+		next,
+		walked.handled,
+		window,
+		search,
+	);
 	return legResult(written, incomplete, anomalies);
 }
 
@@ -4748,14 +4929,17 @@ async function releaseOrphanedRedemptions(
 	const raw = await cursors.read(COUPON_CURSOR);
 	const from = parseForwardCursor(raw);
 	const createdAt = from === null ? { lt: cutoff } : { ...forwardBound(from), lt: cutoff };
-	const window = aheadOfCursor(
-		await scanWindow<CouponRedemptionDoc>(
-			redemptions,
-			{ where: { createdAt, holdsUse: "yes" }, orderBy: { createdAt: "asc" } },
-			options,
-			budget,
-		),
+	const stored =
+		raw !== null && from?.id != null ? await readStoredPage(cursors, COUPON_CURSOR, raw) : null;
+	const { window, search } = await readForwardWindow<CouponRedemptionDoc>(
+		redemptions,
+		{ where: { createdAt, holdsUse: "yes" }, orderBy: { createdAt: "asc" } },
 		from,
+		stored,
+		(doc) => doc.holdsUse === "yes" && doc.createdAt < cutoff,
+		"coupon-orphans",
+		options,
+		budget,
 	);
 	let released = 0;
 	/** The claims this walk released: out of the `holdsUse` query from now on. */
@@ -4826,6 +5010,8 @@ async function releaseOrphanedRedemptions(
 	if (next !== null && serializeForwardCursor(next) !== raw) {
 		await cursors.write(COUPON_CURSOR, serializeForwardCursor(next));
 	}
+	// Only at a claim the query still returns, as above: the page it was read with.
+	await writeStoredPage(cursors, COUPON_CURSOR, stored, raw, next, walked.handled, window, search);
 	return legResult(released, incomplete);
 }
 
