@@ -53,14 +53,16 @@ export interface OrderStore {
 	 * `createOrderFromCart` distinguish a same-key REPLAY (honored — the cart is
 	 * legitimately `checked_out` by this very order) from a distinct-key second
 	 * checkout of a checked-out cart (rejected `CART_CHECKED_OUT`, review G2).
-	 * May write (see `peekByIdempotencyKey`): the checkout's short-circuit and
-	 * the replay of THIS cart's order at its cart-state fence read through it,
-	 * because a claimed key must be completed before its order is replayed.
+	 * May write (see `peekByIdempotencyKey`). The checkout reads a key through it
+	 * only after a write-free peek shows the key's order is THIS cart's (both at
+	 * the top-of-checkout read and at the cart-state fence), because a claimed key
+	 * must be completed before its order is replayed.
 	 */
 	getByIdempotencyKey(key: IdempotencyKey): Promise<Order | null>;
 	/**
 	 * What a creation key names, as a PURE read — for the sweeps (#598 review) and
-	 * the checkout's cart-state fence (#786). `getByIdempotencyKey` may write: a
+	 * the checkout's key reads (#786, #793: the top-of-checkout read and the
+	 * cart-state fence both peek first). `getByIdempotencyKey` may write: a
 	 * store whose creation is claim-then-create (the document store) COMPLETES a
 	 * key it finds still claimed, which persists the order and reports its
 	 * arrival, and re-asserts a minted order's derived pointers. A sweep must never
