@@ -3288,8 +3288,8 @@ interface ForwardCursor {
  * holds `#`, so the two forms cannot be confused — and a release before #651, which
  * reads the whole string as a timestamp bound (`createdAt > saved`, compared as a
  * string), reads it as a bound just before the instant: it re-reads that instant
- * from its first row, exactly as its own 1 ms step did, and writes a plain cursor
- * it understands. (A JSON form sorted after every timestamp, so such a release
+ * from its first row, exactly as its own 1 ms step did, and leaves the stored value
+ * as it is (it never finds that bound ahead of itself). (A JSON form sorted after every timestamp, so such a release
  * queried nothing and never rewrote it — dead after a downgrade; #787 review.)
  */
 const IN_INSTANT_SEPARATOR = "#";
