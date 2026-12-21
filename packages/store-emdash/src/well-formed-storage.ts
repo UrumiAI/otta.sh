@@ -498,7 +498,7 @@ async function writableData<T>(
  * spelling holding U+0000 is left out: Postgres refuses it as a parameter (22021),
  * and no Postgres row can hold it anyway.
  */
-function spellingsOf(text: string): string[] {
+export function spellingsOf(text: string): string[] {
 	const repaired = toWellFormedText(text);
 	if (repaired === text || text.includes("\u0000")) return [repaired];
 	return [repaired, text];

@@ -1,0 +1,296 @@
+/**
+ * The equality and `IN` reads #788's audit listed (issue #789) on **D1**, measured
+ * in rows read.
+ *
+ * The SQLite suite (`equality-read-index-plan.test.ts`) pins the plans. This one
+ * measures what they cost on the dialect Otta ships on, where a Free database has a
+ * DAILY rows-read ceiling and past it every query fails, checkout included. Each read
+ * passed no `orderBy`, so the host ordered it on `created_at` and SQLite served that
+ * from its own list index: every row of the collection, for one customer's lookup.
+ * Ordered on the field it filters on, each reads about its own rows.
+ *
+ * Every collection holds {@link OTHER} rows that are NOT the read's: what a bad plan
+ * reads through. The physical indexes are built the way the host builds them (see
+ * `coupon-index-plan.ts`), for every collection in the layout; each read is replayed
+ * on the `DB` binding exactly as Kysely sent it, because D1 reports `rows_read` per
+ * statement and the host's dialect does not hand it back.
+ */
+import { createDialect } from "@emdash-cms/cloudflare/db/d1";
+import {
+	cents,
+	currency,
+	customerId,
+	email,
+	idempotencyKey,
+	orderId,
+	productId,
+	reservationId,
+	sku as brandSku,
+} from "@urumi.ai/otta-domain";
+import { env } from "cloudflare:workers";
+import { PluginStorageRepository } from "emdash";
+import { runMigrations } from "emdash/db";
+import { Kysely } from "kysely";
+import { afterAll, beforeAll, expect, test } from "vitest";
+import type { StorageAccess } from "../../src/index.js";
+import {
+	createHostIndexes,
+	PLAN_PLUGIN_ID,
+	type SentStatement,
+	statementRecorder,
+} from "../coupon-index-plan.js";
+import { IDENTITY_LAYOUT } from "../identity-collections.js";
+import { makeIdentityHarness, type IdentityHarness } from "../identity-harness.js";
+import { MISC_LAYOUT } from "../misc-collections.js";
+import { makeMiscHarness, type MiscHarness } from "../misc-harness.js";
+import { ORDER_LAYOUT } from "../order-collections.js";
+import { makeOrderHarness, type OrderHarness } from "../order-harness.js";
+import { PRODUCT_COMMERCE_LAYOUT } from "../product-commerce-collections.js";
+import {
+	makeProductCommerceHarness,
+	type ProductCommerceHarness,
+} from "../product-commerce-harness.js";
+import { REPORTING_LAYOUT } from "../reporting-collections.js";
+import { makeReportingHarness, type ReportingHarness } from "../reporting-harness.js";
+
+type HostDb = Parameters<typeof runMigrations>[0];
+
+interface D1Binding {
+	prepare(query: string): {
+		bind(...values: unknown[]): {
+			all(): Promise<{ meta: { rows_read?: number } }>;
+		};
+	};
+}
+
+/** Rows in each collection that no read below asks for. */
+const OTHER = 300;
+
+const LAYOUT = {
+	...IDENTITY_LAYOUT,
+	...MISC_LAYOUT,
+	...ORDER_LAYOUT,
+	...PRODUCT_COMMERCE_LAYOUT,
+	...REPORTING_LAYOUT,
+};
+
+/** The other rows: each names its own value of the field the reads filter on. */
+const OTHERS: Record<string, (i: number) => Record<string, unknown>> = {
+	customers: (i) => ({ customerId: `c-other-${String(i)}`, emailLower: `other-${String(i)}@x.io` }),
+	sessions: (i) => ({ customerId: `c-other-${String(i)}` }),
+	login_challenges: (i) => ({ consumed: "no", expiresAt: "2099-01-01T00:00:00.000Z", n: i }),
+	entitlements: (i) => ({
+		orderId: `o-other-${String(i)}`,
+		buyerRefLower: `other-${String(i)}@x.io`,
+		sku: "OTHER-SKU",
+		state: "active",
+	}),
+	order_notes: (i) => ({ orderId: `o-other-${String(i)}` }),
+	orders: (i) => ({ searchKey: `o-other-${String(i)}`, state: "paid" }),
+	product_commerce: (i) => ({ productId: `p-other-${String(i)}`, lifecycle: "live" }),
+	sku_owners: (i) => ({ sku: `OTHER-${String(i)}` }),
+	reporting_daily: (i) => ({ date: `2025-01-${String((i % 28) + 1).padStart(2, "0")}` }),
+	reporting_applied: (i) => ({ date: `2025-01-${String((i % 28) + 1).padStart(2, "0")}` }),
+};
+
+const recorder = statementRecorder();
+let db: HostDb;
+let identity: IdentityHarness;
+let misc: MiscHarness;
+let orders: OrderHarness;
+let products: ProductCommerceHarness;
+let reporting: ReportingHarness;
+
+/** Rows D1 reads to answer each statement, replayed as sent. */
+async function rowsRead(statements: readonly SentStatement[]): Promise<number[]> {
+	const binding = env.DB as D1Binding;
+	const read: number[] = [];
+	for (const statement of statements) {
+		const replay = await binding
+			.prepare(statement.sql)
+			.bind(...statement.parameters)
+			.all();
+		read.push(replay.meta.rows_read ?? Number.POSITIVE_INFINITY);
+	}
+	return read;
+}
+
+/**
+ * Rows read by each SELECT on `collection` filtering on `field` that `call` sent
+ * (only those whose SQL matches `only`, when given).
+ */
+async function measure(
+	collection: string,
+	field: string,
+	call: () => Promise<unknown>,
+	only?: RegExp,
+): Promise<number[]> {
+	recorder.take();
+	await call();
+	const reads = recorder
+		.take()
+		.filter(
+			(s) =>
+				/^\s*select/i.test(s.sql) &&
+				s.sql.includes("_plugin_storage") &&
+				s.sql.includes(`'$.${field}'`) &&
+				s.parameters.includes(collection) &&
+				(only === undefined || only.test(s.sql)),
+		);
+	expect(reads.length).toBeGreaterThan(0);
+	const read = await rowsRead(reads);
+	// The number the PR's before/after table records.
+	console.log(`rows read: ${collection} by ${field}: ${read.join(", ")}`);
+	return read;
+}
+
+beforeAll(async () => {
+	db = new Kysely({
+		dialect: createDialect({ binding: "DB" }),
+		log: (event) => recorder.log(event),
+	}) as HostDb;
+	await runMigrations(db);
+	const storage: StorageAccess = {};
+	for (const [name, config] of Object.entries(LAYOUT)) {
+		await createHostIndexes(db, name, config.indexes ?? []);
+		const indexes = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
+		storage[name] = new PluginStorageRepository(db, PLAN_PLUGIN_ID, name, indexes);
+	}
+	// Inserted straight into the host's table, several rows a statement (D1 binds at
+	// most 100 parameters), or seeding alone would outlast the hook.
+	const at = "2026-01-01T00:00:00.000Z";
+	for (const [name, other] of Object.entries(OTHERS)) {
+		const rows = Array.from({ length: OTHER }, (_, i) => ({
+			plugin_id: PLAN_PLUGIN_ID,
+			collection: name,
+			id: `other-${String(i)}`,
+			data: JSON.stringify(other(i)),
+			revision: `rev-${String(i)}`,
+			created_at: at,
+			updated_at: at,
+		}));
+		for (let start = 0; start < rows.length; start += 14) {
+			await db
+				.insertInto("_plugin_storage")
+				.values(rows.slice(start, start + 14))
+				.execute();
+		}
+	}
+	identity = makeIdentityHarness(storage);
+	misc = makeMiscHarness(storage);
+	orders = makeOrderHarness(storage);
+	products = makeProductCommerceHarness(storage);
+	reporting = makeReportingHarness(storage);
+}, 120_000);
+
+afterAll(async () => {
+	await db.destroy();
+});
+
+test("the login path's lookup of an unclaimed address reads about no customers", async () => {
+	const read = await measure("customers", "emailLower", () =>
+		identity.customerStore.getByEmail(email("nobody@example.com")),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("a customer's session history reads about that customer's sessions", async () => {
+	const read = await measure("sessions", "customerId", () =>
+		identity.sessionStore.listForCustomer(customerId("c-none")),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("the challenge prune's consumed arm reads about the consumed challenges", async () => {
+	const read = await measure("login_challenges", "consumed", () =>
+		identity.verifier.pruneChallenges(identity.now()),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("revokeByOrder reads about the order's grants", async () => {
+	const read = await measure("entitlements", "orderId", () =>
+		misc.entitlementStore.revokeByOrder(orderId("o-none")),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("the entitlement check's fallback reads about its scope's grants", async () => {
+	const sku = brandSku("OTHER-SKU");
+	const byOrder = await measure("entitlements", "orderId", async () => {
+		expect(await misc.entitlementStore.check({ sku, orderId: orderId("o-none") })).toBe(false);
+	});
+	const byBuyer = await measure("entitlements", "buyerRefLower", async () => {
+		expect(await misc.entitlementStore.check({ sku, buyerRef: "nobody@example.com" })).toBe(false);
+	});
+	for (const rows of [...byOrder, ...byBuyer]) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("an order's notes read about that order's notes", async () => {
+	const read = await measure("order_notes", "orderId", () =>
+		misc.orderNotesStore.listForOrder(orderId("o-none")),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(2);
+});
+
+test("the order search's batch read reads about the orders it names", async () => {
+	await orders.store.createFromCart({
+		orderId: orderId("o-plan"),
+		cartId: "cart-1",
+		currency: currency("USD"),
+		idempotencyKey: idempotencyKey("key-o-plan"),
+		holdExpiresAt: "2026-07-10T00:15:00.000Z",
+		buyerRef: "buyer@example.com",
+		paymentMethod: "stripe",
+		lines: [
+			{
+				productId: productId("p-1"),
+				sku: brandSku("PLAN-SKU"),
+				title: "Widget",
+				unitPrice: cents(500),
+				currency: currency("USD"),
+				quantity: 1,
+				fulfillmentKind: "physical",
+				reservationId: reservationId("res-1"),
+			},
+		],
+		totals: { subtotal: cents(500), total: cents(500), currency: currency("USD") },
+	});
+	const read = await measure(
+		"orders",
+		"searchKey",
+		async () => {
+			const page = await orders.store.listOrders(
+				{ search: "PLAN-SKU" },
+				{ cursor: null, limit: 25 },
+			);
+			expect(page.orders.map((o) => o.id)).toEqual(["o-plan"]);
+		},
+		/ in \(/i,
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(3);
+});
+
+test("the product batch read reads about the products it names", async () => {
+	const read = await measure("product_commerce", "productId", () =>
+		products.store.listCommerceByIds([productId("p-none-1"), productId("p-none-2")]),
+	);
+	for (const rows of read) expect(rows).toBeLessThanOrEqual(3);
+});
+
+test("the reporting reads read about their own rows", async () => {
+	await reporting.seedProduct({ sku: "LOW-1", title: "Low" });
+	await reporting.seedInventory({ sku: "LOW-1", onHand: 1 });
+	const owners = await measure("sku_owners", "sku", () => reporting.store.lowStock(5));
+	const owned = await measure("product_commerce", "productId", () => reporting.store.lowStock(5));
+	const day = "2026-07-09";
+	const pages = await measure("reporting_daily", "date", () => reporting.store.dayBuildPages(day));
+	const range = { from: `${day}T00:00:00.000Z`, to: `${day}T23:59:59.999Z` };
+	const currencies = await measure("reporting_daily", "date", () =>
+		reporting.store.reconcile(range),
+	);
+	const claims = await measure("reporting_applied", "date", () => reporting.store.reconcile(range));
+	for (const rows of [...owners, ...owned, ...pages, ...currencies, ...claims]) {
+		expect(rows).toBeLessThanOrEqual(3);
+	}
+});

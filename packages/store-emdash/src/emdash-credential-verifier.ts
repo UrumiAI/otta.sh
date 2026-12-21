@@ -286,24 +286,38 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 			return !stopped;
 		};
 		let removed = 0;
-		removed += await this.#pruneArm("pruneConsumedChallenges", { consumed: "yes" }, mayContinue);
+		removed += await this.#pruneArm("pruneConsumedChallenges", "consumed", "yes", mayContinue);
 		removed += await this.#pruneArm(
 			"pruneExpiredChallenges",
-			{ expiresAt: { lte: now } },
+			"expiresAt",
+			{ lte: now },
 			mayContinue,
 		);
 		return removed;
 	}
 
+	/**
+	 * Delete the challenges whose `field` matches `operand`, a page at a time.
+	 *
+	 * Each page orders on `field` (#789). Left to the host's default `created_at`
+	 * order, SQLite and D1 serve the equality arm (`consumed`) by walking the host's
+	 * list index over every challenge instead of searching the index.
+	 */
 	async #pruneArm(
 		operation: string,
-		where: WhereClause,
+		field: string,
+		operand: WhereClause[string],
 		mayContinue: () => boolean,
 	): Promise<number> {
 		let removed = 0;
+		const where: WhereClause = { [field]: operand };
 		for (let page = 0; page < this.#maxPrunePages; page++) {
 			if (!mayContinue()) return removed;
-			const result = await this.#challenges.query({ where, limit: PRUNE_PAGE_SIZE });
+			const result = await this.#challenges.query({
+				where,
+				orderBy: { [field]: "asc" },
+				limit: PRUNE_PAGE_SIZE,
+			});
 			if (result.items.length === 0) return removed;
 			for (const { id } of result.items) {
 				if (!mayContinue()) return removed;

@@ -6,9 +6,12 @@
  * DO NOTHING` followed by a read of that key, and a `SELECT` whose predicate is
  * `state = 'active' AND sku = ? AND (order_id = ?)? AND (lower(buyer_ref) = ?)?`
  * served by two composite indices. Here the key IS the document id, so grant-once
- * is the storage table's primary key; and the predicate becomes a conjunction over
- * four declared fields, with a keyed pointer in front of it on the single-scope
- * shapes the storefront actually takes.
+ * is the storage table's primary key; and the predicate becomes a query on the
+ * scope's declared field (`orderId` or `buyerRefLower`) with the sku and the state
+ * checked in code, with a keyed pointer in front of it on the single-scope shapes
+ * the storefront actually takes. Not a conjunction over the four declared fields:
+ * they are four lone indexes, and with no statistics SQLite and D1 take the one
+ * created last, `state`, which is every active grant in the store (#789).
  *
  * **Grant is two writes, and the order is the guarantee.** The grant document is
  * recorded first, because it carries the whole intent; the scope pointers are
@@ -74,6 +77,10 @@ import {
 import { EntitlementScopeRequiredError } from "./entitlement-errors.js";
 import { foldBuyerRef } from "./order-documents.js";
 import type { StorageAccess, StorageCollection, WhereClause } from "./storage-access.js";
+import { spellingsOf } from "./well-formed-storage.js";
+
+/** One page of `check`'s scope scan. The host clamps `limit` at 100. */
+const MATCH_PAGE_SIZE = 100;
 
 /** One page of `revokeByOrder`'s scan. The host clamps `limit` at 100. */
 const REVOKE_PAGE_SIZE = 100;
@@ -186,12 +193,9 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		const [scope] = scopes;
 		if (scope === undefined) throw new EntitlementScopeRequiredError(query.sku);
 
-		const where: WhereClause = { sku: query.sku, state: "active" };
-		for (const each of scopes) where[each.field] = each.key;
-
 		// The operator-authenticated shape ANDs both scopes; it has no pointer of its
 		// own (see the class docblock) and goes straight to the indexed query.
-		if (scopes.length > 1) return (await this.#firstMatch(where)) !== undefined;
+		if (scopes.length > 1) return (await this.#firstMatch(scopes, query.sku)) !== undefined;
 
 		const lookupId = entitlementLookupId(scope.kind, scope.key, query.sku);
 		const pointer = await this.#lookups.get(lookupId);
@@ -210,7 +214,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		// No usable pointer: the declared index answers, and — on a repairing check —
 		// the answer is written back so the next read is keyed again. This is the read that heals both a crash
 		// between the grant and its pointers and a pointer left on a revoked grant.
-		const found = await this.#firstMatch(where);
+		const found = await this.#firstMatch(scopes, query.sku);
 		if (found === undefined) return false;
 		if (opts.repair === true) await this.#repointLookup(lookupId, found.id);
 		return true;
@@ -228,6 +232,11 @@ export class EmdashEntitlementStore implements EntitlementStore {
 	 * read, and only from `active`: a concurrent revoke of the same order flips each
 	 * grant exactly once between them, and the count each call returns is the grants
 	 * IT flipped, so two racing callers sum to the order's total and a replay is `0`.
+	 *
+	 * The pages order on `orderId` (#789): left to the host's default `created_at`
+	 * order, SQLite and D1 walk the host's list index over every grant in the store
+	 * instead of searching the `orderId` index. The flips change `state`, never
+	 * `orderId`, so the cursor is stable.
 	 */
 	async revokeByOrder(orderId: OrderId): Promise<number> {
 		let flipped = 0;
@@ -235,6 +244,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		do {
 			const page = await this.#grants.query({
 				where: { orderId },
+				orderBy: { orderId: "asc" },
 				limit: REVOKE_PAGE_SIZE,
 				cursor,
 			});
@@ -263,12 +273,53 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		});
 	}
 
-	/** The first grant matching `where`, as `{ id, data }` — `id` is its grant key. */
+	/**
+	 * An `active` grant of `sku` on every scope in `scopes`, as `{ id, data }` — `id`
+	 * is its grant key — or `undefined`.
+	 *
+	 * The query filters on the FIRST scope alone (the order when there is one) and
+	 * orders on it, and the sku, the state and a second scope are checked here (#789).
+	 * `{ sku, state, scope }` named four lone indexes, and with no statistics SQLite
+	 * and D1 break that tie for the one created last, `state`: every active grant in
+	 * the store, read for one lookup. Unsorted, they walked the host's list index
+	 * instead, which is every grant. The scope's own grants are one order's digital
+	 * lines, or one buyer's purchases.
+	 *
+	 * Each checked value matches every spelling the storage guard's `where` would have
+	 * matched (`spellingsOf`), so a legacy row holding ill-formed text answers as it
+	 * did. Which matching grant comes back is not load-bearing: `check` only asks
+	 * whether one exists, and re-points a scope at whichever it is told.
+	 */
 	async #firstMatch(
-		where: WhereClause,
+		scopes: readonly Scope[],
+		sku: string,
 	): Promise<{ id: string; data: StoredEntitlementDoc } | undefined> {
-		const page = await this.#grants.query({ where, limit: 1 });
-		return page.items[0];
+		const [lead, ...rest] = scopes;
+		if (lead === undefined) return undefined;
+		const where: WhereClause = { [lead.field]: lead.key };
+		const skus = spellingsOf(sku);
+		const others = rest.map((scope) => ({ field: scope.field, keys: spellingsOf(scope.key) }));
+		let cursor: string | undefined;
+		do {
+			const page = await this.#grants.query({
+				where,
+				orderBy: { [lead.field]: "asc" },
+				limit: MATCH_PAGE_SIZE,
+				cursor,
+			});
+			const found = page.items.find(
+				({ data }) =>
+					data.state === "active" &&
+					skus.includes(data.sku) &&
+					others.every(({ field, keys }) => {
+						const value = data[field];
+						return value !== undefined && keys.includes(value);
+					}),
+			);
+			if (found !== undefined) return found;
+			cursor = page.hasMore ? page.cursor : undefined;
+		} while (cursor !== undefined);
+		return undefined;
 	}
 
 	/**
