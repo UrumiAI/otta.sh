@@ -509,8 +509,10 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * bound counts the host's own parameters too. A batch of N ids is
 	 * `ceil(N / 50)` statements, so the common case is still ONE. Missing ids are simply
 	 * absent (never a null entry, never an error) and duplicates collapse, because a
-	 * document matches a value set once. No ordering is requested: the port
-	 * guarantees none and says to look results up by id.
+	 * document matches a value set once. The port guarantees no ordering and says to
+	 * look results up by id; the read orders on `productId` anyway (#789), because the
+	 * host's default `created_at` order is one SQLite and D1 serve by walking every
+	 * product row instead of searching the `productId` index.
 	 */
 	async #readBatch(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
 		const unique = [...new Set(productIds)];
@@ -522,6 +524,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			do {
 				const result = await this.#products.query({
 					where: { productId: { in: [...chunk] } },
+					orderBy: { productId: "asc" },
 					limit: LIST_PAGE_SIZE,
 					cursor,
 				});

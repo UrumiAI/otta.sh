@@ -2676,6 +2676,9 @@ export class EmdashOrderStore implements OrderStore {
 			do {
 				const result = await this.#orders.query({
 					where: { searchKey: { in: chunk } },
+					// Ordered on the filter's own field, not left to the host's `created_at`
+					// default, which SQLite and D1 serve by walking every order (#789).
+					orderBy: { searchKey: "asc" },
 					limit: LIST_PAGE_SIZE,
 					cursor,
 				});

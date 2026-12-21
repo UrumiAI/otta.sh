@@ -13,14 +13,22 @@
  * a bounded number of ticks — from a fresh cursor, and from the plain-timestamp
  * cursor an older release left stored at the stalled instant.
  */
-import { cents, currency, idempotencyKey, orderId as toOrderId } from "@urumi.ai/otta-domain";
+import {
+	cents,
+	currency,
+	idempotencyKey,
+	orderId as toOrderId,
+	sku as toSku,
+} from "@urumi.ai/otta-domain";
 import {
 	collectionOf,
 	COUPON_REDEMPTIONS_COLLECTION,
+	type CouponRedemptionDoc,
 	EmdashCouponStore,
 	ORDER_SKU_INDEX_COLLECTION,
 	ORDERS_COLLECTION,
 	orderSkuIndexId,
+	type OrderDoc,
 	uuidIdGen,
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
@@ -48,6 +56,8 @@ import {
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 
 const FREE = 30;
+/** Where the default cursor store keeps a cursor in `ctx.kv`. */
+const CURSOR_KEY_PREFIX = "cron:sweep:cursor:";
 const NOW = new Date("2026-09-20T12:00:00.000Z");
 /** The scans that share the slow cadence; all but the one under test are stamped
  *  as just run, so it has the housekeeping share to itself. */
@@ -84,10 +94,21 @@ const SETTLE_TICKS = 2 * (MAINTENANCE_LEG_INTERVAL_MS / MINUTE_MS) + 1;
  */
 async function ticksToFinish(
 	leg: SweepLeg,
-	cursors: SweepCursorStore,
+	given: SweepCursorStore | "kv",
 	within: number,
 	onTick?: (cursor: string | null, tick: number) => Promise<void>,
 ): Promise<{ ticks: number | null; relapses: number[]; trail: string }> {
+	const counter: CallCounter = { calls: 0 };
+	const ctx = sweepContext(storage, counter, { [BACKGROUND_WORK_KEY]: FREE });
+	// "kv": the DEFAULT cursor store — `ctx.kv`, every read and write counted against
+	// the tick's calls, as in production. Read here between ticks, outside the count.
+	const cursors: SweepCursorStore =
+		given === "kv"
+			? {
+					read: async (name) => ctx.kv.get<string>(`${CURSOR_KEY_PREFIX}${name}`),
+					write: async (name, value) => ctx.kv.set(`${CURSOR_KEY_PREFIX}${name}`, value),
+				}
+			: given;
 	await cursors.write(
 		"state",
 		JSON.stringify({
@@ -96,15 +117,13 @@ async function ticksToFinish(
 			),
 		}),
 	);
-	const counter: CallCounter = { calls: 0 };
-	const ctx = sweepContext(storage, counter, { [BACKGROUND_WORK_KEY]: FREE });
 	const trail: string[] = [];
 	const relapses: number[] = [];
 	let ticks: number | null = null;
 	for (let tick = 0; ticks === null ? tick < within : tick < ticks + SETTLE_TICKS; tick++) {
 		counter.calls = 0;
 		const summary = await runCommerceSweeps(ctx, SWEEP_TASK_NAME, {
-			cursors,
+			...(given === "kv" ? {} : { cursors }),
 			emailSender: recordingSender([]),
 			now: new Date(NOW.getTime() + tick * MINUTE_MS),
 		});
@@ -241,6 +260,243 @@ describe("order-sku-index over orders sharing one createdAt (#651)", () => {
 		expect(leg?.ok, leg?.error).toBe(true);
 		expect(leg?.incomplete).toBe(true);
 	}, 120_000);
+});
+
+/** The order a stored in-instant cursor names, read the way #787 reads it. */
+function namedOrder(cursor: string | null): { at: string; id: string } | null {
+	const hash = cursor?.indexOf("#") ?? -1;
+	if (cursor === null || hash < 0) return null;
+	return {
+		at: new Date(Date.parse(cursor.slice(0, hash)) + 1).toISOString(),
+		id: cursor.slice(hash + 1),
+	};
+}
+
+describe("order-sku-index over an instant far larger than one Free tick reads (#790)", () => {
+	const BURST_AT = new Date(NOW.getTime() - 10 * MINUTE_MS);
+	/** Well past the ~600 rows at which re-reading the instant up to the cursor (a
+	 *  page read per 100 rows already passed) left a Free tick no calls to heal with. */
+	const LARGE = 800;
+	/** Measured: 295 ticks — about three rows a tick, the same deep in the instant as
+	 *  at its start (the leg shares Free with `hold-intents`, working through the same
+	 *  orders). Before #790: never — none healed from a fresh cursor (the read took the
+	 *  leg's calls), and from inside the instant about one a tick at 500 rows, none
+	 *  past 600. */
+	const LARGE_WITHIN = 360;
+
+	async function unindexedOrder(tag: string, createdAt: Date): Promise<string> {
+		const placed = await placeOrder(storage, tag, new Date(NOW.getTime() + DAY_MS), createdAt);
+		const pointerId = orderSkuIndexId(placed.sku.toLowerCase(), placed.id);
+		await collectionOf(storage, ORDER_SKU_INDEX_COLLECTION).delete(pointerId);
+		return pointerId;
+	}
+
+	async function burst(size: number): Promise<string[]> {
+		const ids: string[] = [];
+		for (let i = 0; i < size; i++) {
+			ids.push(await unindexedOrder(`big-${String(i).padStart(3, "0")}`, BURST_AT));
+		}
+		return ids;
+	}
+
+	async function missing(pointerIds: readonly string[]): Promise<string[]> {
+		const pointers = collectionOf(storage, ORDER_SKU_INDEX_COLLECTION);
+		const found = await Promise.all(pointerIds.map((id) => pointers.get(id)));
+		return pointerIds.filter((_, i) => found[i] === null);
+	}
+
+	test("a one-millisecond run well past 600 rows finishes in a bounded number of Free ticks", async () => {
+		const pointerIds = await burst(LARGE);
+		// An order placed after the run: indexed once the walk is through it.
+		const later = await unindexedOrder("big-later", new Date(BURST_AT.getTime() + MINUTE_MS));
+		const orders = collectionOf<{ createdAt: string }>(storage, ORDERS_COLLECTION);
+		const unreadable: string[] = [];
+		const { ticks, relapses, trail } = await ticksToFinish(
+			"order-sku-index",
+			memoryCursors(),
+			LARGE_WITHIN,
+			async (cursor) => {
+				// Every stored value stays one a #787 release reads as a safe bound: a plain
+				// timestamp, or `<at − 1 ms>#<id>` naming an order at that instant.
+				const named = namedOrder(cursor);
+				if (cursor === null || (named === null && !Number.isNaN(Date.parse(cursor)))) return;
+				const doc = named === null ? null : await orders.get(named.id);
+				if (doc?.createdAt !== named?.at) unreadable.push(cursor);
+			},
+		);
+		expect(
+			ticks,
+			`not finished inside ${String(LARGE_WITHIN)} Free ticks\n${trail}`,
+		).not.toBeNull();
+		expect(relapses, `ran incomplete again after finishing\n${trail}`).toEqual([]);
+		expect(unreadable).toEqual([]);
+		expect(await missing(pointerIds)).toEqual([]);
+		expect(await missing([later])).toEqual([]);
+	}, 600_000);
+
+	test("the cursor's own order removed deep inside a large instant does not stall the leg", async () => {
+		const pointerIds = await burst(LARGE);
+		const orders = collectionOf(storage, ORDERS_COLLECTION);
+		let removed: string | null = null;
+		let last: string | null = null;
+		let still = 0;
+		let longestStill = 0;
+		const { ticks, trail } = await ticksToFinish(
+			"order-sku-index",
+			memoryCursors(),
+			LARGE_WITHIN,
+			async (cursor) => {
+				// Until the walk is through the instant (its cursor then rests on the last row).
+				if (removed !== null && namedOrder(cursor)?.id !== `order-big-${String(LARGE - 1)}`) {
+					still = cursor === last ? still + 1 : 0;
+					longestStill = Math.max(longestStill, still);
+				}
+				last = cursor;
+				const named = namedOrder(cursor);
+				// Once the cursor stands 300 rows into the instant — further from its end
+				// than one Free tick reads — another writer takes its order away.
+				if (removed !== null || named === null || named.id < "order-big-300") return;
+				removed = named.id;
+				await orders.delete(named.id);
+			},
+		);
+		expect(removed, "the cursor never got 300 rows into the instant").not.toBeNull();
+		expect(
+			ticks,
+			`not finished inside ${String(LARGE_WITHIN)} Free ticks\n${trail}`,
+		).not.toBeNull();
+		// A tick the leg is not run, or one more spent finding the row gone — never a
+		// wait for a tick that can read to the instant's end.
+		expect(longestStill, trail).toBeLessThanOrEqual(2);
+		const removedPointer = pointerIds.find((id) => id.endsWith(removed!.slice("order-".length)));
+		expect(await missing(pointerIds.filter((id) => id !== removedPointer))).toEqual([]);
+	}, 600_000);
+
+	test("a page cursor stored for another place is never used (a release in between moved the cursor)", async () => {
+		const pointerIds = await burst(300);
+		const cursors = memoryCursors();
+		// Walk until the cursor stands well inside the instant, and keep what it stored.
+		const stored = new Map<string, string>();
+		await ticksToFinish("order-sku-index", cursors, LARGE_WITHIN, async (cursor) => {
+			const named = namedOrder(cursor);
+			if (named !== null && named.id >= "order-big-250" && !stored.has("ahead")) {
+				stored.set("ahead", cursor!);
+				stored.set("page", (await cursors.read("order-sku-index:page")) ?? "");
+			}
+		});
+		expect(stored.get("page"), "no page cursor was stored").not.toBe("");
+		// Holes behind that place again, then the cursor put back before them — as a
+		// release that reads only the plain cursor might leave it — with the page cursor
+		// still naming the place ahead. Read from there, the holes would be stepped over.
+		const holes = pointerIds.slice(20, 90);
+		for (const id of holes) await collectionOf(storage, ORDER_SKU_INDEX_COLLECTION).delete(id);
+		await cursors.write(
+			"order-sku-index",
+			`${new Date(BURST_AT.getTime() - 1).toISOString()}#order-big-010`,
+		);
+		await cursors.write("order-sku-index:page", stored.get("page")!);
+		const { ticks, trail } = await ticksToFinish("order-sku-index", cursors, LARGE_WITHIN);
+		expect(ticks, `not finished\n${trail}`).not.toBeNull();
+		expect(await missing(holes)).toEqual([]);
+	}, 600_000);
+
+	/** Orders of three skus each: their heal spends a whole unit's calls (#794 review). */
+	const THREE_SKU = 250;
+	/** Measured: 146 ticks. Before the review fix the page cursor's write was refused
+	 *  at the ceiling on such ticks — seven times in this run — and its next run found
+	 *  the place the slow way. */
+	const THREE_SKU_WITHIN = 200;
+
+	test("orders of three skus on the default counted cursor store: no page cursor write is refused (#794 review)", async () => {
+		const refused: string[] = [];
+		vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+			if (String(args[0]).includes("order-sku-index:page")) refused.push(String(args[0]));
+		});
+		const orders = collectionOf<OrderDoc>(storage, ORDERS_COLLECTION);
+		const pointerIds: string[] = [];
+		for (let i = 0; i < THREE_SKU; i++) {
+			const tag = `sku3-${String(i).padStart(3, "0")}`;
+			const placed = await placeOrder(storage, tag, new Date(NOW.getTime() + DAY_MS), BURST_AT);
+			const doc = await orders.get(placed.id);
+			const line = doc?.items[0];
+			if (doc === null || line === undefined) throw new Error(`no order ${placed.id}`);
+			const skus = [placed.sku, `${placed.sku}-B`, `${placed.sku}-C`];
+			await orders.put(placed.id, {
+				...doc,
+				items: skus.map((sku) => ({ ...line, sku: toSku(sku) })),
+			});
+			await collectionOf(storage, ORDER_SKU_INDEX_COLLECTION).delete(
+				orderSkuIndexId(placed.sku.toLowerCase(), placed.id),
+			);
+			pointerIds.push(...skus.map((sku) => orderSkuIndexId(sku.toLowerCase(), placed.id)));
+		}
+		const { ticks, relapses, trail } = await ticksToFinish(
+			"order-sku-index",
+			"kv",
+			THREE_SKU_WITHIN,
+		);
+		expect(
+			ticks,
+			`not finished inside ${String(THREE_SKU_WITHIN)} Free ticks\n${trail}`,
+		).not.toBeNull();
+		expect(relapses, `ran incomplete again after finishing\n${trail}`).toEqual([]);
+		// The leg keeps a call back for the page cursor's write, as for its own cursor's.
+		expect(refused).toEqual([]);
+		expect(await missing(pointerIds)).toEqual([]);
+	}, 600_000);
+
+	test("a place found as the last row a tick reads is not read to again from the start next tick (#794 review)", async () => {
+		// From a cursor an older release stored (no page cursor), the place is found by
+		// reading the instant's pages from its first row. When it is the last row of the
+		// last page the read may take (here two pages of four: the 8th row), no row is
+		// walked; the page it was found in must still be stored, or every tick repeats
+		// the same reads and stops at the same place.
+		const SIZE = 60;
+		await burst(SIZE);
+		const stamped = async (cursors: SweepCursorStore, legs: readonly SweepLeg[]) =>
+			cursors.write(
+				"state",
+				JSON.stringify({
+					lastRun: Object.fromEntries(legs.map((scan) => [scan, NOW.toISOString()])),
+				}),
+			);
+		// What the orders owe elsewhere (their hold work), drained first on the Paid
+		// preset with the scans not due, so what follows is this leg alone.
+		const drain = memoryCursors();
+		for (let i = 0; i < 3; i++) {
+			await stamped(drain, SCANS);
+			await runCommerceSweeps(
+				sweepContext(storage, undefined, { [BACKGROUND_WORK_KEY]: 600 }),
+				SWEEP_TASK_NAME,
+				{ cursors: drain, emailSender: recordingSender([]), now: NOW },
+			);
+		}
+		const others = SCANS.filter((scan) => scan !== "order-sku-index");
+		const stalled: number[] = [];
+		for (let at = 0; at < SIZE - 2; at++) {
+			const cursors = memoryCursors();
+			const place = `${new Date(BURST_AT.getTime() - 1).toISOString()}#order-big-${String(at).padStart(3, "0")}`;
+			await cursors.write("order-sku-index", place);
+			// Two runs of the leg: the second must not stand where the first left it.
+			let runs = 0;
+			for (let tick = 0; tick < 10 && runs < 2; tick++) {
+				await stamped(cursors, others);
+				const summary = await runCommerceSweeps(
+					sweepContext(storage, undefined, { [BACKGROUND_WORK_KEY]: FREE }),
+					SWEEP_TASK_NAME,
+					{ cursors, emailSender: recordingSender([]), now: NOW, pageSize: 4, maxPages: 2 },
+				);
+				const leg = summary.legs.find((entry) => entry.leg === "order-sku-index");
+				if (leg !== undefined && leg.deferred !== true && leg.notDue !== true) runs++;
+			}
+			expect(runs, `the leg never ran twice from place ${String(at)}`).toBe(2);
+			const moved =
+				(await cursors.read("order-sku-index")) !== place ||
+				(await cursors.read("order-sku-index:page")) !== null;
+			if (!moved) stalled.push(at);
+		}
+		expect(stalled, "places read to and never moved past").toEqual([]);
+	}, 600_000);
 });
 
 describe("coupon-orphans over redemptions sharing one createdAt (#651)", () => {
@@ -393,4 +649,64 @@ describe("coupon-orphans over redemptions sharing one createdAt (#651)", () => {
 		// k-05 given back, and the orphan after it freed: LIVE - 1 uses left.
 		expect(await usesCount()).toBe(LIVE - 1);
 	}, 120_000);
+	test("past 100 same-instant claims, the walk resumes from page cursors and only ever at a claim still holding its use (#794 review)", async () => {
+		// More claims than one page of the host's 100, so the place is found again from a
+		// stored page cursor. Every tenth an orphan the walk releases itself; and
+		// once the walk is past 200 (a page cursor stored), another writer settles the
+		// cursor's own claim (out of the query, the document kept: `inQuery` must tell)
+		// and releases five claims ahead of it.
+		const keys = Array.from({ length: 260 }, (_, i) => `k-${String(i).padStart(3, "0")}`);
+		const orphans = new Set(keys.filter((_, i) => i % 10 === 5));
+		const cursors = await seedClaims(keys, orphans);
+		const claims = collectionOf<CouponRedemptionDoc>(storage, COUPON_REDEMPTIONS_COLLECTION);
+		let settled: string | null = null;
+		const pages = new Set<string>();
+		const parked: string[] = [];
+		const { ticks, relapses, trail } = await ticksToFinish(
+			"coupon-orphans",
+			cursors,
+			400,
+			async (cursor) => {
+				const hash = cursor?.indexOf("#") ?? -1;
+				if (cursor === null || hash < 0) return;
+				const id = cursor.slice(hash + 1);
+				const stored = await cursors.read("coupon-orphans:page");
+				const page =
+					stored === null ? null : (JSON.parse(stored) as { base: string; page: string });
+				if (page?.base === cursor) {
+					pages.add(page.page);
+					// A page is stored only at a claim the walk did not release: one the
+					// query still returns (unless another writer took it since).
+					if (id !== settled && (await claims.get(id))?.holdsUse !== "yes") parked.push(cursor);
+				}
+				if (settled !== null || id < "coupon-burst:k-200") return;
+				settled = id;
+				const own = await claims.get(id);
+				if (own === null) throw new Error(`no claim ${id}`);
+				await claims.put(id, { ...own, state: "refused", holdsUse: "no" });
+				for (const key of ["k-210", "k-211", "k-212", "k-213", "k-214"]) {
+					const ahead = await claims.get(`coupon-burst:${key}`);
+					if (ahead !== null) await couponStore().release(ahead.redemptionId);
+				}
+			},
+		);
+		expect(ticks, `not finished\n${trail}`).not.toBeNull();
+		expect(relapses, trail).toEqual([]);
+		expect(settled, "the walk never got 200 claims in").not.toBeNull();
+		expect(pages.size, `never resumed from a stored page cursor\n${trail}`).toBeGreaterThan(0);
+		expect(parked, trail).toEqual([]);
+		// Every orphan freed; every live claim nobody else touched still holds its use.
+		const left = await Promise.all(keys.map((key) => claims.get(`coupon-burst:${key}`)));
+		const touched = new Set([
+			settled,
+			...["k-210", "k-211", "k-212", "k-213", "k-214"].map((k) => `coupon-burst:${k}`),
+		]);
+		expect(keys.filter((key, i) => orphans.has(key) && left[i] !== null)).toEqual([]);
+		expect(
+			keys.filter(
+				(key, i) =>
+					!orphans.has(key) && !touched.has(`coupon-burst:${key}`) && left[i]?.holdsUse !== "yes",
+			),
+		).toEqual([]);
+	}, 600_000);
 });

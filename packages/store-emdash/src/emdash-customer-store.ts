@@ -190,6 +190,12 @@ class CustomerDocuments {
 	 * declared for. Its result is made deterministic by lowest customer id, so two
 	 * concurrent healers that somehow see two accounts under one address agree on
 	 * which one holds it rather than fighting over the claim.
+	 *
+	 * It orders on `emailLower`, the field it filters on (#789). Left to the host's
+	 * default `created_at` order, SQLite and D1 serve that order from the host's own
+	 * list index and read EVERY customer, oldest first, on each lookup of an address
+	 * nobody has claimed (a first sign-in). Every match shares the one value, so the
+	 * order is the id's, and the holder is chosen above, by customer id, either way.
 	 */
 	async healEmailClaim(emailLower: string): Promise<CustomerDoc | null> {
 		const holders: CustomerDoc[] = [];
@@ -198,6 +204,7 @@ class CustomerDocuments {
 		for (let page = 0; page < this.maxLookupPages; page++) {
 			const result = await this.customers.query({
 				where: { emailLower },
+				orderBy: { emailLower: "asc" },
 				limit: LOOKUP_PAGE_SIZE,
 				cursor,
 			});

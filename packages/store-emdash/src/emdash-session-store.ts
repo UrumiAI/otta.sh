@@ -162,7 +162,9 @@ export class EmdashSessionStore implements SessionStore {
 	 * The filter is the declared `customerId` index; the `createdAt DESC, id DESC`
 	 * ordering is applied in code after a bounded paged read, because the pair has
 	 * to be sorted together and a session id's own sort order is meaningless to a
-	 * reader. Nothing selected here is derived from the document id — the summary is
+	 * reader. The pages order on `customerId` itself (#789): left to the host's
+	 * default `created_at` order, the read walks the host's list index over every
+	 * session in the store instead of searching the index. Nothing selected here is derived from the document id — the summary is
 	 * built from the four metadata fields and the separate `sessionId`, so no
 	 * credential material has a path onto an admin surface even by accident.
 	 */
@@ -172,6 +174,7 @@ export class EmdashSessionStore implements SessionStore {
 		for (let page = 0; page < this.#maxHistoryPages; page++) {
 			const result = await this.#sessions.query({
 				where: { customerId },
+				orderBy: { customerId: "asc" },
 				limit: HISTORY_PAGE_SIZE,
 				cursor,
 			});

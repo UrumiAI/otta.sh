@@ -60,6 +60,8 @@ export interface MiscHarnessOptions {
 	clock?: FixedClock;
 	/** Page ceiling for one order's note list. */
 	maxNotePages?: number;
+	/** Page ceiling for the entitlement check's fallback scan. */
+	maxMatchPages?: number;
 	/**
 	 * Prefix the ids this harness mints, so a second harness over the same storage
 	 * has its own id space — which is what a second PROCESS would have, and what a
@@ -110,6 +112,7 @@ export function makeMiscHarness(
 	const entitlementStore = new EmdashEntitlementStore({
 		...shared,
 		idGen: new CountingIdGen(`${prefix}ent`),
+		maxMatchPages: options.maxMatchPages,
 	});
 	const paymentEventStore = new EmdashPaymentEventStore({
 		storage: written,

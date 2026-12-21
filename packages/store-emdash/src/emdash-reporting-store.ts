@@ -297,6 +297,9 @@ function liveTitleOf(owner: LiveSkuOwner | undefined): string | null {
 /**
  * Every document whose indexed `field` is one of `values`, {@link IN_BATCH}
  * values per `in` query, each query paged to its end.
+ *
+ * Each query orders on `field` (#789): the host's default `created_at` order is one
+ * SQLite and D1 serve by walking the whole collection rather than search the index.
  */
 async function queryIn<T extends object>(
 	collection: StorageCollection<T>,
@@ -310,6 +313,7 @@ async function queryIn<T extends object>(
 		do {
 			const page = await collection.query({
 				where: { [field]: { in: [...chunk] } },
+				orderBy: { [field]: "asc" },
 				limit: PAGE_SIZE,
 				cursor,
 			});
@@ -962,6 +966,14 @@ export class EmdashReportingStore implements ReportingStore {
 		let cursor: string | undefined;
 		for (;;) {
 			this.#spend(budget, "absorbReportingClaims", present.size);
+			// Deliberately left on the host's default `created_at` order (#789 review), unlike
+			// the other reads by `date`. A day holds ONE CLAIM PER ORDER EVENT, so a launch
+			// or a sale day runs to many pages. Ordered on `date`, each page re-reads and
+			// re-sorts every claim of the day (the host's null-rank sort cannot seek, and
+			// the cursor cannot either), about `pages × claims` rows: quadratic in the day.
+			// The `created_at` walk resumes from its cursor, so a pass reads the collection
+			// once: linear, never quadratic, the cost `main` always had. A small day in a
+			// large store pays for the walk; the sorted read would have been cheaper there.
 			const page = await this.#applied.query({ where: { date: day }, limit: PAGE_SIZE, cursor });
 			for (const { id, data } of page.items) present.set(id, data);
 			if (!page.hasMore || page.cursor === undefined) break;
@@ -1332,7 +1344,12 @@ export class EmdashReportingStore implements ReportingStore {
 	 * current-shape day), which bounds how many builds that progress can take.
 	 */
 	async dayBuildPages(day: string): Promise<{ pages: number; legacy: boolean; claims: number }> {
-		const docs = await this.#daily.query({ where: { date: day }, limit: PAGE_SIZE });
+		const docs = await this.#daily.query({
+			where: { date: day },
+			// Ordered on `date`, not the host's `created_at` default (#789): see `queryIn`.
+			orderBy: { date: "asc" },
+			limit: PAGE_SIZE,
+		});
 		// At least one page each: a scan reads one even when it comes back empty.
 		const orderPages = Math.max(1, Math.ceil((await this.dayOrderCount(day)) / PAGE_SIZE));
 		const legacy = docs.items.some(({ data }) => !isCurrentReportingDailyDoc(data));
@@ -1983,7 +2000,13 @@ export class EmdashReportingStore implements ReportingStore {
 				);
 			}
 			budget.used++;
-			const page = await this.#daily.query({ where: { date: day }, limit: PAGE_SIZE, cursor });
+			// Ordered on `date`, not the host's `created_at` default (#789): see `queryIn`.
+			const page = await this.#daily.query({
+				where: { date: day },
+				orderBy: { date: "asc" },
+				limit: PAGE_SIZE,
+				cursor,
+			});
 			for (const { data } of page.items) currencies.push(data.currency);
 			if (!page.hasMore || page.cursor === undefined) return currencies;
 			cursor = page.cursor;

@@ -306,6 +306,12 @@ export class LegBudget {
 		return this.#fits(0, entryQueries + Math.max(1, unitQueries));
 	}
 
+	/** Calls the whole tick still admits (see {@link TickBudget.headroom}): what a
+	 *  leg's optional trailing write checks, so it is skipped rather than refused. */
+	tickHeadroom(): number {
+		return this.#budget.headroom();
+	}
+
 	/** Calls this leg may still make, reserve kept back. Never negative. */
 	remainingQueries(): number {
 		const q = this.#budget.queriesUsed();
