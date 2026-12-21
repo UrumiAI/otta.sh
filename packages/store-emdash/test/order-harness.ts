@@ -84,6 +84,7 @@ import {
 	searchKeyFor,
 	uuidIdGen,
 } from "../src/index.js";
+import { failCall, isClaimWrite, withCollection } from "./helpers/fault-injection.js";
 
 /** The epoch every order suite starts from, so deadlines read identically. */
 export const ORDER_EPOCH = new Date("2026-07-10T00:00:00.000Z");
@@ -195,6 +196,9 @@ export interface OrderHarness {
 	seedOrder(row: SeedOrderSummaryRow): Promise<void>;
 	/** Pass to `makeOrderHarness` to build a fault-injected twin of this harness. */
 	readonly shared: OrderHarnessShared;
+	/** Checkout deps over the same storage whose order store dies after its key
+	 *  claim, before the order document (#793, crash seam 1). */
+	crashedClaimDeps(): CreateOrderDeps;
 }
 
 /** One fresh set of shared collaborators, all driven by ONE fixed clock. */
@@ -401,6 +405,14 @@ export function makeOrderHarness(
 		},
 		advance(ms) {
 			clock.advance(ms);
+		},
+		crashedClaimDeps() {
+			const orderStorage = options.storageForOrders ?? storage;
+			const crashing = failCall(orders, isClaimWrite, { mode: "instead" });
+			return makeOrderHarness(storage, {
+				share: shared,
+				storageForOrders: withCollection(orderStorage, ORDERS_COLLECTION, crashing.collection),
+			}).createDeps;
 		},
 		async seedOrder(row) {
 			// A bare order document: header + totals, no lines — the document analogue

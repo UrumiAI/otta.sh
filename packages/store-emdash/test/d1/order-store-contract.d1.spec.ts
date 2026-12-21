@@ -83,4 +83,7 @@ cancellationReleaseCase(() => makeOrderHarness(bound.storage));
 orderListCases(() => bound.storage);
 // The same-key checkout race (issue #649): a double-clicked Place replays the first
 // call's order, never CART_CHECKED_OUT.
-sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), { dialect: "d1" });
+sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), {
+	dialect: "d1",
+	claimStep: true,
+});

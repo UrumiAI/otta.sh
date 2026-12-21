@@ -7,7 +7,10 @@ import {
 	createOrderFromCart,
 	type CreateOrderFromCartResult,
 } from "../orders/create-order-from-cart.js";
+import type { CartStore } from "../ports/cart-store.js";
+import type { InventoryStore } from "../ports/inventory-store.js";
 import type { OrderStore } from "../ports/order-store.js";
+import type { PaymentGateway } from "../ports/payment-gateway.js";
 
 /**
  * What the same-key checkout spec needs of an adapter family: the checkout's
@@ -23,14 +26,33 @@ export interface SameKeyCheckoutHarness {
 		title: string;
 		onHand: number;
 	}): Promise<void>;
+	seedDigital(input: {
+		productId: string;
+		sku: string;
+		priceCents: number;
+		title: string;
+	}): Promise<void>;
 	/** A cart with the given lines, built through the real add-to-cart use-case. */
 	cartWith(
 		specs: { sku: string; productId: string; qty: number; kind: "physical" | "digital" }[],
 	): Promise<string>;
+	/**
+	 * Checkout deps whose order store DIES after writing the key claim and before
+	 * the order document (#793) — over the same storage as `createDeps`. Only a
+	 * store with a claim step has that window; required when
+	 * {@link SameKeyCheckoutContractOptions.claimStep} is set.
+	 */
+	crashedClaimDeps?(): CreateOrderDeps;
 }
 
 export interface SameKeyCheckoutContractOptions {
 	dialect: string;
+	/**
+	 * The order store creates in two writes, a key claim and then the order
+	 * document, so a crash can leave a claimed key with no order (#793). A store
+	 * that creates in one write (the in-memory fake) has no such window.
+	 */
+	claimStep?: boolean;
 }
 
 function cmd(cartId: string, key: string) {
@@ -55,11 +77,12 @@ async function widgetCart(h: SameKeyCheckoutHarness): Promise<string> {
 }
 
 /**
- * An order store whose FIRST `getByIdempotencyKey` reads the real store, then runs
- * `meanwhile` to completion before answering what it read. That is the race the
- * spec is about, made deterministic: the caller's short-circuit saw the store as it
- * was, and everything `meanwhile` does lands before the caller's next read. Later
- * reads pass straight through.
+ * An order store whose FIRST key read — `getByIdempotencyKey` or
+ * `peekByIdempotencyKey`, whichever the caller makes first — reads the real store,
+ * then runs `meanwhile` to completion before answering what it read. That is the
+ * race the spec is about, made deterministic: the caller's short-circuit saw the
+ * store as it was, and everything `meanwhile` does lands before the caller's next
+ * read. Later reads pass straight through.
  */
 function pausedAfterFirstKeyRead(
 	store: OrderStore,
@@ -67,16 +90,25 @@ function pausedAfterFirstKeyRead(
 ): { store: OrderStore; firstRead: () => Order | null | undefined } {
 	let firstRead: Order | null | undefined;
 	let paused = false;
+	const pause = async (seen: Order | null): Promise<void> => {
+		if (paused) return;
+		paused = true;
+		firstRead = seen;
+		await meanwhile();
+	};
 	const wrapped = new Proxy(store, {
 		get(target, prop) {
 			if (prop === "getByIdempotencyKey") {
 				return async (key: IdempotencyKey) => {
 					const seen = await target.getByIdempotencyKey(key);
-					if (!paused) {
-						paused = true;
-						firstRead = seen;
-						await meanwhile();
-					}
+					await pause(seen);
+					return seen;
+				};
+			}
+			if (prop === "peekByIdempotencyKey") {
+				return async (key: IdempotencyKey) => {
+					const seen = await target.peekByIdempotencyKey(key);
+					await pause(seen?.order ?? null);
 					return seen;
 				};
 			}
@@ -85,6 +117,73 @@ function pausedAfterFirstKeyRead(
 		},
 	});
 	return { store: wrapped, firstRead: () => firstRead };
+}
+
+/** Thrown by the fault-injected ports below: the call "died" there. */
+class CheckoutDiedError extends Error {}
+
+/** An inventory store whose first `adoptMany` dies before adopting anything. */
+function inventoryDyingAtAdopt(store: InventoryStore): InventoryStore {
+	let died = false;
+	return new Proxy(store, {
+		get(target, prop) {
+			if (prop === "adoptMany" && !died) {
+				return async () => {
+					died = true;
+					throw new CheckoutDiedError("died before adopting");
+				};
+			}
+			const value: unknown = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+/** Counts the intents a gateway is asked for, passing every call through. */
+function countingIntents(gateway: PaymentGateway): {
+	gateway: PaymentGateway;
+	count: () => number;
+} {
+	let n = 0;
+	const wrapped = new Proxy(gateway, {
+		get(target, prop) {
+			if (prop === "createIntent") {
+				return async (...args: Parameters<PaymentGateway["createIntent"]>) => {
+					n++;
+					return target.createIntent(...args);
+				};
+			}
+			const value: unknown = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { gateway: wrapped, count: () => n };
+}
+
+/** The deps with a counting stripe gateway, and the count. */
+function withIntentCount(deps: CreateOrderDeps): { deps: CreateOrderDeps; intents: () => number } {
+	const stripe = deps.gateways.stripe;
+	if (stripe === undefined) throw new Error("the harness must configure a stripe gateway");
+	const counted = countingIntents(stripe);
+	return {
+		deps: { ...deps, gateways: { ...deps.gateways, stripe: counted.gateway } },
+		intents: counted.count,
+	};
+}
+
+/** One unit of a physical or a digital product, in a fresh cart. */
+async function oneUnitCart(
+	h: SameKeyCheckoutHarness,
+	kind: "physical" | "digital",
+): Promise<string> {
+	if (kind === "physical") return widgetCart(h);
+	await h.seedDigital({ productId: "p1", sku: "SKU-1", priceCents: 500, title: "Ebook" });
+	return h.cartWith([{ sku: "SKU-1", productId: "p1", qty: 1, kind: "digital" }]);
+}
+
+/** The cart store, read for the order it handed off to. */
+async function cartOrderOf(cartStore: CartStore, cartId: string): Promise<string | null> {
+	return (await cartStore.get(cartId))?.orderId ?? null;
 }
 
 /**
@@ -179,5 +278,84 @@ export function sameKeyCheckoutContract(
 			expect((await h.createDeps.cartStore.get(cartA))?.orderId).toBe(placedA.order.id);
 			expect((await h.createDeps.cartStore.get(cartB))?.orderId).toBe(placedB.order.id);
 		});
+
+		// Issue #793. A key whose checkout died part-way is still owed its own order
+		// on a same-key retry — but not once ANOTHER key has placed the cart: then the
+		// retry is a second checkout of a placed cart, and must be refused like one.
+		for (const kind of ["physical", "digital"] as const) {
+			test(`a ${kind} checkout that died before adopting is not finished into a second payable order once another key placed the cart`, async () => {
+				const h = await makeHarness();
+				const cartId = await oneUnitCart(h, kind);
+				const cartStore = h.createDeps.cartStore;
+
+				// 1. Key A's order lands; the call dies before adopting or flipping.
+				await expect(
+					createOrderFromCart(
+						{
+							...h.createDeps,
+							inventoryStore: inventoryDyingAtAdopt(h.createDeps.inventoryStore),
+						},
+						cmd(cartId, "k-died"),
+					),
+				).rejects.toThrow(CheckoutDiedError);
+				const orphan = await h.createDeps.orderStore.getByIdempotencyKey(idempotencyKey("k-died"));
+				if (orphan === null) throw new Error("premise: key A's order is durable");
+				expect(await cartOrderOf(cartStore, cartId)).toBeNull();
+
+				// 2. Key B places the cart.
+				const placed = await createOrderFromCart(h.createDeps, cmd(cartId, "k-placed"));
+				if (!placed.ok) throw new Error(`key B did not place: ${placed.reason}`);
+				expect(await cartOrderOf(cartStore, cartId)).toBe(placed.order.id);
+
+				// 3. Key A retries: refused, and its order can never be paid.
+				const counted = withIntentCount(h.createDeps);
+				const retry = await createOrderFromCart(counted.deps, cmd(cartId, "k-died"));
+				// A physical retry loses its holds to B first; a digital one has none
+				// to lose, and it is the cart that says it was placed.
+				expect(retry).toEqual({
+					ok: false,
+					reason: kind === "physical" ? "RESERVATION_LOST" : "CART_CHECKED_OUT",
+				});
+				expect(counted.intents()).toBe(0);
+				expect((await h.createDeps.orderStore.getById(orphan.id))?.state).toBe("expired");
+				// B is untouched: still pending, still the cart's order.
+				expect((await h.createDeps.orderStore.getById(placed.order.id))?.state).toBe("pending");
+				expect(await cartOrderOf(cartStore, cartId)).toBe(placed.order.id);
+			});
+
+			test.runIf(opts.claimStep === true)(
+				`a ${kind} checkout whose key claim landed without its order is NOT completed into a second order once another key placed the cart`,
+				async () => {
+					const h = await makeHarness();
+					if (h.crashedClaimDeps === undefined) {
+						throw new Error("a claim-step harness must provide crashedClaimDeps");
+					}
+					const cartId = await oneUnitCart(h, kind);
+					const cartStore = h.createDeps.cartStore;
+					const store = h.createDeps.orderStore;
+
+					// 1. Key A claims, then dies before its order document lands.
+					await expect(
+						createOrderFromCart(h.crashedClaimDeps(), cmd(cartId, "k-claimed")),
+					).rejects.toThrow();
+					const claim = await store.peekByIdempotencyKey(idempotencyKey("k-claimed"));
+					if (claim?.state !== "claimed") throw new Error("premise: key A is only claimed");
+					expect(await store.getById(claim.order.id)).toBeNull();
+
+					// 2. Key B places the cart.
+					const placed = await createOrderFromCart(h.createDeps, cmd(cartId, "k-placed"));
+					if (!placed.ok) throw new Error(`key B did not place: ${placed.reason}`);
+
+					// 3. Key A retries: refused WITHOUT completing its claim.
+					const counted = withIntentCount(h.createDeps);
+					const retry = await createOrderFromCart(counted.deps, cmd(cartId, "k-claimed"));
+					expect(retry).toEqual({ ok: false, reason: "CART_CHECKED_OUT" });
+					expect(counted.intents()).toBe(0);
+					expect(await store.getById(claim.order.id)).toBeNull();
+					expect((await store.getById(placed.order.id))?.state).toBe("pending");
+					expect(await cartOrderOf(cartStore, cartId)).toBe(placed.order.id);
+				},
+			);
+		}
 	});
 }

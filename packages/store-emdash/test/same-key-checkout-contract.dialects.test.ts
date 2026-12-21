@@ -12,5 +12,8 @@ import { makeOrderHarness } from "./order-harness.js";
 
 describeEachDialect("same-key checkout", (ctx) => {
 	const bound = ctx.useStorage(ORDER_LAYOUT);
-	sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), { dialect: ctx.dialect });
+	sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), {
+		dialect: ctx.dialect,
+		claimStep: true,
+	});
 });
