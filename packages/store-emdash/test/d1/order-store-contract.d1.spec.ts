@@ -2,7 +2,7 @@
  * The `OrderStore` contract slices against `EmdashOrderStore`, on **D1** — the
  * dialect Otta actually ships on, through the host's OWN Kysely wiring.
  *
- * Seven suites run here, not just the store contract: they cost little and they exercise
+ * Eight suites run here, not just the store contract: they cost little and they exercise
  * the things only this tier can. `listExpirable` and the admin LIST are real indexed
  * `query()` calls with the host's limit clamp and cursor, against the `json_extract`
  * expressions D1 has to plan — the list reaches four declared fields (`state`,
@@ -27,6 +27,7 @@ import {
 	orderTimelineContract,
 	orderTransitionContract,
 	refundOrderContract,
+	sameKeyCheckoutContract,
 } from "@urumi.ai/otta-domain/testing";
 import { cancellationReleaseCase } from "../order-cancellation-release.js";
 import { orderListCases } from "../order-list-cases.js";
@@ -80,3 +81,6 @@ cancellationReleaseCase(() => makeOrderHarness(bound.storage));
 // dialect Otta ships on — where the list's indexed `query()` is planned by D1's SQLite
 // build rather than by better-sqlite3 or pg.
 orderListCases(() => bound.storage);
+// The same-key checkout race (issue #649): a double-clicked Place replays the first
+// call's order, never CART_CHECKED_OUT.
+sameKeyCheckoutContract(async () => makeOrderHarness(bound.storage), { dialect: "d1" });
