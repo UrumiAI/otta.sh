@@ -121,13 +121,20 @@ export class EmdashOrderNotesStore implements OrderNotesStore {
 		});
 	}
 
-	/** One order's notes in append order. An order with no notes returns `[]`. */
+	/**
+	 * One order's notes in append order. An order with no notes returns `[]`.
+	 *
+	 * The pages order on `orderId`, the field they filter on, and the append order is
+	 * applied in code (#789): left to the host's default `created_at` order, the read
+	 * walks the host's list index over every note in the store.
+	 */
 	async listForOrder(orderId: OrderId): Promise<OrderNote[]> {
 		const docs: OrderNoteDoc[] = [];
 		let cursor: string | undefined;
 		for (let page = 0; page < this.#maxNotePages; page++) {
 			const result = await this.#notes.query({
 				where: { orderId },
+				orderBy: { orderId: "asc" },
 				limit: NOTES_PAGE_SIZE,
 				cursor,
 			});

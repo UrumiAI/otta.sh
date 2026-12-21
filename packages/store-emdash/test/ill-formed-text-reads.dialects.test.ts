@@ -44,6 +44,8 @@ import {
 	SETTINGS_COLLECTIONS,
 } from "../src/index.js";
 import { describeEachDialect, type StorageLayout } from "./describe-each-dialect.js";
+import { MISC_LAYOUT } from "./misc-collections.js";
+import { makeMiscHarness } from "./misc-harness.js";
 import { ORDER_LAYOUT } from "./order-collections.js";
 import { makeOrderHarness } from "./order-harness.js";
 
@@ -200,5 +202,42 @@ describeEachDialect("ill-formed text already stored: every declared collection",
 		}
 		// Not vacuous: the surface is every collection with an index, and that is most.
 		expect(queried.length).toBeGreaterThan(15);
+	});
+});
+
+describeEachDialect("ill-formed text already stored: entitlement check", (ctx) => {
+	const bound = ctx.useStorage(MISC_LAYOUT);
+
+	// A grant written before the write guard, its sku holding a lone surrogate, read by
+	// the check's fallback (no pointer: the raw write made none). The sku is tested in
+	// code against every spelling the guard's `where` would match. On SQLite the
+	// earlier SQL could not match this row at all (`json_extract` hands back the
+	// surrogate's raw bytes, the bound parameter is U+FFFD); on Postgres the read
+	// heals the row to U+FFFD first. Either way the buyer's grant now authorizes.
+	test("a legacy grant whose sku holds a lone surrogate still authorizes its order and buyer", async () => {
+		const bad = `DIG-${POISON["lone high surrogate"]}`;
+		const raw = bound.storage["entitlements"];
+		if (raw === undefined) throw new Error("entitlements collection missing");
+		await raw.put("legacy-grant", {
+			entitlementId: "ent-legacy",
+			orderId: "ord-legacy",
+			productId: null,
+			sku: bad,
+			buyerRef: "legacy@example.com",
+			buyerRefLower: "legacy@example.com",
+			state: "active",
+			source: "order_paid",
+			grantedAt: "2026-07-10T00:00:00.000Z",
+		});
+		const h = makeMiscHarness(bound.storage);
+		expect(await h.entitlementStore.check({ orderId: orderId("ord-legacy"), sku: sku(bad) })).toBe(
+			true,
+		);
+		expect(await h.entitlementStore.check({ buyerRef: "legacy@example.com", sku: sku(bad) })).toBe(
+			true,
+		);
+		expect(
+			await h.entitlementStore.check({ orderId: orderId("ord-legacy"), sku: sku("DIG-other") }),
+		).toBe(false);
 	});
 });

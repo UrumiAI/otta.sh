@@ -6,9 +6,12 @@
  * DO NOTHING` followed by a read of that key, and a `SELECT` whose predicate is
  * `state = 'active' AND sku = ? AND (order_id = ?)? AND (lower(buyer_ref) = ?)?`
  * served by two composite indices. Here the key IS the document id, so grant-once
- * is the storage table's primary key; and the predicate becomes a conjunction over
- * four declared fields, with a keyed pointer in front of it on the single-scope
- * shapes the storefront actually takes.
+ * is the storage table's primary key; and the predicate becomes a query on the
+ * scope's declared field (`orderId` or `buyerRefLower`) with the sku and the state
+ * checked in code, with a keyed pointer in front of it on the single-scope shapes
+ * the storefront actually takes. Not a conjunction over the four declared fields:
+ * they are four lone indexes, and with no statistics SQLite and D1 take the one
+ * created last, `state`, which is every active grant in the store (#789).
  *
  * **Grant is two writes, and the order is the guarantee.** The grant document is
  * recorded first, because it carries the whole intent; the scope pointers are
@@ -72,8 +75,20 @@ import {
 	type StoredEntitlementDoc,
 } from "./entitlement-documents.js";
 import { EntitlementScopeRequiredError } from "./entitlement-errors.js";
+import { ScanPageLimitError } from "./errors.js";
 import { foldBuyerRef } from "./order-documents.js";
 import type { StorageAccess, StorageCollection, WhereClause } from "./storage-access.js";
+import { spellingsOf } from "./well-formed-storage.js";
+
+/** One page of `check`'s scope scan. The host clamps `limit` at 100. */
+const MATCH_PAGE_SIZE = 100;
+
+/**
+ * Page ceiling for `check`'s scope scan: 10,000 grants on one order or one buyer.
+ * Reaching it is a typed {@link ScanPageLimitError}, never a `false` answered from
+ * a partial read.
+ */
+const MAX_MATCH_PAGES = 100;
 
 /** One page of `revokeByOrder`'s scan. The host clamps `limit` at 100. */
 const REVOKE_PAGE_SIZE = 100;
@@ -93,6 +108,8 @@ export interface EmdashEntitlementStoreOptions {
 	sleep?: CasRetryOptions["sleep"];
 	/** Override the backoff jitter source, to make a retry schedule deterministic. */
 	random?: CasRetryOptions["random"];
+	/** Page ceiling for `check`'s scope scan. Defaults to {@link MAX_MATCH_PAGES}. */
+	maxMatchPages?: number;
 }
 
 /** One authorization scope: which pointer it is, and how to filter for it. */
@@ -110,6 +127,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 	readonly #idGen: IdGen;
 	readonly #clock: Clock;
 	readonly #retry: CasRetryOptions;
+	readonly #maxMatchPages: number;
 
 	constructor(options: EmdashEntitlementStoreOptions) {
 		this.#grants = collectionOf<StoredEntitlementDoc>(options.storage, ENTITLEMENTS_COLLECTION);
@@ -119,6 +137,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		);
 		this.#idGen = options.idGen;
 		this.#clock = options.clock;
+		this.#maxMatchPages = options.maxMatchPages ?? MAX_MATCH_PAGES;
 		this.#retry = {
 			maxAttempts: options.maxCasAttempts,
 			onAttempts: options.onCasAttempts,
@@ -186,12 +205,9 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		const [scope] = scopes;
 		if (scope === undefined) throw new EntitlementScopeRequiredError(query.sku);
 
-		const where: WhereClause = { sku: query.sku, state: "active" };
-		for (const each of scopes) where[each.field] = each.key;
-
 		// The operator-authenticated shape ANDs both scopes; it has no pointer of its
 		// own (see the class docblock) and goes straight to the indexed query.
-		if (scopes.length > 1) return (await this.#firstMatch(where)) !== undefined;
+		if (scopes.length > 1) return (await this.#firstMatch(scopes, query.sku)) !== undefined;
 
 		const lookupId = entitlementLookupId(scope.kind, scope.key, query.sku);
 		const pointer = await this.#lookups.get(lookupId);
@@ -210,7 +226,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		// No usable pointer: the declared index answers, and — on a repairing check —
 		// the answer is written back so the next read is keyed again. This is the read that heals both a crash
 		// between the grant and its pointers and a pointer left on a revoked grant.
-		const found = await this.#firstMatch(where);
+		const found = await this.#firstMatch(scopes, query.sku);
 		if (found === undefined) return false;
 		if (opts.repair === true) await this.#repointLookup(lookupId, found.id);
 		return true;
@@ -228,6 +244,11 @@ export class EmdashEntitlementStore implements EntitlementStore {
 	 * read, and only from `active`: a concurrent revoke of the same order flips each
 	 * grant exactly once between them, and the count each call returns is the grants
 	 * IT flipped, so two racing callers sum to the order's total and a replay is `0`.
+	 *
+	 * The pages order on `orderId` (#789): left to the host's default `created_at`
+	 * order, SQLite and D1 walk the host's list index over every grant in the store
+	 * instead of searching the `orderId` index. The flips change `state`, never
+	 * `orderId`, so the cursor is stable.
 	 */
 	async revokeByOrder(orderId: OrderId): Promise<number> {
 		let flipped = 0;
@@ -235,6 +256,7 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		do {
 			const page = await this.#grants.query({
 				where: { orderId },
+				orderBy: { orderId: "asc" },
 				limit: REVOKE_PAGE_SIZE,
 				cursor,
 			});
@@ -263,12 +285,70 @@ export class EmdashEntitlementStore implements EntitlementStore {
 		});
 	}
 
-	/** The first grant matching `where`, as `{ id, data }` — `id` is its grant key. */
+	/**
+	 * An `active` grant of `sku` on every scope in `scopes`, as `{ id, data }` — `id`
+	 * is its grant key — or `undefined`.
+	 *
+	 * The query filters on the FIRST scope alone (the order when there is one) and
+	 * orders on it, and the sku, the state and a second scope are checked here (#789).
+	 * `{ sku, state, scope }` named four lone indexes, and with no statistics SQLite
+	 * and D1 break that tie for the one created last, `state`: every active grant in
+	 * the store, read for one lookup. Unsorted, they walked the host's list index
+	 * instead, which is every grant. The scope's own grants are one order's digital
+	 * lines, or one buyer's purchases.
+	 *
+	 * Each checked value matches every spelling the storage guard's `where` would have
+	 * matched (`spellingsOf`). That is not quite "as before" for a legacy row holding
+	 * ill-formed text, and the difference is in the safe direction: on SQLite and D1
+	 * the earlier SQL could never match a sku stored with a lone surrogate
+	 * (`json_extract` returns the surrogate's raw bytes, `ED A0 80`, while the bound
+	 * parameter arrives as U+FFFD, `EF BF BD`), so such a grant authorized nothing.
+	 * Compared here, on the parsed document, it authorizes what it was granted for.
+	 * On Postgres the read heals such a row to U+FFFD first, which the repaired
+	 * spelling matches, as before.
+	 *
+	 * Which matching grant comes back is not load-bearing: `check` only asks whether
+	 * one exists, and re-points a scope at whichever it is told. The scan is capped
+	 * at `maxMatchPages`; past it the answer is a {@link ScanPageLimitError}.
+	 *
+	 * The lead scope's field (`orderId`, or `buyerRefLower`) must stay declared on
+	 * `entitlements`; `sku` and `state` are no longer queried here.
+	 */
 	async #firstMatch(
-		where: WhereClause,
+		scopes: readonly Scope[],
+		sku: string,
 	): Promise<{ id: string; data: StoredEntitlementDoc } | undefined> {
-		const page = await this.#grants.query({ where, limit: 1 });
-		return page.items[0];
+		const [lead, ...rest] = scopes;
+		if (lead === undefined) return undefined;
+		const where: WhereClause = { [lead.field]: lead.key };
+		const skus = spellingsOf(sku);
+		const others = rest.map((scope) => ({ field: scope.field, keys: spellingsOf(scope.key) }));
+		let cursor: string | undefined;
+		let scanned = 0;
+		for (let pages = 0; ; pages++) {
+			if (pages >= this.#maxMatchPages) {
+				throw new ScanPageLimitError("checkEntitlement", pages, scanned, "maxMatchPages");
+			}
+			const page = await this.#grants.query({
+				where,
+				orderBy: { [lead.field]: "asc" },
+				limit: MATCH_PAGE_SIZE,
+				cursor,
+			});
+			const found = page.items.find(
+				({ data }) =>
+					data.state === "active" &&
+					skus.includes(data.sku) &&
+					others.every(({ field, keys }) => {
+						const value = data[field];
+						return value !== undefined && keys.includes(value);
+					}),
+			);
+			if (found !== undefined) return found;
+			scanned += page.items.length;
+			if (!page.hasMore || page.cursor === undefined) return undefined;
+			cursor = page.cursor;
+		}
 	}
 
 	/**
