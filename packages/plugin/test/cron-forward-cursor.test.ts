@@ -329,7 +329,6 @@ describe("order-sku-index over an instant far larger than one Free tick reads (#
 			`not finished inside ${String(LARGE_WITHIN)} Free ticks\n${trail}`,
 		).not.toBeNull();
 		expect(relapses, `ran incomplete again after finishing\n${trail}`).toEqual([]);
-		process.stderr.write(`TL ${String(ticks)}\n`);
 		expect(unreadable).toEqual([]);
 		expect(await missing(pointerIds)).toEqual([]);
 		expect(await missing([later])).toEqual([]);
