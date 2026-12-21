@@ -4401,6 +4401,180 @@ export function productCommerceStoreContract(
 				expect(res.current.sku).toBeNull();
 			});
 
+			// -- #581: a content-only save does not move a variant's edit watermark --
+			// #153 at variant grain. A CMS save re-declares every repeater row it still
+			// holds; when nothing the variant row owns changed (the save edited the
+			// description, an image, another row), the declare still APPLIES — its
+			// replay key and ordering watermark move — but `updatedAt`, the watermark an
+			// open variant edit form carries, stays put. Both sync channels write
+			// variants, so every case runs through each.
+			const VARIANT_SYNC_CHANNELS: readonly {
+				name: string;
+				declare: (
+					h: ProductCommerceStoreHarness,
+					pid: string,
+					key: string,
+					title: string | null,
+					at: string,
+					idem: string,
+				) => Promise<void>;
+			}[] = [
+				{
+					name: "upsertVariant",
+					async declare(h, pid, key, title, at, idem) {
+						await h.store.upsertVariant(
+							{ productId: productId(pid), variantKey: key, title, contentUpdatedAt: at },
+							idempotencyKey(idem),
+						);
+					},
+				},
+				{
+					name: "applyVariantSync",
+					async declare(h, pid, key, title, at, idem) {
+						await h.store.applyVariantSync({
+							productId: productId(pid),
+							contentUpdatedAt: at,
+							declares: [{ variantKey: key, title, key: idempotencyKey(idem) }],
+							orphanKey: (k) => idempotencyKey(`${idem}-orphan-${k}`),
+						});
+					},
+				},
+			];
+
+			for (const channel of VARIANT_SYNC_CHANNELS) {
+				test(`#581 (${channel.name}) a re-declare whose owned fields are unchanged does not advance the variant's updatedAt; the edit opened before it succeeds`, async () => {
+					const h = await makeStore();
+					const pid = `prod-581-same-${channel.name}`;
+					await seedEditable(h, pid);
+					await channel.declare(h, pid, "large", "Large", V_WM, "581-declare");
+					const priced = await h.store.updateVariantFields(
+						{
+							productId: productId(pid),
+							variantKey: "large",
+							sku: sku(`SKU-581-${channel.name}`),
+							price: money(cents(1100), currency("USD")),
+						},
+						idempotencyKey("581-price"),
+						(await variantOf(h, pid, "large")).updatedAt.toISOString(),
+					);
+					if (!priced.ok) throw new Error(`arrange: pricing refused (${priced.reason})`);
+					const opened = priced.variant.updatedAt.toISOString();
+					h.advanceClock(60_000);
+
+					// A content-only CMS save: the row is re-declared with the SAME title,
+					// a newer watermark and a fresh per-save key.
+					await channel.declare(
+						h,
+						pid,
+						"large",
+						"Large",
+						"2026-07-10T01:00:00.000Z",
+						"581-content-only",
+					);
+					expect((await variantOf(h, pid, "large")).updatedAt.toISOString()).toBe(opened);
+
+					// The declare still applied: its replay key and ordering watermark moved,
+					// so a redelivery of THIS save is once-only and a delayed OLDER save is
+					// still dropped (the title cache cannot be walked back).
+					const replay = await h.store.upsertVariant(
+						{
+							productId: productId(pid),
+							variantKey: "large",
+							title: "Large",
+							contentUpdatedAt: "2026-07-10T01:00:00.000Z",
+						},
+						idempotencyKey("581-content-only"),
+					);
+					expect(replay.idempotencyKey).toBe("581-content-only");
+					expect(replay.contentUpdatedAt).toBe("2026-07-10T01:00:00.000Z");
+					await channel.declare(
+						h,
+						pid,
+						"large",
+						"Old name",
+						"2026-07-10T00:30:00.000Z",
+						"581-delayed",
+					);
+					expect((await variantOf(h, pid, "large")).title).toBe("Large");
+
+					// The variant form the merchant opened before the save still saves.
+					const edit = await h.store.updateVariantFields(
+						{
+							productId: productId(pid),
+							variantKey: "large",
+							price: money(cents(1200), currency("USD")),
+						},
+						idempotencyKey("581-edit"),
+						opened,
+					);
+					expect(edit.ok).toBe(true);
+					expect((await variantOf(h, pid, "large")).price).toEqual({
+						amount: 1200,
+						currency: "USD",
+					});
+				});
+
+				// One row per field a declare can change: the title (renamed or cleared),
+				// and presence — a resurrect clears `orphanedAt` (and may revalidate the
+				// sku and price away with it, which the domain helper's own test pins
+				// field by field).
+				const VARIANT_OWNED_FIELD_CHANGES: readonly {
+					field: string;
+					/** Arrange the row the change starts FROM (after the first declare). */
+					arrange?: (h: ProductCommerceStoreHarness, pid: string) => Promise<void>;
+					title: string | null;
+				}[] = [
+					{ field: "title", title: "Extra large" },
+					{ field: "title → null", title: null },
+					{
+						field: "orphanedAt (a resurrect)",
+						async arrange(h, pid) {
+							await h.store.deactivateVariant(
+								productId(pid),
+								"large",
+								idempotencyKey("581-orphan"),
+								"2026-07-10T00:30:00.000Z",
+							);
+						},
+						title: "Large",
+					},
+				];
+				for (const row of VARIANT_OWNED_FIELD_CHANGES) {
+					test(`#581 (${channel.name}) a re-declare that changes ${row.field} advances the variant's updatedAt, and the edit opened before it is stale`, async () => {
+						const h = await makeStore();
+						const pid = `prod-581-${channel.name}-${row.field.replace(/[^a-z]+/gi, "-")}`;
+						await seedEditable(h, pid);
+						await channel.declare(h, pid, "large", "Large", V_WM, "581-declare");
+						await row.arrange?.(h, pid);
+						const opened = (await variantOf(h, pid, "large")).updatedAt;
+						h.advanceClock(60_000);
+
+						await channel.declare(
+							h,
+							pid,
+							"large",
+							row.title,
+							"2026-07-10T01:00:00.000Z",
+							"581-change",
+						);
+						const after = await variantOf(h, pid, "large");
+						expect(after.orphanedAt).toBeNull();
+						expect(after.updatedAt.getTime()).toBeGreaterThan(opened.getTime());
+
+						const edit = await h.store.updateVariantFields(
+							{
+								productId: productId(pid),
+								variantKey: "large",
+								price: money(cents(1200), currency("USD")),
+							},
+							idempotencyKey("581-edit"),
+							opened.toISOString(),
+						);
+						expect(edit).toMatchObject({ ok: false, reason: "stale" });
+					});
+				}
+			}
+
 			test("updateVariantFields refuses a silent currency switch on an already-priced variant", async () => {
 				const h = await makeStore();
 				const declared = await declare(h, "prod-vcur", "k");

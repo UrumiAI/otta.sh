@@ -994,6 +994,63 @@ describe("sync hooks — the variant repeater declares presence and the name cac
 		expect((await requireDoc(id)).title).toBe(TITLE);
 	});
 
+	// #581, the variant grain of #153. The merchant opened a size's edit form, then
+	// edited the description in the CMS. The save re-declares the size with the
+	// same name, so it changes nothing the variant row owns, and the form's
+	// `expectedUpdatedAt` must still be the size's watermark.
+	test("#581 a CONTENT-ONLY save leaves a size's updatedAt alone, so a variant form opened before it still saves", async () => {
+		const id = pid("prod-581-content");
+		await seedVariant(id, "large", "Large");
+		await giveSku(id, "large");
+		const before = await requireVariant(id, "large");
+		// Real time must pass, or an advancing write and a skipped one stamp alike.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+
+		await afterSave(productContent(id, {}, TITLE, { variants: [{ key: "large", name: "Large" }] }));
+
+		const after = await requireVariant(id, "large");
+		expect(after.updatedAt).toBe(before.updatedAt);
+		// The declare still applied: its watermark and replay key were stamped.
+		expect(after.contentUpdatedAt).toBe(WM);
+		expect(after.idempotencyKey).toBe(`products:${id}:variant:large:${WM}:1`);
+
+		const edit = await commerceStore().updateVariantFields(
+			{
+				productId: toProductId(id),
+				variantKey: "large",
+				price: { amount: cents(2499), currency: currency("USD") },
+			},
+			idempotencyKey(`edit-${id}`),
+			before.updatedAt,
+		);
+		expect(edit.ok).toBe(true);
+	});
+
+	test("#581 a save that RENAMES a size still advances its updatedAt, and the variant form opened before it is stale", async () => {
+		const id = pid("prod-581-rename");
+		await seedVariant(id, "large", "Large");
+		await giveSku(id, "large");
+		const before = await requireVariant(id, "large");
+		await new Promise((resolve) => setTimeout(resolve, 5));
+
+		await afterSave(
+			productContent(id, {}, TITLE, { variants: [{ key: "large", name: "Extra large" }] }),
+		);
+
+		const after = await requireVariant(id, "large");
+		expect(after.updatedAt > before.updatedAt).toBe(true);
+		const edit = await commerceStore().updateVariantFields(
+			{
+				productId: toProductId(id),
+				variantKey: "large",
+				price: { amount: cents(2499), currency: currency("USD") },
+			},
+			idempotencyKey(`edit-${id}`),
+			before.updatedAt,
+		);
+		expect(edit).toMatchObject({ ok: false, reason: "stale" });
+	});
+
 	test("DELETING A ROW DEACTIVATES ITS VARIANT ON THE SAME SAVE — never deletes it", async () => {
 		const id = pid("prod-drop");
 		// The commerce side currently holds three live sizes; this save declares two
