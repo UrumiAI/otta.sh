@@ -1484,12 +1484,29 @@ where its walk started, so a complete walk whose overlap would land behind a cut
 going forward instead — the same kind of residual over a slightly wider range: a row written late
 inside the span the finishing tick read (at most one tick's rows) is not re-read by a later overlap.
 The place inside an instant is found again
-by re-reading the instant's rows up to it, so each tick pays a page read per 100 rows already passed
-there: on Free a single millisecond shared by about 200 rows still clears a few a tick, by about 500
-one a tick, and from about 600 it practically stalls — reported `incomplete`, never a silent finish.
-The same stall follows if another writer removes the cursor's own row inside such a run before the
-read gets past the instant. Orders created after the run wait behind it, since the walk goes in
-`createdAt` order.
+from the host's own page cursor (#790): EmDash's paged query returns a `(createdAt, id)` cursor for
+each page, which it seeks by value in SQL — so it holds after that row is deleted, and compares ids
+by the database's collation, the one its `orderBy` sorts by — and the leg stores, under its own key
+beside the forward cursor (`<leg>:page`, with the forward cursor it was stored for), the cursor the
+place's page was read with. Resuming costs that one page read however deep in the instant the place
+lies; the stored cursor's row is never after the place, so nothing unhandled is stepped over. One
+stored for an earlier place (its write was skipped since, or an older release moved the forward cursor)
+is only used to find the place — every row before the place is behind the cursor anyway — and when it
+does not find it, the place is found from the instant's first row. That write is the leg's last and
+optional: made only while the tick still has a call for it, never refused at the ceiling (a refusal
+reported the leg stopped at the query ceiling; orders of three skus, which spend a leg's whole
+allowance, hit it every few ticks). The forward cursor keeps its form, so a release before #651 and #787's own read it exactly as before. Both legs also read no
+more pages than they can walk that tick; before, a run of a few hundred rows at one millisecond took
+the leg's calls in page reads alone. If another writer removes the place's own row, one read tells
+whether it is gone, and the rows from where the read started are judged again (a guarded no-op): at
+most a page from a page cursor stored for the cursor as it stands, but from the instant's first row
+when there is none — the first run after an upgrade, or after its write was skipped or lost — so in a run of 1500 rows with the place at 1200
+those 1200 are re-walked, at Free's pace (about 1.5 a tick there); a place that lies beyond what one tick reads is searched for a page per tick, reported
+`incomplete`, never a silent finish. Measured on Free with the other legs competing: 480 rows at one
+millisecond finish in 107 ticks, 560 in 134, 640 in 171 and 1000 in 518 (before: 480 in about 300,
+the others not within 400), about four rows a run however deep the place; an order created after the run is indexed at the leg's
+next run once the walk is through. The walk still goes in `createdAt` order, so such an order waits
+for the run ahead of it.
 A store that
 abandons more checkouts than that per minute outgrows Workers Free. On Paid the operator must choose
 the Paid preset; one who leaves the default drains at the Free pace, and one who picks Paid on Free
