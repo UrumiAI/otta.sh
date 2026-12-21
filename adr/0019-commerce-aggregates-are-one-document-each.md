@@ -1499,8 +1499,8 @@ allowance, hit it every few ticks). The forward cursor keeps its form, so a rele
 more pages than they can walk that tick; before, a run of a few hundred rows at one millisecond took
 the leg's calls in page reads alone. If another writer removes the place's own row, one read tells
 whether it is gone, and the rows from where the read started are judged again (a guarded no-op): at
-most a page from a stored page cursor, but from the instant's first row when none is stored — the first
-run after an upgrade, or after its kv write was lost — so in a run of 1500 rows with the place at 1200
+most a page from a page cursor stored for the cursor as it stands, but from the instant's first row
+when there is none — the first run after an upgrade, or after its write was skipped or lost — so in a run of 1500 rows with the place at 1200
 those 1200 are re-walked, at Free's pace (about 1.5 a tick there); a place that lies beyond what one tick reads is searched for a page per tick, reported
 `incomplete`, never a silent finish. Measured on Free with the other legs competing: 480 rows at one
 millisecond finish in 107 ticks, 560 in 134, 640 in 171 and 1000 in 518 (before: 480 in about 300,
