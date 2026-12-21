@@ -3237,9 +3237,14 @@ async function scanWindow<T>(
 			result = await read(cursor);
 		} catch (err) {
 			// A stored page cursor the host no longer accepts (its format changed under an
-			// upgrade) costs the read from the window's start, never the leg.
+			// upgrade) costs the read from the window's start, never the leg. The error
+			// may as well be a transient storage failure, so it is logged as either; the
+			// read without the cursor then fails too, and that error reaches the leg.
 			if (page > 0 || cursor === undefined || isSweepQueryCeilingError(err)) throw err;
-			console.warn("[otta] cron sweep: stored page cursor refused, reading from the start:", err);
+			console.warn(
+				"[otta] cron sweep: read from the stored page cursor failed; reading from the window's start:",
+				err,
+			);
 			cursor = undefined;
 			if (!gate()) return { items, reachedEnd: false, outOfTime: true, pageOf };
 			result = await read(cursor);
@@ -3399,16 +3404,29 @@ function aheadOfCursor<T extends { createdAt?: string }>(
  * — and a read from the cursor the place's page was read with finds the place in
  * that one page, however deep in the instant it lies.
  *
- * `page` is only ever a cursor whose row is AT OR BEFORE the place, so reading from
- * it can never step over a row the walk did not handle. `base` is the forward
- * cursor it was stored for: one that no longer matches — a release that reads only
- * the forward cursor moved it — is ignored, and the place is found the slow way.
- * The forward cursor itself is unchanged in form, so every older release reads what
- * this one stores exactly as before.
+ * `page` is a cursor whose row was AT OR BEFORE the place `base` when it was stored.
+ * While the forward cursor is still `base`, it is read from as is. Once the cursor
+ * has moved on without it (the write was skipped, below, or a release that reads
+ * only the forward cursor moved it), it is used only to FIND the place: every row
+ * before the place is behind the cursor by definition, so a read from any page
+ * cursor that finds the place steps over nothing the walk did not handle. One that
+ * does not find it may lie past the place (the cursor moved back), so the place is
+ * then found the slow way, from the instant's first row. One for another instant is
+ * ignored. The forward cursor itself is unchanged in form, so every older release
+ * reads what this one stores exactly as before.
+ *
+ * The write is the leg's last and optional: made only while the tick still has a
+ * call for it, never refused at the ceiling (#794 review — a leg that spent its
+ * allowance on orders of three skus had it refused, and the refusal reported the
+ * leg stopped at the query ceiling, incomplete). Skipped, the next run reads from
+ * the page cursor stored before: it still finds the place unless the walk has since
+ * moved more than a page past it, and then the place is found the slow way, once.
  */
 interface StoredPage {
 	readonly base: string;
 	readonly page: string;
+	/** Stored for the forward cursor as it stands now. */
+	readonly exact: boolean;
 }
 
 const PAGE_CURSOR_SUFFIX = ":page";
@@ -3422,8 +3440,10 @@ async function readStoredPage(
 	if (stored === null) return null;
 	try {
 		const { base, page } = JSON.parse(stored) as { base?: unknown; page?: unknown };
-		if (base !== raw || typeof page !== "string" || page === "") return null;
-		return { base, page };
+		if (typeof base !== "string" || typeof page !== "string" || page === "") return null;
+		// Only for a place in the same instant as the cursor's.
+		if (parseForwardCursor(base)?.at !== parseForwardCursor(raw)?.at) return null;
+		return { base, page, exact: base === raw };
 	} catch {
 		return null;
 	}
@@ -3440,7 +3460,12 @@ async function readStoredPage(
  * on a read per page each tick instead of standing still. The row is gone (another
  * writer took it out of the query): the rows read are judged again from where the
  * read started; re-judging is a guarded no-op, and that start is one page behind
- * the place when a page cursor was stored.
+ * the place when a page cursor was stored — but the instant's first row when none
+ * was (the first run after an upgrade, or after a lost kv write).
+ *
+ * When the row IS found, `search` is the page it was found in: should the walk not
+ * get past it this tick (it was the last row the read could take), the next tick
+ * starts there instead of repeating the same reads to the same place.
  */
 async function readForwardWindow<T extends { createdAt?: string }>(
 	collection: ReturnType<typeof collectionOf<T>>,
@@ -3453,26 +3478,42 @@ async function readForwardWindow<T extends { createdAt?: string }>(
 	budget: LegBudget,
 ): Promise<{ window: ScannedWindow<T>; search?: string }> {
 	const unit = LEG_QUERY_COSTS[leg].unit;
-	/** Whether `items` hold the place's own row. */
+	/** The place's own row among `items`, if there. */
+	const placeIn = (items: readonly { id: string; data: T }[]) =>
+		cursor === null
+			? undefined
+			: items.find((item) => item.id === cursor.id && item.data.createdAt === cursor.at);
 	const holds = (items: readonly { id: string; data: T }[]): boolean =>
-		cursor !== null &&
-		items.some((item) => item.id === cursor.id && item.data.createdAt === cursor.at);
-	const scanned = await scanWindow<T>(collection, query, options, budget, {
-		...(page === null ? {} : { from: page.page }),
-		enough: (items) => {
-			const ahead = aheadOfCursor({ items, reachedEnd: false, outOfTime: false }, cursor);
-			if (ahead.items.length > 0 || cursor === null || cursor.id === null || holds(items)) {
-				return ahead.items.length * unit >= budget.remainingQueries();
-			}
-			// The place not reached yet. From a stored page it lies in the first page
-			// read, so a first page without it means it moved; otherwise read on while a
-			// call is left to tell which (below).
-			return page !== null || budget.remainingQueries() <= 2;
-		},
-	});
+		placeIn(items) !== undefined;
+	const scan = (from: StoredPage | null) =>
+		scanWindow<T>(collection, query, options, budget, {
+			...(from === null ? {} : { from: from.page }),
+			enough: (items) => {
+				const ahead = aheadOfCursor({ items, reachedEnd: false, outOfTime: false }, cursor);
+				if (ahead.items.length > 0 || cursor === null || cursor.id === null || holds(items)) {
+					return ahead.items.length * unit >= budget.remainingQueries();
+				}
+				// The place not reached yet. From a stored page it lies in the first page
+				// read, so a first page without it means it moved; otherwise read on while
+				// a call is left to tell which (below).
+				return from !== null || budget.remainingQueries() <= 2;
+			},
+		});
+	let scanned = await scan(page);
+	// A page cursor stored for an earlier place that does not find this one may lie
+	// past it: found the slow way instead.
+	if (page !== null && !page.exact && cursor?.id != null && !holds(scanned.items)) {
+		scanned = await scan(null);
+	}
 	const window = aheadOfCursor(scanned, cursor);
 	if (cursor === null || cursor.id === null || window === scanned) return { window };
-	if (holds(scanned.items)) return { window };
+	const place = placeIn(scanned.items);
+	if (place !== undefined) {
+		// Found. If no row after it gets walked this tick (it was the last row the read
+		// could take), the page it was found in is still where the next read starts.
+		const found = scanned.pageOf?.get(place);
+		return { window, ...(found === undefined ? {} : { search: found }) };
+	}
 	if (scanned.items.length === 0 || !budget.gate()()) return { window };
 	// Not found, and only the instant read: is the row still in the query?
 	const doc = await collection.get(cursor.id);
@@ -3482,9 +3523,10 @@ async function readForwardWindow<T extends { createdAt?: string }>(
 
 /**
  * Store the host page cursor for where a forward leg's cursor now stands (see
- * {@link StoredPage}): the page its row was read with, or `search` when the walk is
- * still looking for it. Nothing when there is none — a place in the first page of
- * a read started without one is found by that one read anyway.
+ * {@link StoredPage}): the page its row was read with; or, when the cursor did not
+ * move, `search` — the page the place was found in, or where the search for it goes
+ * on. Nothing when there is none — a place in the first page of a read started
+ * without one is found by that one read anyway.
  */
 async function writeStoredPage<T>(
 	cursors: SweepCursorStore,
@@ -3495,20 +3537,22 @@ async function writeStoredPage<T>(
 	handled: readonly { id: string; data: T & { createdAt?: string } }[],
 	window: ScannedWindow<T>,
 	search: string | undefined,
+	budget: LegBudget,
 ): Promise<void> {
-	if (next === null || next.id === null) {
-		if (search === undefined || raw === null) return;
-		if (stored?.page === search) return;
-		await cursors.write(
-			`${name}${PAGE_CURSOR_SUFFIX}`,
-			JSON.stringify({ base: raw, page: search }),
-		);
-		return;
-	}
-	const base = serializeForwardCursor(next);
-	const row = handled.findLast((item) => item.id === next.id && item.data.createdAt === next.at);
-	const page = row === undefined ? undefined : window.pageOf?.get(row);
+	if (next !== null && next.id === null) return;
+	const base = next === null ? raw : serializeForwardCursor(next);
+	if (base === null) return;
+	const row =
+		next === null
+			? undefined
+			: handled.findLast((item) => item.id === next.id && item.data.createdAt === next.at);
+	let page = row === undefined ? undefined : window.pageOf?.get(row);
+	// The cursor did not move: where the place was found, or where the search for it
+	// goes on.
+	if (page === undefined && base === raw) page = search;
 	if (page === undefined || (stored?.base === base && stored.page === page)) return;
+	// Optional: skipped, never refused at the ceiling (see `StoredPage`).
+	if (budget.tickHeadroom() < 1) return;
 	await cursors.write(`${name}${PAGE_CURSOR_SUFFIX}`, JSON.stringify({ base, page }));
 }
 
@@ -3756,6 +3800,7 @@ async function healOrderSkuIndex(
 		walked.handled,
 		window,
 		search,
+		budget,
 	);
 	return legResult(written, incomplete, anomalies);
 }
@@ -5011,7 +5056,17 @@ async function releaseOrphanedRedemptions(
 		await cursors.write(COUPON_CURSOR, serializeForwardCursor(next));
 	}
 	// Only at a claim the query still returns, as above: the page it was read with.
-	await writeStoredPage(cursors, COUPON_CURSOR, stored, raw, next, walked.handled, window, search);
+	await writeStoredPage(
+		cursors,
+		COUPON_CURSOR,
+		stored,
+		raw,
+		next,
+		walked.handled,
+		window,
+		search,
+		budget,
+	);
 	return legResult(released, incomplete);
 }
 

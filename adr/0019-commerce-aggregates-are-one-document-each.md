@@ -1489,13 +1489,19 @@ each page, which it seeks by value in SQL — so it holds after that row is dele
 by the database's collation, the one its `orderBy` sorts by — and the leg stores, under its own key
 beside the forward cursor (`<leg>:page`, with the forward cursor it was stored for), the cursor the
 place's page was read with. Resuming costs that one page read however deep in the instant the place
-lies; the stored cursor's row is never after the place, so nothing unhandled is stepped over, and one
-stored for another forward cursor (an older release moved it) is ignored. The forward cursor keeps
-its form, so a release before #651 and #787's own read it exactly as before. Both legs also read no
+lies; the stored cursor's row is never after the place, so nothing unhandled is stepped over. One
+stored for an earlier place (its write was skipped since, or an older release moved the forward cursor)
+is only used to find the place — every row before the place is behind the cursor anyway — and when it
+does not find it, the place is found from the instant's first row. That write is the leg's last and
+optional: made only while the tick still has a call for it, never refused at the ceiling (a refusal
+reported the leg stopped at the query ceiling; orders of three skus, which spend a leg's whole
+allowance, hit it every few ticks). The forward cursor keeps its form, so a release before #651 and #787's own read it exactly as before. Both legs also read no
 more pages than they can walk that tick; before, a run of a few hundred rows at one millisecond took
 the leg's calls in page reads alone. If another writer removes the place's own row, one read tells
-whether it is gone, and the rows from the stored page on are judged again (a guarded no-op, at most a
-page); a place that lies beyond what one tick reads is searched for a page per tick, reported
+whether it is gone, and the rows from where the read started are judged again (a guarded no-op): at
+most a page from a stored page cursor, but from the instant's first row when none is stored — the first
+run after an upgrade, or after its kv write was lost — so in a run of 1500 rows with the place at 1200
+those 1200 are re-walked, at Free's pace (about 1.5 a tick there); a place that lies beyond what one tick reads is searched for a page per tick, reported
 `incomplete`, never a silent finish. Measured on Free with the other legs competing: 480 rows at one
 millisecond finish in 107 ticks, 560 in 134, 640 in 171 and 1000 in 518 (before: 480 in about 300,
 the others not within 400), about four rows a run however deep the place; an order created after the run is indexed at the leg's

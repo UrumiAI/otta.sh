@@ -639,7 +639,7 @@ describe("a backlog in every leg, on the Workers Free preset", () => {
 	});
 
 	test("coupon-orphans runs ahead of reporting-heal (#628)", () => {
-		// The coupon leg's start cost is fixed (entry 2 + unit 10) while the heal
+		// The coupon leg's start cost is fixed (entry 3 + unit 10) while the heal
 		// sizes itself to whatever calls are left, so the other order lets the heal
 		// defer the coupon leg on every Free tick it has work.
 		expect(LEG_PRIORITY.indexOf("coupon-orphans")).toBeLessThan(

@@ -16,6 +16,7 @@
 import {
 	collectionOf,
 	ORDER_SKU_INDEX_COLLECTION,
+	ORDERS_COLLECTION,
 	orderSkuIndexId,
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
@@ -61,9 +62,25 @@ describe.skipIf(!PG)("order-sku-index over a one-millisecond run, on Postgres (#
 		await db?.close();
 	});
 
-	test("every order of the run is indexed, resuming from stored page cursors", async () => {
+	test("every order of the run is indexed, resuming from stored page cursors", async (context) => {
 		const pointerIds: string[] = [];
 		for (let i = 0; i < RUN; i++) {
+			if (i === PREFIXES.length) {
+				// The point of the case: the database orders these ids differently from
+				// JavaScript. Under a bytewise collation (C, or musl's) it would pass without
+				// testing that; CI's `postgres:16` image runs en_US.utf8, which does differ.
+				const first = await collectionOf<{ createdAt: string }>(storage, ORDERS_COLLECTION).query({
+					where: { createdAt: AT.toISOString() },
+					orderBy: { createdAt: "asc" },
+					limit: 100,
+				});
+				const inDb = first.items.map((item) => item.id);
+				if (inDb.join() === inDb.toSorted().join()) {
+					context.skip(
+						`this database orders ${inDb.join(", ")} as JavaScript does (a bytewise collation): it cannot show collation safety — run it against a linguistic one (e.g. en_US.utf8, or ICU en-US)`,
+					);
+				}
+			}
 			const tag = `${PREFIXES[i % PREFIXES.length]!}${String(i).padStart(3, "0")}`;
 			const placed = await placeOrder(storage, tag, new Date(NOW.getTime() + DAY_MS), AT);
 			const pointerId = orderSkuIndexId(placed.sku.toLowerCase(), placed.id);
