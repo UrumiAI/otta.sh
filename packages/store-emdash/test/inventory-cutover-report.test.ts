@@ -82,10 +82,13 @@ async function snapshot() {
 	return path;
 }
 
+/** Soon after the fixtures' clock, so that their deadlines are not long past. */
+const CHECKED_AT = ["--now", "2026-07-10T02:00:00.000Z"];
+
 function report(path: string, status: number, ...args: string[]) {
 	const bytes = readFileSync(path);
 	const files = readdirSync(directory);
-	const result = spawnSync("python3", [script, path, ...args], {
+	const result = spawnSync("python3", [script, path, ...CHECKED_AT, ...args], {
 		encoding: "utf8",
 		timeout: 5_000,
 	});
@@ -347,6 +350,28 @@ async function sweepRepeatedly(h: CartHarness) {
 		await expireHolds(h.deps);
 	}
 }
+
+test("names a hold whose deadline is long past, which no sweep is finding", async () => {
+	const h = makeCartHarness(db.storage);
+	await h.seedStock("A", 10);
+	// Its deadline was stamped, but the cart has no line or open add that leads to it.
+	await reserve(h.inventory, "A", "forgotten");
+	const path = await snapshot();
+	// A closed store sweeps nothing, so a deadline that has just passed is ordinary.
+	expect(report(path, 0, "--now", "2026-07-11T00:15:00.000Z").counts).toEqual({});
+	expect(report(path, 1, "--now", "2026-07-11T00:15:01.000Z")).toMatchObject({
+		counts: { hold_long_expired: 1 },
+		examples: [{ code: "hold_long_expired", id: "A", qty: 2 }],
+	});
+	await sweepRepeatedly(h);
+	await expect(h.onHand("A")).resolves.toBe(8);
+
+	const doc = await h.inventoryDocs.get("A");
+	const hold = doc?.holds.forgotten;
+	if (!doc || !hold) throw new Error("missing fixture hold");
+	await h.inventoryDocs.put("A", { ...doc, holds: { forgotten: { ...hold, expiresAt: "soon" } } });
+	expect(report(await snapshot(), 1).counts).toEqual({ invalid_hold_deadline: 1 });
+});
 
 test("keeps naming an add that expired before it took stock, and says it holds none", async () => {
 	const h = makeCartHarness(db.storage);

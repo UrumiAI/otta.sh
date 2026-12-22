@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -21,6 +22,8 @@ MOVEMENT_RING = 256
 TRANSFER_RING = 256
 SETTLED = ("committed", "released")
 MAX_ROW_BYTES = 1024 * 1024
+# Expiry runs every few minutes. A cart hold this far past its deadline is not one it finds.
+LONG_EXPIRED = timedelta(hours=24)
 
 
 def text(value):
@@ -340,7 +343,7 @@ def inspect_inventory(inventory, movements, out):
     return holds, markers, totals, stamps, rings, receipt_targets, uncertain_receipts
 
 
-def inspect_reservations(reserves, indices, inventory, holds, markers, out):
+def inspect_reservations(reserves, indices, inventory, holds, markers, now, out):
     for rid, (sku, state) in markers.items():
         out.check_time()
         index = indices.get(rid, {})
@@ -366,13 +369,23 @@ def inspect_reservations(reserves, indices, inventory, holds, markers, out):
         elif "terminalState" in index:
             out.add("terminal_hold_residue", INVENTORY, sku, reservation=rid, qty=hold["qty"],
                     state=index["terminalState"])
-        elif (
-            hold["state"] == "held" and hold["expiresAt"] is None
+        elif not (
+            hold["state"] == "held"
             and reserve.get("state") == "terminal" and reserve["result"]["ok"]
         ):
+            continue
+        elif hold["expiresAt"] is None:
             # The add never reached its cart line. If its cart has given up on it too,
             # which this report cannot see, nothing but the same request returns it.
             out.add("hold_without_deadline", INVENTORY, sku, reservation=rid, qty=hold["qty"])
+        else:
+            try:
+                long_expired = now - instant(hold["expiresAt"]) > LONG_EXPIRED
+            except ValueError:
+                out.add("invalid_hold_deadline", INVENTORY, sku, reservation=rid)
+                continue
+            if long_expired:
+                out.add("hold_long_expired", INVENTORY, sku, reservation=rid, qty=hold["qty"])
 
     for key, reserve in reserves.items():
         out.check_time()
@@ -601,7 +614,7 @@ def transfer_phase(
     return "rename_pending_credit" if stamp else "rename_unstamped"
 
 
-def inspect(rows, out):
+def inspect(rows, now, out):
     reserves = checked_rows(rows, KEYS, out, lambda _id, row: valid_reserve(row), "invalid_reserve_key")
     indices = checked_rows(rows, INDEX, out, lambda _id, row: valid_index(row), "invalid_reservation_index")
     owners = checked_rows(rows, OWNERS, out, valid_owner, "invalid_sku_owner")
@@ -621,12 +634,19 @@ def inspect(rows, out):
     holds, markers, totals, stamps, rings, receipts, uncertain_receipts = inspect_inventory(
         inventory, claims, out
     )
-    inspect_reservations(reserves, indices, inventory, holds, markers, out)
+    inspect_reservations(reserves, indices, inventory, holds, markers, now, out)
     inspect_movements(claims, indices, inventory, holds, rings, out)
     inspect_catalog(
         products, owners, inventory, holds, stamps, totals, receipts, uncertain_receipts, ledger, out
     )
     out.check_time()
+
+
+def instant(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("a time needs its zone")
+    return parsed
 
 
 def positive(value):
@@ -644,13 +664,15 @@ def main():
     parser.add_argument("--max-bytes", type=positive, default=64 * 1024 * 1024)
     parser.add_argument("--seconds", type=positive, default=30, help="inspection time limit")
     parser.add_argument("--examples", type=positive, default=100)
+    parser.add_argument("--now", type=instant, default=datetime.now(timezone.utc),
+                        help="when the snapshot was taken, if not just now (ISO 8601)")
     args = parser.parse_args()
     findings = Findings(args.examples, args.seconds)
     try:
         counts, rows = read_snapshot(
             args.snapshot, args.plugin_id, args.max_rows, args.max_bytes, findings
         )
-        inspect(rows, findings)
+        inspect(rows, args.now, findings)
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(json.dumps({"status": "inconclusive", "error": str(exc)}))
         return 2
