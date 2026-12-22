@@ -126,11 +126,13 @@ export function parseCouponInstant(text: string): number | null {
 	if (!ZONED_ISO_INSTANT.test(text)) return null;
 	// `Date.parse` ROLLS an impossible day over (`2026-02-30` → 2 March) instead
 	// of refusing it, so the calendar date is checked on its own first.
-	const [y, m, d] = text.slice(0, 10).split("-").map(Number) as [number, number, number];
-	const day = new Date(Date.UTC(y, m - 1, d));
-	if (day.getUTCFullYear() !== y || day.getUTCMonth() !== m - 1 || day.getUTCDate() !== d) {
-		return null;
-	}
-	const ms = Date.parse(text);
-	return Number.isNaN(ms) ? null : ms;
+	// Parse the ISO day directly. Date.UTC(y, ...) treats 0000–0099 as 1900–1999.
+	const date = text.slice(0, 10);
+	const day = new Date(date);
+	if (Number.isNaN(day.getTime()) || !day.toISOString().startsWith(date)) return null;
+	// The admin stores toISOString(). An offset crossing either four-digit
+	// year limit would produce an expanded year that checkout cannot read.
+	const instant = new Date(text);
+	const year = instant.getUTCFullYear();
+	return year >= 0 && year <= 9999 ? instant.getTime() : null;
 }

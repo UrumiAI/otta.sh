@@ -1,7 +1,8 @@
+import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import type { CouponRecord } from "../../src/ports/coupon-store.js";
-import { validateCoupon } from "../../src/pricing/validate-coupon.js";
+import { parseCouponInstant, validateCoupon } from "../../src/pricing/validate-coupon.js";
 
 const USD = currency("USD");
 
@@ -28,6 +29,55 @@ function record(window: { startsAt?: string | null; expiresAt?: string | null })
  *  (`"…12:00:00Z"` sorts after `"…12:00:00.500Z"`, because 'Z' > '.'). */
 const NOW = "2026-10-02T12:00:00.500Z";
 const ctx = { now: NOW, subtotalCents: cents(5000), currency: USD };
+
+// 31d170c7. The rules client stores toISOString() and checkout reads it back.
+test("coupon bounds round-trip through canonical UTC, including the first century", () => {
+	const first = new Date("0000-01-01T00:00:00.000Z");
+	const last = new Date("9999-12-31T23:59:59.999Z");
+	fc.assert(
+		fc.property(fc.date({ min: first, max: last, noInvalidDate: true }), (day) => {
+			const text = day.toISOString();
+			expect(parseCouponInstant(text)).toBe(day.getTime());
+			expect(validateCoupon(record({ startsAt: text }), { ...ctx, now: text }).ok).toBe(true);
+			expect(validateCoupon(record({ expiresAt: text }), { ...ctx, now: text }).ok).toBe(false);
+		}),
+		{ examples: [[first], [new Date("0096-02-29T23:59:59Z")], [last]] },
+	);
+	// Offsets must not produce an expanded year that this same parser cannot read.
+	expect(parseCouponInstant("0000-01-01T00:00+01:00")).toBeNull();
+	expect(parseCouponInstant("9999-12-31T23:59-01:00")).toBeNull();
+});
+
+test("a held redemption bypasses exhaustion alone, preserving the order of refusals (#627)", () => {
+	fc.assert(
+		fc.property(
+			fc.boolean(),
+			fc.boolean(),
+			fc.integer({ min: 0, max: 10_000 }),
+			fc.boolean(),
+			(expired, wrongCurrency, minimum, held) => {
+				const coupon = {
+					...record({ expiresAt: expired ? NOW : null }),
+					currency: wrongCurrency ? currency("JPY") : USD,
+					minSubtotalCents: cents(minimum),
+					maxUses: 1,
+					usesCount: 1,
+				};
+				const result = validateCoupon(coupon, { ...ctx, useHeldByThisCheckout: held });
+				const expected = expired
+					? "COUPON_NOT_ACTIVE"
+					: wrongCurrency
+						? "COUPON_CURRENCY_MISMATCH"
+						: minimum > ctx.subtotalCents
+							? "COUPON_MIN_SUBTOTAL"
+							: held
+								? "ok"
+								: "COUPON_EXHAUSTED";
+				expect(result.ok ? "ok" : result.reason).toBe(expected);
+			},
+		),
+	);
+});
 
 describe("validateCoupon — the window is compared as INSTANTS", () => {
 	test("a start stored without milliseconds, 500 ms in the past, has started", () => {
