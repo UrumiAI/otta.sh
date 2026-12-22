@@ -133,6 +133,10 @@ The models assume atomic writes to one document and revisions that are never reu
 out records and writers from older versions, and whether an interrupted operation is ever
 retried. Each expected counterexample shows what goes wrong without one rule.
 
+Contradictory assumptions would prove anything, so each proof first checks that its assumptions can
+all hold at once, and fails if they can't or if the solver can't tell. This does not show that the
+modeled steps, or the code, ever reach such a state.
+
 ## 5. The plugin is sandbox-clean, and we prove it
 
 The plugin ships to other merchants' sites, so it must run under the sandbox with no

@@ -29,6 +29,16 @@ print("Checking models, not the TypeScript. [PROPOSED] marks behavior that is no
 
 
 def prove(name, assumptions, conclusion):
+    # Contradictory assumptions would prove any conclusion, so find values that satisfy
+    # them first. Those values need not be a state the modeled steps can reach.
+    premises = Solver()
+    premises.set(timeout=10000)
+    premises.add(assumptions)
+    result = premises.check()
+    if result != sat:
+        detail = "they contradict each other" if result == unsat else premises.reason_unknown()
+        raise AssertionError(f"{name}: assumptions are {result}, {detail}")
+
     solver = Solver()
     solver.add(assumptions, Not(conclusion))
     solver.set(timeout=10000)
