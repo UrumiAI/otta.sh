@@ -1779,3 +1779,34 @@ is complete only once none is running. A lost save also loses that run's count, 
 be passed by one run's work, and while no save succeeds no cap is guaranteed. A bookmark that can
 never be read keeps its leg failing, or the maintenance legs waiting, until it can be; that is loud,
 where the old rule was silent. DEPLOYMENT.md §5 lists what each kind of outage does.
+
+## Amendment 2026-12-22 — cart expiry resumes, and an unindexed add stays outstanding
+
+**An add with no reservation index is not dead.** The 2026-10-02 listing took a claim whose
+reservation it could not find for one that is no longer live, and removed it from `holdExpiresAt`.
+But the index is written before the stock debit, so that add may only have stopped early. A retry
+that then debited the stock and died before its cart line left units no sweep would find. Such a
+claim now keeps its deadline, on active and checked-out carts.
+
+**So the listing has to resume.** Claims like that can stay due for good, and on Free a cart with a
+few dozen of them used the listing's whole allowance on every tick, ahead of every hold behind them.
+The cron's listing saves its place in the cadence state (`cartExpiryPosition`) and continues there on
+the next tick, wrapping at the end. It steps past an entry that fails. A place that has not been
+saved again for five minutes is dropped, because saves are failing and it can no longer move.
+
+**What expiry can never act on is marked `expiryIgnored`**, on the line or the claim, instead of
+being recomputed out of the deadline for the whole cart at once. That replaces the healing and the
+checked-out narrowing of the 2026-10-02 amendments, covers the adopted hold those left as a residual,
+and does the retirement of a refused claim that the "Follow-up, not done here" note asked for.
+
+**Three maintenance scans get a turn.** `product-reconcile`, `product-orphans` or `prune-carts`, the
+one passed over longest, runs ahead of `expire-holds` at most every fourth minute, once it has waited
+`STARVING_TICKS` and the urgent legs are drained. `expire-holds` is now admitted on 5 entry calls and
+17 for a flip: the 14 of an ordinary one, two to archive another hold's decision on the SKU and one to
+finish an interrupted reserve. The per-tick bites are still sized from the ordinary flip.
+
+**Accepted costs.** An add that never resumes is read on every lap and its cart is never pruned.
+While it is there the cadence state is saved every minute, about 950 more rows a day than an idle
+store. With the bookmarks unreadable there is no place to resume from, so holds behind a long run of
+such adds wait for them to come back. No migration: both fields are optional, and an older release
+ignores them.

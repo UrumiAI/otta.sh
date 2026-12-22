@@ -38,20 +38,30 @@ import {
 	type EmailSender,
 	type SendEmailInput,
 } from "@urumi.ai/otta-domain";
-import { FixedClock } from "@urumi.ai/otta-domain/testing";
+import { CountingIdGen, FixedClock } from "@urumi.ai/otta-domain/testing";
 import {
+	CARTS_COLLECTION,
 	collectionOf,
 	EmdashCartStore,
 	EmdashInventoryStore,
 	EmdashOrderStore,
+	EmdashProductCommerceStore,
+	INVENTORY_COLLECTION,
 	ORDERS_COLLECTION,
+	PRODUCT_COMMERCE_COLLECTION,
+	RESERVATION_INDEX_COLLECTION,
+	RESERVATION_KEYS_COLLECTION,
 	systemClock,
 	uuidIdGen,
+	type CartDoc,
+	type InventoryDoc,
 	type OrderDoc,
+	type ProductCommerceDoc,
+	type ReservationIndexDoc,
+	type ReservationKeyDoc,
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
 import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
-import { PRODUCT_COMMERCE_COLLECTION } from "@urumi.ai/otta-store-emdash";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
 	ACTIVATE_SCHEDULE_BUDGET_MS,
@@ -88,7 +98,8 @@ import {
 import { CRITICAL_LEGS, minimumQueryBudget } from "../src/cron/sweeps.js";
 import plugin from "../src/plugin.js";
 import type { PluginContext } from "../src/types.js";
-import { fakeCms, memoryKv } from "./cron-sweep-fixtures.js";
+import { fakeCms, memoryKv, seededRandom } from "./cron-sweep-fixtures.js";
+import { bookmarkRow, optionsKv } from "./helpers/options-kv.js";
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 
 const MINUTE_MS = 60_000;
@@ -549,6 +560,710 @@ describe("the query budget is an operational setting (Background work per minute
 		}
 	}, 120_000);
 });
+
+function down(): never {
+	throw new Error("D1_ERROR: network connection lost");
+}
+
+/** How a tick's conditional bookmark calls fail. `lost`: another tick saves first. */
+type Fault = "read" | "save" | "commit then throw" | "lost";
+function breakBookmarks(
+	h: { readonly bookmarks: ReturnType<typeof optionsKv> },
+	fault: Fault | "all" | null,
+) {
+	h.bookmarks.before = async (method, key) => {
+		if (method === "getVersioned" && (fault === "read" || fault === "all")) down();
+		if (method !== "compareAndSet") return;
+		if (fault === "save" || fault === "all") down();
+		if (fault === "lost") await h.bookmarks.set(key, (await h.bookmarks.get(key)) ?? "");
+	};
+	h.bookmarks.after = (method) => {
+		if (method === "compareAndSet" && fault === "commit then throw") down();
+	};
+}
+
+/** `OTTA_CRON_TRACE=1` prints each tick's queries, releases and maintenance units. */
+function report(run: string, trace: unknown, effects: unknown) {
+	if (process.env.OTTA_CRON_TRACE === "1")
+		process.stdout.write(JSON.stringify({ run, effects, trace }) + "\n");
+}
+
+describe("multi-line cart expiry on the default Workers Free budget", () => {
+	async function fixture(
+		kv: "healthy" | "throws" | "stale" | number = "healthy",
+		wrap?: (storage: StorageAccess) => StorageAccess,
+		queries = DEFAULT_BACKGROUND_WORK,
+	) {
+		const db = await makeSqliteStorage(commerceStorageLayout());
+		const now = new Date();
+		const clock = new FixedClock(new Date(now.getTime() - HOUR_MS));
+		const expired = new Date(now.getTime() - 30 * MINUTE_MS).toISOString();
+		const inventory = new EmdashInventoryStore({ storage: db.storage, idGen: uuidIdGen, clock });
+		const carts = new EmdashCartStore({
+			storage: db.storage,
+			inventory,
+			idGen: new CountingIdGen("expiry-cart"),
+			clock,
+		});
+		const cartId = await carts.create(currency("USD"));
+		const counter = { calls: 0 };
+		const cms = fakeCms();
+		// The bookmarks: the host's conditional calls over real `options` rows. The
+		// schedule below fails only the ordinary `get` and `set`.
+		const bookmarks = optionsKv(db.db);
+		const cursorKvCalls: string[] = [];
+		const kvValues = new Map<string, unknown>([
+			["cron:sweep:cursor:state", JSON.stringify({ cartExpiryPosition: { cartId: "stale" } })],
+			...(queries === DEFAULT_BACKGROUND_WORK ? [] : [[BACKGROUND_WORK_KEY, queries] as const]),
+		]);
+		const random = typeof kv === "number" ? seededRandom(kv) : undefined;
+		const freshContext = () => {
+			const ctx = context(countingStorage(wrap?.(db.storage) ?? db.storage, counter));
+			const mode =
+				random === undefined
+					? kv
+					: (["healthy", "throws", "stale"] as const)[Math.floor(random() * 3)];
+			return {
+				...ctx,
+				content: cms.access(() => counter.calls++),
+				kv: {
+					...ctx.kv,
+					async get<T>(key: string): Promise<T | null> {
+						counter.calls++;
+						if (key.startsWith("cron:sweep:cursor:")) cursorKvCalls.push(key);
+						if (mode === "throws") throw new Error("KV read unavailable");
+						return (kvValues.get(key) as T | undefined) ?? null;
+					},
+					async set(key: string, value: unknown) {
+						counter.calls++;
+						if (key.startsWith("cron:sweep:cursor:")) cursorKvCalls.push(key);
+						if (mode === "throws") throw new Error("KV write unavailable");
+						if (mode === "healthy") kvValues.set(key, value);
+					},
+					async getVersioned<T>(key: string) {
+						counter.calls++;
+						return await bookmarks.getVersioned<T>(key);
+					},
+					async compareAndSet(key: string, revision: string | null, value: unknown) {
+						counter.calls++;
+						return await bookmarks.compareAndSet(key, revision, value);
+					},
+				},
+			};
+		};
+		const shared = freshContext();
+		let tickNumber = 0;
+		async function tickSummary(ctx: "fresh" | "shared" = "fresh") {
+			counter.calls = 0;
+			const from = ctx === "fresh" ? freshContext() : shared;
+			const summary = await runCommerceSweeps(from, SWEEP_TASK_NAME, {
+				emailSender: recordingSender([]),
+				now: new Date(now.getTime() + tickNumber++ * MINUTE_MS),
+			});
+			clock.advance(MINUTE_MS);
+			expect(summary.budget.queries).toBe(queries);
+			expect(summary.budget.queriesUsed).toBe(counter.calls);
+			expect(counter.calls).toBeLessThanOrEqual(queries);
+			return summary;
+		}
+		const tick = async () => outcome(await tickSummary(), "expire-holds");
+		async function attach(sku: string, key: string, reservationId: string, id = cartId) {
+			await carts.upsertLine({
+				cartId: id,
+				sku,
+				productId: null,
+				qty: 1,
+				reservationId,
+				expiresAt: expired,
+				key: idempotencyKey(key),
+			});
+		}
+		async function reserve(sku: string, key: string) {
+			const held = await inventory.reserve(toSku(sku), 1, idempotencyKey(key));
+			if (!held.ok) throw new Error(held.reason);
+			return held.reservationId;
+		}
+		return {
+			db,
+			now,
+			clock,
+			expired,
+			inventory,
+			carts,
+			cartId,
+			tick,
+			tickSummary,
+			attach,
+			reserve,
+			cms,
+			bookmarks,
+			cursorKvCalls,
+		};
+	}
+
+	test.each([4, 15])(
+		"a cart with %i expired holds drains across ticks",
+		async (size) => {
+			const h = await fixture();
+			try {
+				const skus = Array.from({ length: size }, (_, i) => toSku(`MULTI-${String(i)}`));
+				for (const sku of skus) {
+					await h.inventory.seedOnHand(sku, 1);
+					await h.attach(sku, sku, await h.reserve(sku, sku));
+				}
+
+				let released = 0;
+				for (let tick = 0; tick < size * 5 + 1 && released < size; tick++) {
+					const result = await h.tick();
+					expect(result.count).toBeLessThanOrEqual(1);
+					if (result.count === 1) expect(result.queries).toBeLessThanOrEqual(20);
+					released += result.count;
+				}
+				expect(released).toBe(size);
+				expect((await h.carts.get(h.cartId))?.lines).toHaveLength(0);
+				for (const sku of skus) expect(await h.inventory.getOnHand(sku)).toBe(1);
+				expect((await h.tick()).count).toBe(0);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	test("a checked-out cart with many stale lines eventually reaches its live sibling and another cart", async () => {
+		const h = await fixture();
+		try {
+			const quiet = toSku("MIXED-THEN-LIVE");
+			const tail = toSku("MIXED-NEXT-PAGE");
+			for (let i = 0; i < 26; i++) {
+				const sku = toSku(`MIXED-STALE-${String(i)}`);
+				await h.inventory.seedOnHand(sku, 1);
+				const id = await h.reserve(sku, sku);
+				await h.attach(sku, sku, id);
+				await h.inventory.commit(id);
+			}
+			await h.inventory.seedOnHand(quiet, 1);
+			await h.attach(quiet, quiet, await h.reserve(quiet, quiet));
+			expect(await h.carts.checkout(h.cartId, toOrderId("checked-out"))).toBe(true);
+			const tailCart = await h.carts.create(currency("USD"));
+			await h.inventory.seedOnHand(tail, 1);
+			await h.attach(tail, tail, await h.reserve(tail, tail), tailCart);
+
+			let released = 0;
+			for (let tick = 0; tick < 16 && released < 2; tick++) {
+				released += (await h.tick()).count;
+			}
+			expect(released).toBe(2);
+			expect(await h.inventory.getOnHand(quiet)).toBe(1);
+			expect(await h.inventory.getOnHand(tail)).toBe(1);
+			const doc = await collectionOf<CartDoc>(h.db.storage, CARTS_COLLECTION).get(h.cartId);
+			expect(doc?.holdExpiresAt).toBeNull();
+			expect(Object.values(doc?.lines ?? {})).toHaveLength(26);
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
+
+	async function interruptedAdds(h: Awaited<ReturnType<typeof fixture>>, lateTail = false) {
+		// The last cart sits beyond the first storage page at the Free batch size.
+		for (let i = 0; i < 4; i++) {
+			const cartId = await h.carts.create(currency("USD"));
+			await h.carts.claimMutation({ cartId, key: idempotencyKey(`other-${i}`), kind: "add" });
+		}
+		const tailCart = await h.carts.create(currency("USD"));
+		const early = toSku("BEFORE-RESERVE-KEY");
+		const indexedLater = toSku("BEFORE-RESERVE-INDEX");
+		const heldLater = toSku("BEFORE-RESERVE-DEBIT");
+		const dangling = toSku("AFTER-INCOMPLETE-CLAIMS");
+		const tail = toSku("OTHER-CART");
+		const tailSku = toSku("LATE-OTHER-CART");
+		if (lateTail) {
+			await h.inventory.seedOnHand(tailSku, 1);
+			await h.carts.claimMutation({ cartId: tailCart, key: idempotencyKey(tailSku), kind: "add" });
+		}
+		const indexCrash = new EmdashInventoryStore({
+			storage: interruptWrite(h.db.storage, RESERVATION_INDEX_COLLECTION, "create"),
+			idGen: uuidIdGen,
+			clock: h.clock,
+		});
+		const debitCrash = new EmdashInventoryStore({
+			storage: interruptWrite(h.db.storage, INVENTORY_COLLECTION, "update"),
+			idGen: uuidIdGen,
+			clock: h.clock,
+		});
+		const keys = collectionOf<ReservationKeyDoc>(h.db.storage, RESERVATION_KEYS_COLLECTION);
+		const indexes = collectionOf<ReservationIndexDoc>(h.db.storage, RESERVATION_INDEX_COLLECTION);
+		for (const sku of [early, indexedLater, heldLater]) await h.inventory.seedOnHand(sku, 1);
+		for (let i = 0; i < 48; i++) {
+			const key = idempotencyKey(`interrupted-${String(i).padStart(2, "0")}`);
+			await h.carts.claimMutation({ cartId: h.cartId, key, kind: "add" });
+			if (i % 3 === 0) {
+				expect(await keys.get(key)).toBeNull();
+			} else {
+				const beforeIndex = i % 3 === 1;
+				const reserveCall = beforeIndex
+					? indexCrash.reserve(indexedLater, 1, key)
+					: debitCrash.reserve(heldLater, 1, key);
+				await expect(reserveCall).rejects.toThrow("interrupted write");
+				const reserve = await keys.get(key);
+				expect(reserve?.state).toBe("claimed");
+				const index = await indexes.get(reserve!.reservationId!);
+				if (beforeIndex) expect(index).toBeNull();
+				else expect(index).toMatchObject({ sku: heldLater, idempotencyKey: key });
+			}
+		}
+		await h.inventory.seedOnHand(dangling, 1);
+		const danglingKey = "interrupted-99-dangling";
+		await h.carts.claimMutation({
+			cartId: h.cartId,
+			key: idempotencyKey(danglingKey),
+			kind: "add",
+		});
+		await h.reserve(dangling, danglingKey);
+		await h.inventory.seedOnHand(tail, 1);
+		await h.attach(tail, tail, await h.reserve(tail, tail), tailCart);
+
+		const beforeDebit = (await keys.get("interrupted-02"))!.reservationId!;
+		// An unbounded listing still offers this claim, and its expiry would retire the
+		// add. The sweep's own scan leaves it outstanding until the SKU debit lands.
+		expect(await h.carts.listExpired(h.now.toISOString(), h.expired)).toContainEqual({
+			reservationId: beforeDebit,
+		});
+		const docs = collectionOf<CartDoc>(h.db.storage, CARTS_COLLECTION);
+		const before = await docs.getVersioned(h.cartId);
+		expect((await h.tick()).count).toBe(0);
+		expect((await docs.getVersioned(h.cartId))?.revision).toBe(before?.revision);
+
+		// The scan is now past these keys. Resume their original reserves, and
+		// interrupt the adds again before attach so expiry still owes the stock.
+		const late = [
+			await h.reserve(early, "interrupted-00"),
+			await h.reserve(indexedLater, "interrupted-01"),
+			await h.reserve(heldLater, "interrupted-02"),
+		];
+		expect(late[2]).toBe(beforeDebit);
+		if (lateTail) late.push(await h.reserve(tailSku, tailSku));
+		const listed = await h.carts.listExpired(h.now.toISOString(), h.expired);
+		expect(listed.map((hold) => hold.reservationId)).toEqual(expect.arrayContaining(late));
+
+		return { early, indexedLater, heldLater, dangling, tail, tailSku, late, docs, indexes };
+	}
+
+	test("interrupted adds leave room for later holds and are retried when their writes land", async () => {
+		const h = await fixture();
+		try {
+			const { early, indexedLater, heldLater, dangling, tail, late, docs, indexes } =
+				await interruptedAdds(h);
+			const counts: number[] = [];
+			for (let tick = 0; tick < 24 && (await h.inventory.getOnHand(tail)) === 0; tick++) {
+				counts.push((await h.tick()).count);
+			}
+			expect(
+				counts.reduce((sum, count) => sum + count, 0),
+				counts.join(", "),
+			).toBe(2);
+			expect(await h.inventory.getOnHand(dangling)).toBe(1);
+			expect(await h.inventory.getOnHand(tail)).toBe(1);
+			let released = 0;
+			for (let tick = 0; tick < 24 && released < late.length; tick++)
+				released += (await h.tick()).count;
+			expect(released).toBe(late.length);
+			for (const id of late)
+				expect(await indexes.get(id)).toHaveProperty("terminalState", "released");
+			const after = await docs.getVersioned(h.cartId);
+			for (let tick = 0; tick < 12; tick++) expect((await h.tick()).count).toBe(0);
+			expect((await docs.getVersioned(h.cartId))?.revision).toBe(after?.revision);
+			for (const sku of [early, indexedLater, heldLater])
+				expect(await h.inventory.getOnHand(sku)).toBe(1);
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
+
+	/** One due unit for each maintenance scan, beside the interrupted adds. */
+	async function interruptedAddsAndMaintenance(h: Awaited<ReturnType<typeof fixture>>) {
+		h.cms.gone.add("lost-delete");
+		h.cms.updatedAt.set("listed", new Date(h.now.getTime() - HOUR_MS).toISOString());
+		const oldClock = new FixedClock(new Date(h.now.getTime() - 45 * DAY_MS));
+		const abandoned = await new EmdashCartStore({
+			storage: h.db.storage,
+			inventory: h.inventory,
+			idGen: uuidIdGen,
+			clock: oldClock,
+		}).create(currency("USD"));
+		const products = collectionOf<ProductCommerceDoc>(h.db.storage, PRODUCT_COMMERCE_COLLECTION);
+		await new EmdashProductCommerceStore({ storage: h.db.storage, clock: oldClock }).upsert(
+			{
+				productId: toProductId("lost-delete"),
+				sku: toSku("LOST-DELETE"),
+				price: { amount: cents(100), currency: currency("USD") },
+			},
+			idempotencyKey("lost-delete"),
+		);
+		const adds = await interruptedAdds(h, true);
+		const { dangling, tail, tailSku, late, docs, indexes } = adds;
+		const trace: { queries: number; expiry: number; maintenance: number[] }[] = [];
+		return {
+			...adds,
+			trace,
+			async tick(ctx?: "fresh" | "shared") {
+				const summary = await h.tickSummary(ctx);
+				trace.push({
+					queries: summary.budget.queriesUsed,
+					expiry: outcome(summary, "expire-holds").count,
+					maintenance: [
+						outcome(summary, "product-orphans").count,
+						outcome(summary, "product-reconcile").count,
+						outcome(summary, "prune-carts").count,
+					],
+				});
+				return summary;
+			},
+			released: (from = 0, to?: number) =>
+				trace.slice(from, to).reduce((sum, tick) => sum + tick.expiry, 0),
+			effects: async () => ({
+				dangling: await h.inventory.getOnHand(dangling),
+				tail: await h.inventory.getOnHand(tail),
+				lateTail: await h.inventory.getOnHand(tailSku),
+				late: await Promise.all(late.map(async (id) => (await indexes.get(id))?.terminalState)),
+				orphan: (await products.get("lost-delete"))?.lifecycle,
+				reconcile: (await products.get("listed"))?.active,
+				pruned: (await docs.get(abandoned)) === null,
+			}),
+		};
+	}
+	/** Everything the interrupted adds and the maintenance scans owe, done. */
+	const ALL_DONE = {
+		dangling: 1,
+		tail: 1,
+		lateTail: 1,
+		late: ["released", "released", "released", "released"],
+		orphan: "deleted",
+		reconcile: true,
+		pruned: true,
+	};
+	test.each(["healthy", "throws", "stale", 7, 29] as const)(
+		"interrupted adds and due maintenance make progress with KV schedule %s",
+		async (kv) => {
+			const h = await fixture(kv);
+			try {
+				const work = await interruptedAddsAndMaintenance(h);
+				for (let tick = 0; tick < 96; tick++) await work.tick();
+				const effects = { ...(await work.effects()), released: work.released() };
+				report(`kv ${String(kv)}`, work.trace, effects);
+				expect(effects).toEqual({ ...ALL_DONE, released: 6 });
+				expect(work.released(0, 32)).toBe(6);
+				expect(h.cursorKvCalls).toEqual([]);
+				const { docs, early, indexedLater, heldLater } = work;
+				const after = await docs.getVersioned(h.cartId);
+				for (let tick = 0; tick < 12; tick++) expect((await h.tick()).count).toBe(0);
+				expect((await docs.getVersioned(h.cartId))?.revision).toBe(after?.revision);
+				for (const sku of [early, indexedLater, heldLater])
+					expect(await h.inventory.getOnHand(sku)).toBe(1);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	const FAULTS: readonly Fault[] = ["read", "save", "commit then throw", "lost"];
+	const CONTEXTS = ["shared", "fresh"] as const;
+
+	test.each(CONTEXTS)(
+		"every fourth tick losing its bookmarks delays the same work, and stops none of it (%s context)",
+		async (ctx) => {
+			const h = await fixture();
+			try {
+				const work = await interruptedAddsAndMaintenance(h);
+				for (let tick = 0; tick < 96; tick++) {
+					breakBookmarks(h, tick % 4 === 3 ? FAULTS[Math.floor(tick / 4) % 4]! : null);
+					await work.tick(ctx);
+				}
+				const effects = { ...(await work.effects()), released: work.released() };
+				report(`every fourth tick, ${ctx}`, work.trace, effects);
+				expect(effects).toEqual({ ...ALL_DONE, released: 6 });
+				expect(h.cursorKvCalls).toEqual([]);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	const OUTAGE_TICKS = 30;
+	test.each(
+		CONTEXTS.flatMap((ctx) =>
+			(["all", "save"] as const).flatMap((fault) =>
+				[0, 5].map((healthyFirst) => ({ ctx, fault, healthyFirst })),
+			),
+		),
+	)(
+		"an outage of $fault bookmark calls after $healthyFirst ticks: reachable holds expire, and the rest recovers ($ctx context)",
+		async ({ ctx, fault, healthyFirst }) => {
+			const h = await fixture();
+			try {
+				const work = await interruptedAddsAndMaintenance(h);
+				for (let tick = 0; tick < healthyFirst; tick++) await work.tick(ctx);
+				const state = async () => await bookmarkRow(h.db.db, "state");
+				const saved = await state();
+
+				// Reachable from the first page: a line of the oldest cart, which a scan with
+				// no saved position reads ahead of that cart's 49 interrupted adds.
+				const near = toSku("REACHABLE");
+				await h.inventory.seedOnHand(near, 1);
+				await h.attach(near, near, await h.reserve(near, near));
+				breakBookmarks(h, fault);
+				for (let tick = 0; tick < OUTAGE_TICKS; tick++) {
+					const summary = await work.tick(ctx);
+					if (fault !== "all") continue;
+					for (const leg of MAINTENANCE_LEGS)
+						expect(outcome(summary, leg), leg).toMatchObject({ count: 0, deferred: true });
+				}
+				const duringOutage = await work.effects();
+				const nearDuringOutage = await h.inventory.getOnHand(near);
+				expect(await state()).toEqual(saved);
+
+				breakBookmarks(h, null);
+				for (let tick = 0; tick < 96; tick++) await work.tick(ctx);
+				const effects = { ...(await work.effects()), released: work.released() };
+				report(`outage ${fault} after ${String(healthyFirst)}, ${ctx}`, work.trace, {
+					duringOutage,
+					nearDuringOutage,
+					effects,
+				});
+				expect(effects).toEqual({ ...ALL_DONE, released: 7 });
+				expect(await h.inventory.getOnHand(near)).toBe(1);
+				expect(nearDuringOutage).toBe(1);
+				expect(h.cursorKvCalls).toEqual([]);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	test.each(["listing", "release"] as const)(
+		"a persistent %s error leaves siblings and later pages reachable until recovery",
+		async (phase) => {
+			const failed = toSku("00-FAILED");
+			let failing = true;
+			let failures = 0;
+			const h = await fixture("throws", (base) => {
+				const stocks = collectionOf<InventoryDoc>(base, INVENTORY_COLLECTION);
+				return {
+					...base,
+					[INVENTORY_COLLECTION]: {
+						...stocks,
+						async get(id: string) {
+							if (failing && phase === "listing" && id === failed) {
+								failures++;
+								throw new Error("unreadable stock row");
+							}
+							return stocks.get(id);
+						},
+						async compareAndSet(id: string, revision: string | null, data: InventoryDoc) {
+							if (failing && phase === "release" && id === failed) {
+								failures++;
+								throw new Error("stock write unavailable for one SKU");
+							}
+							return stocks.compareAndSet(id, revision, data);
+						},
+					},
+				};
+			});
+			try {
+				const sibling = toSku("01-SIBLING");
+				const later = toSku("02-LATER");
+				for (const sku of [failed, sibling, later]) await h.inventory.seedOnHand(sku, 1);
+				const failedId = await h.reserve(failed, failed);
+				await h.attach(failed, failed, failedId);
+				await h.attach(sibling, sibling, await h.reserve(sibling, sibling));
+				for (let i = 0; i < 4; i++) {
+					const cartId = await h.carts.create(currency("USD"));
+					await h.carts.claimMutation({ cartId, key: idempotencyKey(`blocked-${i}`), kind: "add" });
+				}
+				const laterCart = await h.carts.create(currency("USD"));
+				await h.attach(later, later, await h.reserve(later, later), laterCart);
+				for (let i = 0; i < 24 && (await h.inventory.getOnHand(later)) === 0; i++) {
+					await h.tickSummary();
+				}
+				expect(failures).toBeGreaterThan(0);
+				expect(await h.inventory.getOnHand(failed)).toBe(0);
+				expect(await h.inventory.getOnHand(sibling)).toBe(1);
+				expect(await h.inventory.getOnHand(later)).toBe(1);
+				failing = false;
+				for (let i = 0; i < 24 && (await h.inventory.getOnHand(failed)) === 0; i++) {
+					await h.tickSummary();
+				}
+				expect(await h.inventory.getOnHand(failed)).toBe(1);
+				expect((await h.carts.get(h.cartId))?.lines).toHaveLength(0);
+				const indexes = collectionOf<ReservationIndexDoc>(
+					h.db.storage,
+					RESERVATION_INDEX_COLLECTION,
+				);
+				expect(await indexes.get(failedId)).toHaveProperty("terminalState", "released");
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	test("maintenance scans kept waiting by cart expiry go ahead of it at most every fourth minute", async () => {
+		const h = await fixture();
+		try {
+			const work = await interruptedAddsAndMaintenance(h);
+			const leads = new Set<number>();
+			for (let tick = 0; tick < 96; tick++) {
+				await work.tick();
+				const state = JSON.parse(String(await h.bookmarks.get("cron:sweep:cursor:state"))) as {
+					lastMaintenanceLead?: string;
+				};
+				if (state.lastMaintenanceLead !== undefined)
+					leads.add(Date.parse(state.lastMaintenanceLead) / MINUTE_MS);
+			}
+			const at = [...leads];
+			expect(at.length).toBeGreaterThan(3);
+			for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeGreaterThanOrEqual(4);
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
+
+	test("a hold that fails every time does not keep the next one waiting when both fit in one listing", async () => {
+		const failed = toSku("00-FAILED");
+		let failures = 0;
+		// The Free preset always stops the listing behind the first hold it can flip.
+		const throwing = (base: StorageAccess): StorageAccess => {
+			const stocks = collectionOf<InventoryDoc>(base, INVENTORY_COLLECTION);
+			return {
+				...base,
+				[INVENTORY_COLLECTION]: {
+					...stocks,
+					async compareAndSet(id: string, revision: string | null, data: InventoryDoc) {
+						if (id !== failed) return stocks.compareAndSet(id, revision, data);
+						failures++;
+						throw new Error("stock write unavailable for one SKU");
+					},
+				},
+			};
+		};
+		const h = await fixture("healthy", throwing, 600);
+		try {
+			const next = toSku("01-NEXT");
+			for (const sku of [failed, next]) {
+				await h.inventory.seedOnHand(sku, 1);
+				await h.attach(sku, sku, await h.reserve(sku, sku));
+			}
+			for (let i = 0; i < 6; i++) await h.tickSummary();
+			expect(failures).toBeGreaterThan(1); // tried again on a later lap
+			expect(await h.inventory.getOnHand(failed)).toBe(0);
+			expect(await h.inventory.getOnHand(next)).toBe(1);
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
+
+	test("a grouped commit crash and an interrupted dangling reserve fit alongside an in-flight expiry", async () => {
+		const h = await fixture();
+		try {
+			const sku = toSku("GROUPED");
+			const recoverySku = toSku("IN-FLIGHT");
+			const group = 30;
+			await h.inventory.seedOnHand(sku, group + 1);
+			await h.inventory.seedOnHand(recoverySku, 1);
+			const ids = [];
+			for (let i = 0; i < group; i++) ids.push(await h.reserve(sku, `committing-${String(i)}`));
+			await h.attach(sku, "committing-0", ids[0]!);
+
+			const interruptedIndex = interruptWrite(h.db.storage, RESERVATION_INDEX_COLLECTION, "update");
+			const commitInventory = new EmdashInventoryStore({
+				storage: interruptedIndex,
+				idGen: uuidIdGen,
+				clock: h.clock,
+			});
+			await expect(commitInventory.commitMany(ids)).rejects.toThrow("interrupted write");
+
+			const recovery = await h.reserve(recoverySku, "recover");
+			await h.attach(recoverySku, "recover", recovery);
+			const interruptedExpiry = new EmdashCartStore({
+				storage: h.db.storage,
+				inventory: commitInventory,
+				idGen: uuidIdGen,
+				clock: h.clock,
+			});
+			await expect(
+				interruptedExpiry.expireHold(recovery, h.now.toISOString(), h.expired),
+			).rejects.toThrow("interrupted write");
+			expect(await h.inventory.getOnHand(recoverySku)).toBe(1);
+
+			const key = idempotencyKey("dangling");
+			await h.carts.claimMutation({ cartId: h.cartId, key, kind: "add" });
+			const interruptedReserve = new EmdashInventoryStore({
+				storage: interruptWrite(h.db.storage, RESERVATION_KEYS_COLLECTION, "update"),
+				idGen: uuidIdGen,
+				clock: h.clock,
+			});
+			await expect(interruptedReserve.reserve(sku, 1, key)).rejects.toThrow("interrupted write");
+			const keys = collectionOf<ReservationKeyDoc>(h.db.storage, RESERVATION_KEYS_COLLECTION);
+			const dangling = await keys.get(key);
+			expect(dangling?.state).toBe("claimed");
+			expect(await h.inventory.getOnHand(sku)).toBe(0);
+			const stocks = collectionOf<InventoryDoc>(h.db.storage, INVENTORY_COLLECTION);
+			const indexes = collectionOf<ReservationIndexDoc>(h.db.storage, RESERVATION_INDEX_COLLECTION);
+			expect(await indexes.get(recovery)).not.toHaveProperty("terminalState");
+			expect(Object.keys((await stocks.get(sku))?.pendingSettlements ?? {})).toHaveLength(group);
+
+			let released = 0;
+			for (let tick = 0; tick < 12 && released < 1; tick++) {
+				const result = await h.tick();
+				released += result.count;
+				if (result.count === 1) expect(result.queries).toBeLessThanOrEqual(24);
+			}
+			expect(released).toBe(1);
+			expect(await indexes.get(recovery)).toHaveProperty("terminalState", "released");
+			expect(await indexes.get(dangling!.reservationId!)).toHaveProperty(
+				"terminalState",
+				"released",
+			);
+			// Two of the interrupted commits are recorded: this cart's own line, by the
+			// scan that finds it settled, and one more by the dangling hold's release.
+			expect(Object.keys((await stocks.get(sku))?.pendingSettlements ?? {})).toHaveLength(
+				group - 2,
+			);
+			expect((await h.carts.get(h.cartId))?.lines.map((line) => line.reservationState)).toEqual([
+				"committed",
+			]);
+			expect(await h.inventory.getOnHand(sku)).toBe(1);
+			expect(await h.inventory.getOnHand(recoverySku)).toBe(1);
+			expect((await h.tick()).count).toBe(0);
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
+});
+
+function interruptWrite(
+	base: StorageAccess,
+	name: string,
+	phase: "create" | "update",
+): StorageAccess {
+	const original = collectionOf<unknown>(base, name);
+	const collection = new Proxy(original, {
+		get(target, method, receiver) {
+			if (method === "compareAndSet") {
+				return async (id: string, revision: string | null, data: unknown) => {
+					if ((revision === null) === (phase === "create")) throw new Error("interrupted write");
+					return target.compareAndSet(id, revision, data);
+				};
+			}
+			const value: unknown = Reflect.get(target, method, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	return { ...base, [name]: collection };
+}
 
 describe("dead carts at the listing step (Free budget)", () => {
 	test("lapsed lines whose reservation is no longer live are healed out of the candidate set, so a live hold behind them expires", async () => {

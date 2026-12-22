@@ -1349,7 +1349,8 @@ than 300 empty carts a day never fully catches up; the rest wait their turn, unt
 deactivations, about 33,400 rows written; see "Rows written, and the daily repair cap" below), and
 so does the Reports backfill (#572, below). All three together write about 81,000–86,000 rows a
 day, which leaves about 14,000–19,000 for the store's traffic and the sweep's own cursor and
-tick-state writes (about 480–600 rows a day on an idle store; see "The sweep's bookmarks" below).
+tick-state writes (about 480–600 rows a day on an idle store, up to about 1,540 while interrupted
+adds keep the cart scan moving; see "The sweep's bookmarks" below).
 
 `stranded-holds` is a one-off repair (#631): it reads the inventory until one whole pass releases
 nothing, then records `done` in its kv cursor (`cron:sweep:cursor:stranded-holds`) and costs one kv
@@ -1725,10 +1726,9 @@ subrequest — see "Background work per minute" below), checked before each leg 
 unit of work inside one (each hold or order flip, each outbox claim, each scanned page or row,
 each reporting day, each pruned challenge). The expiry legs' candidate lists are bounded by a
 count and stopped by the budget too, and never offer a lapsed hold that can no longer be expired
-(so a few such holds cannot block the live ones behind them). **The budget is a hard ceiling**:
-the counter refuses any call past it (the leg it stops is logged by name as `stopped at the
-tick's query ceiling` and resumes next tick), so no tick can use more than the setting — on the
-Free preset, never more than 30 of Workers Free's 50.
+(so a few such holds cannot block the live ones behind them). The counter enforces a ceiling with
+a bounded commit window. A leg refused at the ceiling is logged by name as
+`stopped at the tick's query ceiling` and resumes next tick.
 
 **Which leg runs first.** `cancel-intents` first (a due PaymentIntent is withdrawn before
 anything else spends the tick), then `expire-orders`, the outbox, `hold-intents` (a paid order's
@@ -1741,8 +1741,11 @@ expiry does not fit behind an intent cancel at all. Four housekeeping legs with 
 (`product-orphans`, `prune-carts`, `coupon-recount`, `product-reconcile`) never jump ahead of
 the others; `product-reconcile`, whose start is most of a Free tick, still goes **first among the
 housekeeping** once passed over for three ticks — behind every money leg — so a long
-`product-orphans` walk cannot hold it off. A tick that did work logs one
-line naming what each leg spent:
+`product-orphans` walk cannot hold it off. Three of them (`product-orphans`, `product-reconcile`,
+`prune-carts`) also share one turn ahead of `expire-holds`, at most every fourth minute: the one
+passed over longest, once it has waited nine ticks and the legs before `expire-holds` have finished
+their work. Without it, carts holding many interrupted adds could spend every Free tick on the cart
+scan. A tick that did work logs one line naming what each leg spent:
 
 ```
 [otta] cron sweep used 27 of 30 queries (180ms of 9500ms): cancel-intents 2, expire-orders 14,
@@ -1752,17 +1755,23 @@ line naming what each leg spent:
 The expiry never flips an order whose payment intent is due and not yet withdrawn: the
 withdrawal comes first, in the same tick or the one before. And a provider call is always
 recorded. An email is sent, or an intent withdrawn, only with room left for its record, and
-the record is never refused once the call has been made. Above the Free preset the record's
-window (at most 4 calls) is kept out of the ceiling the legs plan against, so a tick never
-uses more than its configured budget. On the Free preset (30) it is not: reserving it cost a
-quarter of the Free expiry pace. There, if an estimate is ever wrong, the line ends
-`N past the ceiling to record a provider call`, and the tick uses at most 34 of Workers
-Free's 50, which still leaves the host 16. **If you set a custom budget, keep it at least 4
-under your plan's per-invocation limit after the host's own share.**
+the record can finish in a bounded commit window. The same window protects a guarded coupon
+release, and a single call can save the cart-prune or stranded-hold bookmark after a ceiling stop.
+Above a budget of 30, the four-call reserve fits inside the configured limit. The Free preset
+lets a commit use those calls beyond 30 when a unit costs more than its estimate. The tick summary
+reports the actual total. The worst case is 34 of Workers Free's 50, leaving 16 for the host.
+**If you set a custom budget, keep it at least 4 under your plan's per-invocation limit after the
+host's own share.**
 
 A leg the budget did not reach is listed as deferred and runs on a later tick — that is not a
 failure, and a backlog (say, hundreds of expired holds after an outage) drains over several
 ticks. Five deferrals in a row of the same leg log a warning.
+
+**Interrupted adds.** An add to cart that died before it took stock stays on its cart, because a
+retry of it may still take that stock. `expire-holds` looks at such adds again and again: it reads
+them, writes nothing to their carts, and saves in the cadence state where it stopped, so the next
+tick carries on from there and the holds behind them get their turn. A cart with an add like that is
+never pruned.
 
 **The sweep's bookmarks.** Each scan's place, the daily counts and the cadence stamps are kept
 between ticks in the plugin's `ctx.kv` (EmDash's `options` table), one key each, under
@@ -1776,8 +1785,8 @@ new daily allowance.
 | Condition | What happens | Recovery |
 | --- | --- | --- |
 | One bookmark read or save fails | It is logged (`cron sweep cursor read failed` / `write failed`). A scan whose bookmark could not be read fails visibly and does no work. After a failed save the scan's work still counts as done, and some of it may be checked again, which changes nothing. | A failed read: the scan's next fifteen-minute cadence. A failed save: its next run. |
-| The cadence state (`cron:sweep:cursor:state`) cannot be read | Orders and holds still expire, and emails, intent cancels and hold completions still run. Every maintenance leg waits, reported as deferred. On Workers Free a late refund may not resume, because it no longer leads a tick; one past the age limit is still handed to a human. A failing order's back-off is unknown too, so it may be retried every tick, ahead of others. No daily allowance starts again. | Automatic, from the last saved bookmarks |
-| Bookmarks can be read but not saved | Each tick stays within its query budget, but **a daily cap is not guaranteed**: finished work cannot be counted. Scans repeat their last stretch. | Automatic once saves work |
+| The cadence state (`cron:sweep:cursor:state`) cannot be read | Orders and holds still expire, and emails, intent cancels and hold completions still run. Every maintenance leg waits, reported as deferred. On Workers Free a late refund may not resume, because it no longer leads a tick; one past the age limit is still handed to a human. The cart scan starts from its first page every tick, so **expired holds behind a long run of interrupted adds may wait**, and their stock stays off sale until then. A failing order's back-off is unknown too, so it may be retried every tick, ahead of others. No daily allowance starts again. | Automatic, from the last saved bookmarks |
+| Bookmarks can be read but not saved | Each tick stays within its query budget, but **a daily cap is not guaranteed**: finished work cannot be counted. Scans repeat their last stretch. The cart scan does too, from the place it last saved; once that place is five minutes old it starts from the first page instead, with the same wait for holds behind a long run of interrupted adds. | Automatic once saves work |
 | Two ticks overlap | The late tick's count is lost, so a cap can be passed by one run's work. | None needed |
 | A release from before this rule is still running beside this one | It saves unconditionally, so it can still overwrite a newer bookmark. A late save from this release loses to it. | Complete once the older version has stopped |
 | Ordinary `ctx.kv` calls fail but the conditional ones work | The sweep runs, on the Free preset (the setting cannot be read). | Automatic |
@@ -1789,8 +1798,13 @@ overlapping ticks are not protected.
 Reading or saving a bookmark is one query. On D1 a save writes one row, two when it creates the
 bookmark, and none when it is lost or nothing changed (read from `meta.rows_written` on local D1,
 `cron-bookmark-d1-rows.test.ts`). An idle store on the Free preset saved 482–585 bookmarks a day,
-482–594 rows, in a two-day simulation on SQLite, with and without a CMS. That run had no shopper
-traffic and was not measured on a deployed store.
+482–594 rows, in a two-day simulation on SQLite, with and without a CMS. With 60 interrupted adds
+that never resumed, the cart scan moved on every tick, so the cadence state was saved every minute:
+1,524–1,528 bookmarks a day, at most 1,537 rows. Those runs had no shopper traffic and were not
+measured on a deployed store.
+
+There is no second copy of a bookmark, in a document or in memory: while the conditional calls
+fail, nothing remembers where a scan stopped.
 
 **Order emails: every timeout counts as an attempt.** Each send gets at most 5 s, or what is
 left of the outbox's share of the tick, whichever is sooner — and that limit covers the whole

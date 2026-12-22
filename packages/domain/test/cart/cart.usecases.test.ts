@@ -1,7 +1,9 @@
+import fc from "fast-check";
 import {
 	addLine,
 	cartMutationKey,
 	createCart,
+	getCart,
 	removeLine,
 	updateLine,
 } from "@urumi.ai/otta-domain";
@@ -10,6 +12,58 @@ import { describe, expect, test } from "vitest";
 import { makeFakeCartHarness } from "./fake-harness.js";
 
 const USD = currency("USD");
+
+// #608, #609. Each request hits both carts with the same key,
+// then replays. Only the first accepted add per cart may move inventory.
+test("two carts independently merge, cap, replay and release one SKU", async () => {
+	const qty = fc.integer({ min: 1, max: 6 });
+	await fc.assert(
+		fc.asyncProperty(
+			fc.integer({ min: 1, max: 20 }),
+			fc.array(fc.tuple(qty, qty), { minLength: 2, maxLength: 8 }),
+			fc.constantFrom("physical" as const, "digital" as const),
+			async (maxLineQty, rounds, kind) => {
+				const h = makeFakeCartHarness();
+				const deps = { ...h.deps, maxLineQty };
+				const stock = 2 * maxLineQty;
+				await h.seedStock("sku", stock);
+				const carts = [await createCart(deps, USD), await createCart(deps, USD)] as const;
+				const held = [0, 0] as [number, number];
+				for (const [index, quantities] of rounds.entries()) {
+					const key = idempotencyKey("shared-" + String(index));
+					for (const i of [0, 1] as const) {
+						const cartId = carts[i];
+						const add = () => addLine(deps, cartId, sku("sku"), null, quantities[i], key, kind);
+						const merged = held[i] + quantities[i];
+						const result = await add();
+						if (merged > maxLineQty) {
+							expect(result).toEqual({ ok: false, reason: "QTY_TOO_LARGE" });
+							expect(await h.cartStore.recordedMutation(cartMutationKey(cartId, key))).toBeNull();
+						} else {
+							held[i] = merged;
+							expect(result).toMatchObject({ ok: true, line: { cartId, qty: merged } });
+						}
+						expect(await add()).toEqual(result);
+						const lines = (await getCart(deps, cartId))?.lines;
+						expect(lines?.map((l) => l.qty)).toEqual(held[i] ? [held[i]] : []);
+						expect(await h.onHand("sku")).toBe(
+							stock - (kind === "physical" ? held[0] + held[1] : 0),
+						);
+					}
+				}
+				for (const cartId of carts) {
+					const line = (await getCart(deps, cartId))?.lines[0];
+					if (line)
+						expect(await removeLine(deps, cartId, line.lineId, idempotencyKey("remove"))).toEqual({
+							ok: true,
+						});
+					expect((await getCart(deps, cartId))?.lines).toEqual([]);
+				}
+				expect(await h.onHand("sku")).toBe(stock);
+			},
+		),
+	);
+});
 
 // B1 extras beyond the shared contract: the not-found guards the HTTP layer
 // reflects and the price-free line shape.

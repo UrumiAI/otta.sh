@@ -318,11 +318,9 @@ export interface AdjustLineInput {
 export interface ExpiryListOptions {
 	readonly limit?: number;
 	/**
-	 * Asked before each CANDIDATE the store would examine (a cart document, for a
-	 * document store; a hold, for the fake); `false` ends the list with what it
-	 * has. The bound on the list's own cost: a run of candidates that yield
-	 * nothing, or carts with many lines, would otherwise be read in full before the
-	 * caller's per-unit budget ever runs. Default: never stop.
+	 * A listing can ask before a page or a candidate inspection. The optional
+	 * hints are the next step's storage calls and the candidates already found.
+	 * Returning false ends the list with what it has. Default: never stop.
 	 */
-	readonly shouldContinue?: () => boolean;
+	readonly shouldContinue?: (calls?: number, candidates?: number) => boolean;
 }

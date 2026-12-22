@@ -75,7 +75,11 @@ export {
 	isIllFormedIdError,
 	UNMETERED_COLLECTION,
 } from "./well-formed-storage.js";
-export { EmdashCartStore, type EmdashCartStoreOptions } from "./emdash-cart-store.js";
+export {
+	EmdashCartStore,
+	type CartExpiryPosition,
+	type EmdashCartStoreOptions,
+} from "./emdash-cart-store.js";
 export {
 	EmdashOrderStore,
 	type EmdashOrderStoreOptions,

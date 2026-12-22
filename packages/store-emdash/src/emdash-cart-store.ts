@@ -53,8 +53,8 @@
  * - **The checkout fence** → one compare-and-set guarded on `state === "active"`,
  *   setting `state` and `orderId` together. The guard IS the write-once. It
  *   deliberately leaves `holdExpiresAt` alone: a checked-out cart can still owe
- *   the sweep a `held` hold, so the sweep itself narrows the deadline to what is
- *   owed (`#narrowCheckedOut`) instead of the fence guessing.
+ *   the sweep a `held` hold, so the sweep retires settled candidates from the deadline after checking
+ *   inventory.
  */
 import {
 	type AdjustLineInput,
@@ -83,7 +83,6 @@ import {
 	type CasRetryOptions,
 	type CasStep,
 	casDone,
-	isStorageContentionError,
 	withCasRetry,
 } from "./cas-retry.js";
 import {
@@ -115,7 +114,7 @@ import {
 	type ReservationKeyDoc,
 } from "./inventory-documents.js";
 import type { HoldDeadlineStamper } from "./hold-deadline-stamper.js";
-import type { StorageAccess, StorageCollection } from "./storage-access.js";
+import type { QueryResult, StorageAccess, StorageCollection } from "./storage-access.js";
 
 export interface EmdashCartStoreOptions {
 	/** The collections the plugin descriptor declared; see `CART_COLLECTIONS`. */
@@ -150,6 +149,22 @@ const MAX_EXPIRY_PAGES = 1000;
 
 /** The host clamps `limit` at 100; asking for it is asking for the widest page. */
 const EXPIRY_PAGE_SIZE = 100;
+
+/** Position in a bounded walk: a page, a cart, and optionally an entry in it. */
+export interface CartExpiryPosition {
+	readonly page?: string;
+	readonly cartId?: string;
+	readonly line?: string;
+	readonly claim?: string;
+	readonly after?: true;
+}
+
+type CartExpiryEntry = Pick<CartExpiryPosition, "line" | "claim" | "after">;
+
+interface CartExpiryProgress {
+	entry?: CartExpiryEntry;
+	candidate: (id: string, entry: CartExpiryEntry) => void;
+}
 
 export class EmdashCartStore implements CartStore {
 	readonly #carts: StorageCollection<CartDoc>;
@@ -573,7 +588,7 @@ export class EmdashCartStore implements CartStore {
 		// CAS that makes the stamp write-once. A replay finds the cart already
 		// terminal and returns false (success for the same order). `checked_out` is
 		// terminal: nothing here flips a cart back. `holdExpiresAt` is NOT cleared
-		// here — see `#narrowCheckedOut`, which retires it once nothing is owed.
+		// here. The sweep retires settled candidates as it inspects the cart.
 		return this.#casCart<boolean>("checkout", async () => {
 			const current = await this.#carts.getVersioned(cartId);
 			if (current === null) return casDone(false);
@@ -595,56 +610,93 @@ export class EmdashCartStore implements CartStore {
 		now: string,
 		cutoff: string,
 		options: ExpiryListOptions = {},
+		firstPage?: QueryResult<CartDoc>,
+		scan?: {
+			position?: CartExpiryPosition;
+			afterCandidate?: Map<string, CartExpiryPosition>;
+			error?: unknown;
+		},
 	): Promise<ExpiredHold[]> {
-		// The declared `holdExpiresAt` index is the CANDIDATE filter: the SQL's OR of
-		// a stamped-deadline arm and a crashed-claim arm cannot be expressed, so both
-		// fold into one `<= now` and the exact per-arm predicate is re-applied to the
-		// fetched document below. `limit` is clamped by the host, so this pages.
-		//
-		// A caller's `limit` stops the walk as soon as it holds that many — pages AND
-		// the per-cart reads below — which is what lets the time-boxed cron sweep list
-		// a bite of a large backlog instead of the whole of it. Pages shrink to the
-		// limit too: a cart owes at least one hold or is skipped, so a page larger
-		// than the limit would mostly be rows read only to be dropped.
+		// Both expiry arms share the indexed deadline. Recheck each arm on the
+		// fetched cart, including checked-out carts that can still own raced adds.
 		assertSweepLimit(options.limit);
-		const limit = options.limit;
+		const limit = options.limit ?? Infinity;
 		const found = new Set<string>();
-		let cursor: string | undefined;
+		const start = scan?.position;
+		let cursor = start?.page;
+		if (scan !== undefined) delete scan.position;
 		for (let page = 0; page < MAX_EXPIRY_PAGES; page++) {
-			const result = await this.#carts.query({
-				where: { holdExpiresAt: { lte: now } },
-				limit: limit === undefined ? EXPIRY_PAGE_SIZE : Math.min(EXPIRY_PAGE_SIZE, limit),
-				cursor,
-			});
-			for (const { id, data } of result.items) {
-				if (limit !== undefined && found.size >= limit) break;
-				if (options.shouldContinue !== undefined && !options.shouldContinue()) {
-					return this.#limitedHolds(found, limit);
-				}
-				const doc = normalizeCartDoc(data);
-				// A checked-out cart is narrowed to what it still OWES before its arms
-				// are re-applied — see `#narrowCheckedOut` for why that, and not a
-				// `state: "active"` filter on this query, is the fix.
-				const owed = doc.state === "checked_out" ? await this.#narrowOrWhole(id, doc) : doc;
+			if (page > 0 && options.shouldContinue?.(1, found.size) === false) {
+				if (scan !== undefined) scan.position = { page: cursor };
+				break;
+			}
+			const result =
+				(page === 0 ? firstPage : undefined) ??
+				(await this.#carts.query({
+					where: { holdExpiresAt: { lte: now } },
+					limit: Math.min(EXPIRY_PAGE_SIZE, limit),
+					cursor,
+				}));
+			// A cart can leave the due set between ticks. If the bookmarked cart is
+			// gone from this page, re-read the page from its start.
+			const offset = page === 0 ? result.items.findIndex(({ id }) => id === start?.cartId) : 0;
+			for (const { id, data } of result.items.slice(Math.max(0, offset))) {
 				const dead: DeadCandidates = { reservations: new Set(), claims: new Set() };
-				if (owed !== null) await this.#collectExpired(owed, now, cutoff, found, dead);
-				if (doc.state === "active" && (dead.reservations.size > 0 || dead.claims.size > 0)) {
-					await this.#healDeadCandidates(id, dead);
+				const progress: CartExpiryProgress | undefined =
+					scan === undefined
+						? undefined
+						: {
+								entry:
+									page === 0 && id === start?.cartId
+										? { line: start.line, claim: start.claim, after: start.after }
+										: undefined,
+								candidate: (reservationId, entry) =>
+									scan.afterCandidate?.set(reservationId, {
+										page: cursor,
+										cartId: id,
+										...entry,
+										after: true,
+									}),
+							};
+				let scanned: boolean;
+				try {
+					scanned = await this.#collectExpired(
+						normalizeCartDoc(data),
+						now,
+						cutoff,
+						found,
+						dead,
+						limit,
+						options.shouldContinue,
+						progress,
+					);
+					if (dead.reservations.size > 0 || dead.claims.size > 0) {
+						await this.#healDeadCandidates(id, dead);
+					}
+				} catch (err) {
+					if (scan === undefined) throw err;
+					// Retry this entry on the next rotation. Even a persistent error in
+					// one lookup must leave later entries reachable.
+					scan.position = { page: cursor, cartId: id, ...progress?.entry, after: true };
+					if (found.size === 0) throw err;
+					scan.error = err;
+					return [...found].map((reservationId) => ({ reservationId }));
+				}
+
+				if (!scanned) {
+					if (scan !== undefined) {
+						scan.position = { page: cursor, cartId: id, ...progress?.entry };
+					}
+					return [...found].map((reservationId) => ({ reservationId }));
 				}
 			}
-			if (limit !== undefined && found.size >= limit) break;
 			if (!result.hasMore || result.cursor === undefined) break;
 			cursor = result.cursor;
+			if (page + 1 === MAX_EXPIRY_PAGES && scan !== undefined) {
+				scan.position = { page: cursor };
+			}
 		}
-		return this.#limitedHolds(found, limit);
-	}
-
-	/** One cart can owe several holds, so the last one read may overshoot. */
-	#limitedHolds(found: ReadonlySet<string>, limit: number | undefined): ExpiredHold[] {
-		const ids = [...found];
-		return (limit === undefined ? ids : ids.slice(0, limit)).map((reservationId) => ({
-			reservationId,
-		}));
+		return [...found].map((reservationId) => ({ reservationId }));
 	}
 
 	async expireHold(reservationId: string, now: string, cutoff: string): Promise<boolean> {
@@ -808,220 +860,165 @@ export class EmdashCartStore implements CartStore {
 		});
 	}
 
-	/**
-	 * Retire a checked-out cart's settled lines from the candidate index, and
-	 * return the cart as the sweep should see it: only what it still OWES.
-	 *
-	 * `checkout` leaves `holdExpiresAt` behind, and every order line's hold is
-	 * `adopted` by then (the flip lands only after `adoptMany` lost nothing), so
-	 * without this every checked-out cart in history stays a candidate forever,
-	 * each line re-listed per tick for `#claimExpiry` to refuse at a read cost per
-	 * line — a sweep that grows with lifetime order lines until it eats a
-	 * per-invocation query budget and starves every cron leg after it.
-	 *
-	 * NOT a `state: "active"` filter on the query, and NOT clearing the deadline
-	 * in `checkout`, because a checked-out cart can still own a `held` hold this
-	 * sweep is the ONLY reaper of (the inventory aggregate has no TTL of its own):
-	 * a line that raced the checkout — its add read `active` in `guardActiveCart`
-	 * and landed after the order snapshotted the cart, so no order adopted it — and
-	 * an add that claimed and reserved but crashed before its line write. Either
-	 * filter would orphan that stock. So the deadline is RECOMPUTED over the
-	 * lines still owed: a line whose hold is live and `held`, a line carrying an
-	 * expiry token (a claimed expiry is owed its completion even once its hold is
-	 * gone), a line with no `reserveKey` (defensive only: the field is null exactly
-	 * when `reservationId` is, so such a line is skipped above), and every
-	 * outstanding `add` claim, exactly as `computeHoldExpiresAt` counts them. A
-	 * hold that can no longer be FOUND is dropped, not kept: a hold is pruned from
-	 * the inventory document only after its reservation went terminal, so a
-	 * missing hold is a settled one. A cart that owes nothing drops to `null` and
-	 * out of the index.
-	 *
-	 * Safe to persist because "not `held`" is PERMANENT for a reservation — held →
-	 * adopted/released/committed never runs backwards — so a line excluded here can
-	 * never become the cart's to reap again. And it never widens the sweep: it only
-	 * removes lines `#claimExpiry` would have refused, so it cannot release a hold
-	 * an order adopted or is entitled to adopt. A write that adds a line to the
-	 * cart after the read loses this compare-and-set (the revision moved) and is
-	 * re-read; a later write that recomputes the full deadline (an expiry
-	 * completion) re-arms the cart for exactly one more narrowing pass.
-	 *
-	 * Self-healing, so it needs no backfill: every checked-out cart already in
-	 * the data is narrowed the first time the sweep fetches it, and then costs
-	 * nothing on later ticks. It is done here rather than in `checkout` to keep a
-	 * hold read per line off the checkout path.
-	 */
-	async #narrowCheckedOut(cartId: string): Promise<CartDoc | null> {
-		return this.#casCart<CartDoc | null>("listExpired.narrow", async () => {
-			const current = await this.#carts.getVersioned(cartId);
-			if (current === null) return casDone(null);
-			const doc = normalizeCartDoc(current.value);
-			if (doc.state !== "checked_out") return casDone(doc); // cannot happen: terminal
-
-			const lines: Record<string, CartLineDoc> = {};
-			for (const [key, line] of Object.entries(doc.lines)) {
-				if (line.reservationId === null) continue; // never a candidate
-				if (line.expiring === undefined && line.reserveKey !== null) {
-					const hold = await this.#holdOf(line.sku, line.reserveKey, line.reservationId);
-					if (hold?.state !== "held") continue; // settled for good
-				}
-				lines[key] = line;
-			}
-			// An outstanding `add` claim is owed UNLESS its reserve was DECIDED with no
-			// reservation. The domain now retires such a claim itself (`abandonClaim`),
-			// but a claim written before it did, or one whose retirement did not land,
-			// is still incomplete and unretired here — yet a terminal reserve key is
-			// once-only — a replay returns the recorded answer — so that claim can
-			// never mint a hold. It is the same fact `#collectExpired` reads to skip
-			// it; left in, it would pin the deadline at its `claimedAt` and keep the
-			// cart listed on every tick. A claim with NO key document (reserve not
-			// yet run, or still in flight) or a `claimed`/minted one may still own
-			// stock, so it stays — the ledger itself is never edited here.
-			const mutations: CartDoc["mutations"] = {};
-			for (const [key, record] of Object.entries(doc.mutations)) {
-				if (record.kind === "add" && !record.completed && record.abandoned !== true) {
-					const reserve = await this.#reservationKeys.get(key);
-					if (reserve?.state === "terminal" && reserve.reservationId === null) continue;
-				}
-				mutations[key] = record;
-			}
-			const holdExpiresAt = computeHoldExpiresAt({ lines, mutations });
-			const owed: CartDoc = { ...doc, lines, mutations, holdExpiresAt };
-			if (holdExpiresAt === doc.holdExpiresAt) return casDone(owed);
-			// Only the index moves: the lines stay on the document, which is the
-			// buyer's record of the cart that became the order.
-			const written = await this.#carts.compareAndSet(cartId, current.revision, {
-				...doc,
-				holdExpiresAt,
-			});
-			return written.applied ? casDone(owed) : CAS_RETRY;
-		});
-	}
-
-	/**
-	 * `#narrowCheckedOut`, falling back to the cart AS FETCHED when the narrowing
-	 * cannot land. Narrowing is only an optimization, and the fallback is exactly
-	 * the listing this store made before it existed — every arm re-checked by
-	 * `#claimExpiry` — so it can list more, never less. Without it one contended
-	 * checked-out cart would abort the whole listing and cost every OTHER cart on
-	 * the tick its reaping. Only `StorageContentionError` (the CAS budget spent,
-	 * nothing written) is absorbed: it is a retry-next-tick condition, not a
-	 * fault, and the store raises it by type. Anything else is a real fault and
-	 * still fails the sweep loudly.
-	 */
-	async #narrowOrWhole(cartId: string, fetched: CartDoc): Promise<CartDoc | null> {
-		try {
-			return await this.#narrowCheckedOut(cartId);
-		} catch (err) {
-			if (!isStorageContentionError(err)) throw err;
-			return fetched;
-		}
-	}
-
-	/** Re-apply the SQL's two arms to one fetched cart document. */
+	/** Check due entries only. A token is owed even after inventory has settled. */
 	async #collectExpired(
 		doc: CartDoc,
 		now: string,
 		cutoff: string,
 		found: Set<string>,
 		dead: DeadCandidates,
-	): Promise<void> {
-		for (const line of Object.values(doc.lines)) {
-			if (line.reservationId === null) continue;
-			if (line.expiresAt === null || line.expiresAt > now) continue;
-			// HEAD-OF-LINE: a lapsed line whose reservation can no longer be expired
-			// (released or committed behind the cart's back, or gone) is not offered.
-			// `expireHold` would refuse it every time, and under a caller's `limit` a few
-			// of those would fill every bite forever while the live holds behind them
-			// waited. A line already carrying an expiry token is still offered: that is
-			// a claimed expiry owed its completion, and only `expireHold` completes it.
-			if (line.expiring === undefined && !(await this.#isLiveReservation(line.reservationId))) {
-				dead.reservations.add(line.reservationId);
+		limit: number,
+		shouldContinue: ExpiryListOptions["shouldContinue"],
+		progress?: CartExpiryProgress,
+	): Promise<boolean> {
+		// If earlier probes spent the flip's allowance, revisit the candidate from
+		// a fresh tick. Returning it now could repeat the same unaffordable flip.
+		const canReturn = () =>
+			progress === undefined ||
+			found.size > 0 ||
+			shouldContinue?.(dead.reservations.size + dead.claims.size > 0 ? 2 : 0, 1) !== false;
+		const start = progress?.entry;
+		const lines = start?.claim === undefined ? Object.keys(doc.lines) : [];
+		if (progress !== undefined) lines.sort();
+		for (const key of lines) {
+			if (start?.line !== undefined && (key < start.line || (key === start.line && start.after)))
 				continue;
+			const line = doc.lines[key]!;
+			const id = line.reservationId;
+			if (id === null || line.expiresAt === null || line.expiresAt > now) continue;
+			if (progress !== undefined) progress.entry = { line: key };
+			if (line.expiring === undefined) {
+				if (line.expiryIgnored === true) continue;
+				// Index and SKU, with two calls held back to retire a dead entry.
+				if (shouldContinue?.(4, found.size) === false) return false;
+				const index = await this.#reservationIndex.get(id);
+				if (
+					index === null ||
+					index.terminalState !== undefined ||
+					!(await this.#owedToExpiry(index, id))
+				) {
+					dead.reservations.add(id);
+					continue;
+				}
+			} else if (shouldContinue?.(0, found.size) === false) {
+				return false;
 			}
-			found.add(line.reservationId);
+			if (!canReturn()) return false;
+			found.add(id);
+			progress?.candidate(id, { line: key });
+			if (found.size >= limit) return false;
 		}
-		for (const [key, record] of Object.entries(doc.mutations)) {
+		const startClaim = start?.claim;
+		const claims = Object.keys(doc.mutations);
+		if (progress !== undefined) claims.sort();
+		for (const key of claims) {
+			const record = doc.mutations[key]!;
 			if (record.kind !== "add" || record.completed || record.abandoned === true) continue;
 			if (record.claimedAt > cutoff) continue;
-			// A claim with no line: the reserve key document says whether it ever
-			// minted a reservation. A decided OUT_OF_STOCK never did, so there is
-			// nothing to reap. The domain retires such a claim as it decides it
-			// (`abandonClaim`), so only one it could not retire costs this read.
-			const reservationId = reservationIdOf(await this.#reservationKeys.get(key));
-			if (reservationId === null) continue;
-			// The same head-of-line rule as the line arm above.
-			if (record.expiring === undefined && !(await this.#isLiveReservation(reservationId))) {
-				dead.claims.add(key);
+			if (startClaim !== undefined && (key < startClaim || (key === startClaim && start?.after)))
 				continue;
+			if (record.expiring === undefined && record.expiryIgnored === true) continue;
+			if (progress !== undefined) progress.entry = { claim: key };
+			// Reserve key, index and SKU, plus two calls if healing is needed.
+			if (shouldContinue?.(record.expiring === undefined ? 5 : 1, found.size) === false) {
+				return false;
 			}
-			found.add(reservationId);
+			const reserve = await this.#reservationKeys.get(key);
+			const id = reservationIdOf(reserve);
+			if (record.expiring === undefined) {
+				if (reserve?.state === "terminal" && id === null) {
+					dead.claims.add(key);
+				}
+				if (id === null || found.has(id)) continue;
+				// Not indexed YET, never "no longer live": the index is written before the
+				// debit, so a retry of this add can still take stock. Its deadline stays.
+				const index = await this.#reservationIndex.get(id);
+				if (index === null) continue;
+				if (index.terminalState !== undefined) {
+					dead.claims.add(key);
+					continue;
+				}
+				const stock = await this.#inventoryDocs.get(index.sku);
+				if (pendingSettlementOf(stock, id) === undefined) {
+					const hold = this.#holdIn(stock, index.idempotencyKey, id);
+					if (hold?.state === "adopted") {
+						dead.claims.add(key);
+						continue;
+					}
+					// The sweep's scan leaves an undebited reserve outstanding, so a debit
+					// that lands late is still found. A caller with no saved position is
+					// offered it, and its expiry retires the add.
+					if (progress !== undefined && hold === undefined && reserve?.state === "claimed") {
+						continue;
+					}
+				}
+			}
+			if (id === null) continue;
+			if (!canReturn()) return false;
+			found.add(id);
+			progress?.candidate(id, { claim: key });
+			if (found.size >= limit) return false;
 		}
+		return true;
 	}
 
 	/**
-	 * HEAL an active cart's index past its dead candidates, so the listing stops
-	 * matching it.
-	 *
-	 * Skipping a dead line (above) keeps it out of the RESULT, but the cart's
-	 * `holdExpiresAt` still says `<= now`, so the cart is fetched — and pays its
-	 * reads — on every listing, forever. Under a small per-tick budget a few such
-	 * carts sorted ahead of a live one fill the whole listing allowance and the
-	 * live hold behind them is never reached. So, exactly as `#narrowCheckedOut`
-	 * does for a checked-out cart, the index alone is recomputed without the dead
-	 * candidates: lines and claims stay on the document, untouched.
-	 *
-	 * Safe for the same reason: a reservation that is no longer live never becomes
-	 * live again, so a candidate dropped here could never have been reaped. A later
-	 * write recomputes the index from the full document and re-arms the cart for
-	 * one more heal — one extra read and write, not a starvation. Best-effort: a
-	 * contended write is left for the next listing.
-	 *
-	 * NOT healed (accepted residual): a candidate whose reservation index is live
-	 * but which `#claimExpiry` still refuses — its inventory hold not `held`, or its
-	 * mutation locator missing. Telling those apart costs an inventory read per
-	 * line; they are crash residue, rare, and each costs only its own reads.
-	 * A settlement that stopped between its SKU decision and its index copy is
-	 * refused once: `expireHold` finishes the copy, and the next listing skips it.
+	 * Whether the SKU leaves a line's hold to expiry: still cart-held, or settled with
+	 * the copy into the index unfinished, which `expireHold` completes. Anything else
+	 * (adopted, or gone) is permanent.
 	 */
-	async #healDeadCandidates(cartId: string, dead: DeadCandidates): Promise<void> {
-		try {
-			await this.#casCart<void>("listExpired.heal", async () => {
-				const current = await this.#carts.getVersioned(cartId);
-				if (current === null) return casDone(undefined);
-				const doc = normalizeCartDoc(current.value);
-				if (doc.state !== "active") return casDone(undefined);
-				const lines = Object.fromEntries(
-					Object.entries(doc.lines).filter(
-						([, line]) =>
-							line.expiring !== undefined ||
-							line.reservationId === null ||
-							!dead.reservations.has(line.reservationId),
-					),
-				);
-				const mutations = Object.fromEntries(
-					Object.entries(doc.mutations).filter(
-						([key, record]) => record.expiring !== undefined || !dead.claims.has(key),
-					),
-				);
-				const holdExpiresAt = computeHoldExpiresAt({ lines, mutations });
-				if (holdExpiresAt === doc.holdExpiresAt) return casDone(undefined);
-				const written = await this.#carts.compareAndSet(cartId, current.revision, {
-					...doc,
-					holdExpiresAt,
-				});
-				return written.applied ? casDone(undefined) : CAS_RETRY;
-			});
-		} catch (err) {
-			if (!isStorageContentionError(err)) throw err;
-		}
+	async #owedToExpiry(index: ReservationIndexDoc, reservationId: string): Promise<boolean> {
+		const stock = await this.#inventoryDocs.get(index.sku);
+		return (
+			pendingSettlementOf(stock, reservationId) !== undefined ||
+			this.#holdIn(stock, index.idempotencyKey, reservationId)?.state === "held"
+		);
 	}
 
-	/** Whether a reservation is still live (indexed, not terminal) — the cheap
-	 *  half of `#claimExpiry`'s refusal, read here so a list never offers a hold
-	 *  the claim is certain to refuse. */
-	async #isLiveReservation(reservationId: string): Promise<boolean> {
-		const index = await this.#reservationIndex.get(reservationId);
-		return index !== null && index.terminalState === undefined;
+	/**
+	 * Remember each inspected terminal entry, so a deadline shared by many dead
+	 * entries can advance across bounded listings. Keep the lines and ledger for
+	 * readers. A new reservation replaces the line's flag, and an expiry token
+	 * always keeps its entry in the sweep. A racing cart write can retry next tick.
+	 */
+	async #healDeadCandidates(cartId: string, dead: DeadCandidates): Promise<void> {
+		const current = await this.#carts.getVersioned(cartId);
+		if (current === null) return;
+		const doc = normalizeCartDoc(current.value);
+		const lines = { ...doc.lines };
+		const mutations = { ...doc.mutations };
+		let changed = false;
+		for (const [key, line] of Object.entries(doc.lines)) {
+			if (
+				line.expiring === undefined &&
+				line.expiryIgnored !== true &&
+				line.reservationId !== null &&
+				dead.reservations.has(line.reservationId)
+			) {
+				lines[key] = { ...line, expiryIgnored: true };
+				changed = true;
+			}
+		}
+		for (const key of dead.claims) {
+			const record = doc.mutations[key];
+			if (
+				record?.kind === "add" &&
+				!record.completed &&
+				record.abandoned !== true &&
+				record.expiring === undefined &&
+				record.expiryIgnored !== true
+			) {
+				mutations[key] = { ...record, expiryIgnored: true };
+				changed = true;
+			}
+		}
+		if (!changed) return;
+		await this.#carts.compareAndSet(cartId, current.revision, {
+			...doc,
+			lines,
+			mutations,
+			holdExpiresAt: computeHoldExpiresAt({ lines, mutations }),
+		});
 	}
 
 	// -- cross-aggregate reads -------------------------------------------------

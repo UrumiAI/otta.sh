@@ -215,8 +215,8 @@ interrupted grouped commit. The outstanding marker count remains bounded by the
 largest unfinished batch on that SKU. A marker holds no units and is absent
 from live hold reads. The original reservation id can be replayed to finish archival even
 on an otherwise quiet SKU. Cart lifecycle reads and expiry recognize the SKU
-marker before archival. The expiry listing reads only the index, so a hold whose
-copy was interrupted is still offered. Expiry then finishes the copy, mints no
+marker before archival. The expiry listing offers a hold whose copy was
+interrupted. Expiry then finishes the copy, mints no
 token and moves no stock. Left alone, that hold would be offered on every tick and,
 at a small limit, keep live holds behind it waiting. An expiry that already has a
 token still completes. A hold found under a refused reserve key is rolled back,
@@ -474,7 +474,9 @@ stays `HOLD_EXPIRED`. If the release fails, the error propagates instead, becaus
 `HOLD_EXPIRED` sends the shopper to a fresh key and only a retry of the old one
 returns those units. The same holds for a process that dies between that debit and
 the release once the claim is retired: the sweep no longer lists it, so the units
-wait for one more retry. Under an unfinished token the next sweep returns them.
+wait for one more retry. Under an unfinished token the next sweep returns them only
+if that expiry has not already run its release step. If it has, the sweep only
+completes the retirement, and those units also wait for a retry of the key.
 
 **`adjustLine` converges, and the reconcile is a REPAIR.** The stored qty is
 re-derived from the hold the store just read (ADR-0019's R5), and the hold can move
@@ -516,6 +518,36 @@ per-arm predicate is re-applied to the fetched document — an outstanding claim
 contributes its `claimedAt`, which is always in the past. A cart can therefore be
 listed and yield nothing, which costs a read and changes no answer. `listExpired`
 pages, because the host clamps `limit` at 100.
+
+**The cron's listing is a bounded walk that resumes.** It asks before each page and
+each entry whether the tick can afford it, and saves where it stopped (page, cart,
+line or claim) in the sweep's existing KV state. The next tick continues there, and
+the walk wraps to the first page after the last. It reuses the page the due check
+read. A hold reached too late in a tick to expire is where the next tick starts. An
+entry whose lookup or expiry fails is stepped past and seen again on the next lap,
+so it cannot keep the ones behind it waiting. The place is trusted for five minutes
+after the state was last saved: if saves fail for longer than that, the walk starts
+from the first page, because a place nothing can move would hide every hold before
+it. Unbounded callers always start at the first page.
+
+**An add waiting for its debit is never taken for dead.** The reservation index is
+written before the stock debit, so a claim with no reserve key or no index has taken
+nothing YET. A retry of the key can still debit the stock and die before the cart
+line, and the claim is then the only thing that leads to that hold. So its deadline
+stays, in active and checked-out carts alike, and no cart row is written for it. The
+cron's walk also passes over an indexed claim with no hold while its reserve is
+undecided, so a debit in flight while it looks is found on a later lap. An unbounded
+caller is offered that claim and retires it, as before, and a debit that lands
+afterwards waits for a retry of the key.
+
+Two costs follow. A claim that never resumes is read again on every lap, for good,
+and its cart is never pruned.
+
+**What expiry can never act on is marked, not dropped.** A lapsed line or claim whose
+reservation is final, or whose hold an order adopted, gets `expiryIgnored` and leaves
+`holdExpiresAt`. The line and the ledger record stay for their readers. The mark is
+per entry, so a cart with many of them is worked through a few at a time. A new hold
+on the line replaces it, and an expiry token overrides it.
 
 ### Cart crash seams proven
 

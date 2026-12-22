@@ -569,19 +569,29 @@ export async function expireHolds(deps: CartDeps, at?: Date): Promise<number> {
 export async function expireHoldsBatch(
 	deps: CartDeps,
 	at?: Date,
-	options: SweepBatchOptions = {},
+	options: SweepBatchOptions & {
+		listExpired?: CartStore["listExpired"];
+		expireHold?: CartStore["expireHold"];
+	} = {},
 ): Promise<SweepBatchResult> {
 	const now = at ?? deps.clock.now();
 	const nowIso = now.toISOString();
 	const cutoff = cutoffIso(deps, now);
 
-	const expired = await deps.cartStore.listExpired(nowIso, cutoff, listLimitFor(options));
+	const listing = listLimitFor(options);
+	const expired =
+		options.listExpired === undefined
+			? await deps.cartStore.listExpired(nowIso, cutoff, listing)
+			: await options.listExpired(nowIso, cutoff, listing);
 	let reclaimed = 0;
 	let attempted = 0;
 	for (const hold of expired) {
 		if (!mayContinue(options, attempted)) return { count: reclaimed, drained: false };
 		attempted++;
-		const won = await deps.cartStore.expireHold(hold.reservationId, nowIso, cutoff);
+		const won =
+			options.expireHold === undefined
+				? await deps.cartStore.expireHold(hold.reservationId, nowIso, cutoff)
+				: await options.expireHold(hold.reservationId, nowIso, cutoff);
 		if (won) reclaimed++;
 	}
 	return { count: reclaimed, drained: true };

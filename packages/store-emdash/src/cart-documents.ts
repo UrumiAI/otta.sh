@@ -147,6 +147,8 @@ export interface CartLineDoc {
 	 * reports the expiry as won.
 	 */
 	expiring?: { token: string; at: string };
+	/** The sweep confirmed this attached reservation is permanently outside cart expiry. */
+	expiryIgnored?: true;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -177,6 +179,8 @@ export interface CartMutationRecord {
 	 * the stock with nothing left to find it. `abandoned` is set only afterwards.
 	 */
 	expiring?: { token: string; at: string };
+	/** The sweep confirmed the reserve for this key cannot leave a cart hold. */
+	expiryIgnored?: true;
 	/**
 	 * Set when the claim is no longer outstanding work, so it can never be listed
 	 * again: the sweep has reaped the hold it created, or (`abandonClaim`) its
@@ -304,10 +308,20 @@ export function computeHoldExpiresAt(doc: Pick<CartDoc, "lines" | "mutations">):
 		if (at !== null && (earliest === null || at < earliest)) earliest = at;
 	};
 	for (const line of Object.values(doc.lines)) {
-		if (line.reservationId !== null) consider(line.expiresAt);
+		if (
+			line.reservationId !== null &&
+			(line.expiring !== undefined || line.expiryIgnored !== true)
+		) {
+			consider(line.expiresAt);
+		}
 	}
 	for (const record of Object.values(doc.mutations)) {
-		if (record.kind === "add" && !record.completed && record.abandoned !== true) {
+		if (
+			record.kind === "add" &&
+			!record.completed &&
+			record.abandoned !== true &&
+			(record.expiring !== undefined || record.expiryIgnored !== true)
+		) {
 			consider(record.claimedAt);
 		}
 	}
