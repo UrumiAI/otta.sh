@@ -92,14 +92,15 @@ means that the new version has already written to this store. Do not reopen the 
 | Code | What happened |
 | --- | --- |
 | `hold_without_deadline` | An add took stock and never reached its cart line. |
+| `hold_long_expired` | A cart hold is more than 24 hours past its deadline, so expiry is not finding it. |
 | `pending_reserve_with_hold` | An add took stock and did not record its answer. |
 | `reserve_failure_with_hold` | An add was refused, but its stock was taken. |
 | `terminal_hold_residue` | A finished reservation still has its hold. With `"state": "committed"` the units were sold and the count is right. Otherwise they were never given back. |
 
 These units count as held, so the store sells fewer than it has. It never sells more. If the cart
 still remembers the add, its expiry gives the units back. **If it does not, no version gives them back
-by itself**: only the same request, sent again, does. The report cannot see carts, so it cannot tell
-the two apart.
+by itself.** The same request, sent again, returns many of them but not all, and none once that cart
+has checked out. The report cannot see carts, so it cannot tell these cases apart.
 
 1. The first time, stop: reopen the old version as UPGRADING describes. Write down each SKU and
    `qty`, and keep the list private.
@@ -107,7 +108,7 @@ the two apart.
 3. What remains is stranded. If every one is on your list, you may continue: the switch makes them
    neither better nor worse. Anything new goes on the list and you stop again.
 
-Do not add the units back by hand. If the original request is ever sent again, it returns them too,
+Do not add the units back by hand. If the original request is ever sent again, it can return them too,
 and the store would then sell units it does not have. There is no repair tool yet.
 
 ### Stop
@@ -145,7 +146,10 @@ order, cart and customer since. Keep the store closed while you decide.
 
 - That every old writer has stopped. That is what the drain checks are for.
 - That stock is right. It checks that the records agree with each other, not with your shelves.
-- What happened in carts, orders or payments. It does not read them.
+- What happened in carts, orders or payments. It does not read them, and it takes an order's own hold
+  as correct.
+- How old a copy is. A deadline is compared with the time you run the report. For a copy made
+  earlier, pass that time: `--now 2026-12-22T18:00:00Z`.
 - Anything about a store on Postgres. It reads SQLite only, and copying the table across has not
   been tried.
 
