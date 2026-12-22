@@ -613,6 +613,8 @@ export class EmdashCartStore implements CartStore {
 		firstPage?: QueryResult<CartDoc>,
 		scan?: {
 			position?: CartExpiryPosition;
+			/** Carts to a page. A position names a cart ON a page, so keep it across listings. */
+			pageSize?: number;
 			afterCandidate?: Map<string, CartExpiryPosition>;
 			error?: unknown;
 		},
@@ -634,7 +636,7 @@ export class EmdashCartStore implements CartStore {
 				(page === 0 ? firstPage : undefined) ??
 				(await this.#carts.query({
 					where: { holdExpiresAt: { lte: now } },
-					limit: Math.min(EXPIRY_PAGE_SIZE, limit),
+					limit: Math.min(EXPIRY_PAGE_SIZE, scan?.pageSize ?? limit),
 					cursor,
 				}));
 			// A cart can leave the due set between ticks. If the bookmarked cart is

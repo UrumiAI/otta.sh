@@ -1836,6 +1836,9 @@ export async function runCommerceSweeps(
 	};
 
 	let expiredCartPage: QueryResult<CartDoc> | undefined;
+	// One size for every page of the scan, whatever is left of the batch. The second
+	// pass would otherwise read a shorter page, and could miss the saved cart on it.
+	const expiredCartPageSize = Math.min(100, expiryLimit + 1);
 	const resumeCartExpiry = (next: CartExpiryPosition | undefined): void => {
 		const previous = state.cartExpiryPosition;
 		if (
@@ -1867,6 +1870,7 @@ export async function runCommerceSweeps(
 				const untried = new Map<string, CartExpiryPosition>();
 				const scan: NonNullable<Parameters<typeof stores.cartStore.listExpired>[4]> = {
 					position: state.cartExpiryPosition,
+					pageSize: expiredCartPageSize,
 					afterCandidate: untried,
 				};
 				const result = await expireHoldsBatch(
@@ -1938,7 +1942,7 @@ export async function runCommerceSweeps(
 					try {
 						expiredCartPage = await collectionOf<CartDoc>(storage, CARTS_COLLECTION).query({
 							where: { holdExpiresAt: { lte: nowIso } },
-							limit: Math.min(100, expiryLimit + 1),
+							limit: expiredCartPageSize,
 							cursor: state.cartExpiryPosition?.page,
 						});
 					} catch (err) {

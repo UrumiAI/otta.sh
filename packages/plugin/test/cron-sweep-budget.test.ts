@@ -1272,6 +1272,117 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		120_000,
 	);
 
+	// A leg its share stopped runs again in the same tick, with a smaller batch. That
+	// listing has to find the place the first one saved, however few holds it may take.
+	test.each(
+		(
+			[
+				[30, 0, 1, 12, 2, 3],
+				[100, 0, 0, 0, 1, 12],
+				[100, 0, 1, 20, 6, 5],
+				[600, 40, 14, 20, 4, 15],
+			] as const
+		).flatMap((row) => (["fail", "are refused"] as const).map((stuck) => [...row, stuck] as const)),
+	)(
+		"a leg that runs twice in a tick keeps its place: each hold is tried once a lap, in order (budget %i, %i ms a call; behind %i carts of %i waiting adds, %i of %i holds; the two holds in front %s)",
+		async (queries, callMs, waiting, adds, carts, holds, stuck) => {
+			const slow = new SimulatedClock();
+			const failing = new Set<string>();
+			const waitingAdds = new Set<string>();
+			const seen: string[] = [];
+			const h = await fixture(
+				"healthy",
+				(base) => {
+					const stocks = collectionOf<InventoryDoc>(base, INVENTORY_COLLECTION);
+					const locators = collectionOf<unknown>(base, CART_MUTATION_INDEX_COLLECTION);
+					const keys = collectionOf<unknown>(base, RESERVATION_KEYS_COLLECTION);
+					return slowStorage(
+						{
+							...base,
+							[INVENTORY_COLLECTION]: {
+								...stocks,
+								async compareAndSet(id: string, revision: string | null, data: InventoryDoc) {
+									if (failing.has(id)) throw new Error("stock write unavailable for one SKU");
+									return stocks.compareAndSet(id, revision, data);
+								},
+							},
+							// Each try of a hold starts by looking up the add that made it.
+							[CART_MUTATION_INDEX_COLLECTION]: {
+								...locators,
+								async get(id: string) {
+									seen.push(id);
+									return locators.get(id);
+								},
+							},
+							// Each look at an add still waiting for stock starts at its reserve key.
+							[RESERVATION_KEYS_COLLECTION]: {
+								...keys,
+								async get(id: string) {
+									if (waitingAdds.has(id)) seen.push(id);
+									return keys.get(id);
+								},
+							},
+						},
+						slow,
+						callMs,
+					);
+				},
+				queries,
+			);
+			try {
+				for (let i = 0; i < 2 + waiting + carts; i++) await h.carts.create(currency("USD"));
+				// The order the sweep reads them in: the stuck carts, the waiting adds, the rest.
+				const page = await collectionOf<CartDoc>(h.db.storage, CARTS_COLLECTION).query({
+					limit: 100,
+				});
+				const ids = page.items.map(({ id }) => id).filter((id) => id !== h.cartId);
+				const queue: string[] = [];
+				const good: string[] = [];
+				for (const [n, id] of ids.entries()) {
+					if (n >= 2 && n < 2 + waiting) {
+						for (let i = 0; i < adds; i++) {
+							const key = idempotencyKey(`WAITING-${String(n)}-${String(i)}`);
+							await h.carts.claimMutation({ key, cartId: id, kind: "add" });
+							waitingAdds.add(key);
+						}
+						continue;
+					}
+					for (let i = 0; i < (n < 2 ? 1 : holds); i++) {
+						const sku = toSku(`LAP-${String(n)}-${String(i).padStart(2, "0")}`);
+						await h.inventory.seedOnHand(sku, 1);
+						await h.attach(sku, sku, await h.reserve(sku, sku), id);
+						queue.push(sku);
+						if (n >= 2) good.push(sku);
+						else if (stuck === "fail") failing.add(sku);
+						// With no add to lead back to, the hold is listed and refused on every lap.
+						else await collectionOf(h.db.storage, CART_MUTATION_INDEX_COLLECTION).delete(sku);
+					}
+				}
+
+				const left = new Set(good);
+				const trace: number[] = [];
+				while (left.size > 0 && trace.length < 120) {
+					slow.reset();
+					await h.tickSummary("fresh", slow.read);
+					expect(slow.elapsed()).toBeLessThanOrEqual(SWEEP_TICK_BUDGET_MS);
+					const before = left.size;
+					for (const sku of left) if ((await h.inventory.getOnHand(sku)) === 1) left.delete(sku);
+					trace.push(before - left.size);
+				}
+				report(`lap at ${String(queries)}, 2 ${stuck}, ${String(waiting)} waiting`, trace, {});
+				expect(left.size).toBe(0);
+				const lap = seen.slice(0, seen.lastIndexOf(queue.at(-1)!) + 1);
+				expect(lap.filter((id) => !waitingAdds.has(id))).toEqual(queue);
+				// Every waiting add was passed on the way, and none again once a hold behind it was tried.
+				expect(new Set(lap.filter((id) => waitingAdds.has(id)))).toEqual(waitingAdds);
+				expect(lap.slice(lap.indexOf(good[0]!)).filter((id) => waitingAdds.has(id))).toEqual([]);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
 	test("a grouped commit crash and an interrupted dangling reserve fit alongside an in-flight expiry", async () => {
 		const h = await fixture();
 		try {

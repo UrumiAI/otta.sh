@@ -101,16 +101,17 @@ export function cartExpiryScanCases(bound: { readonly storage: StorageAccess }):
 	async function tick(
 		h: CartHarness,
 		scan: { position?: CartExpiryPosition },
-		options: { limit?: number; calls?: number; storage?: StorageAccess } = {},
+		options: { limit?: number; pageSize?: number; calls?: number; storage?: StorageAccess } = {},
 	): Promise<Tick> {
 		const counting = stoppingStorage(options.storage ?? bound.storage);
 		const allowed = options.calls ?? LISTING_CALLS;
 		const now = h.clock.now().toISOString();
 		const pass: {
 			position?: CartExpiryPosition;
+			pageSize?: number;
 			afterCandidate: Map<string, CartExpiryPosition>;
 			error?: unknown;
-		} = { position: scan.position, afterCandidate: new Map() };
+		} = { position: scan.position, pageSize: options.pageSize, afterCandidate: new Map() };
 		let holds: { reservationId: string }[] = [];
 		let error: unknown;
 		try {
@@ -327,6 +328,22 @@ export function cartExpiryScanCases(bound: { readonly storage: StorageAccess }):
 			expect(scan.position).toBeUndefined();
 			expect(seen.length).toBeGreaterThan(1);
 			expect(seen).toEqual([...new Set(seen)].toSorted());
+		});
+
+		it("finds the saved cart on its page when it may take fewer holds than there are carts before it", async () => {
+			const h = makeCartHarness(bound.storage);
+			for (const stock of ["SKU-1", "SKU-2", "SKU-3"]) await heldAdd(h, stock);
+			h.advance(PAST_TTL_MS);
+			const page = await carts().query({
+				where: { holdExpiresAt: { lte: h.clock.now().toISOString() } },
+				limit: 3,
+			});
+			const last = page.items[2]!;
+			const [key] = Object.keys(last.data.mutations);
+			const id = (await keys().get(key!))?.reservationId;
+			const scan: { position?: CartExpiryPosition } = { position: { cartId: last.id } };
+			expect(await tick(h, scan, { limit: 1, pageSize: 3 })).toMatchObject({ holds: [id], won: 1 });
+			expect(scan.position?.cartId).toBe(last.id);
 		});
 
 		it("reads the page from its start when the saved cart is no longer due", async () => {
