@@ -3795,6 +3795,24 @@ export function adminOrdersProductsClientContract(tier: CommerceClientTier): voi
 			expect("cursorRejected" in page).toBe(false);
 		});
 
+		test("equivalent UTC spellings give the same half-open order window", async () => {
+			const search = "adm-o-window-edge";
+			await tier.arrange.order({ orderId: search, buyerRef: "edge@example.test" });
+			const [order] = (await orders.listOrders({ search })).orders;
+			if (order === undefined) throw new Error("arranged order did not read back");
+			const second = order.createdAt.slice(0, 19);
+			for (const fraction of ["", ".0", ".000", ".000000"]) {
+				const edge = `${second}${fraction}Z`;
+				expect((await orders.listOrders({ search, from: edge })).orders).toEqual([order]);
+				expect((await orders.listOrders({ search, to: edge })).orders).toEqual([]);
+			}
+			for (const extra of ["1", "000001", "9999"]) {
+				const later = order.createdAt.replace("Z", `${extra}Z`);
+				expect((await orders.listOrders({ search, from: later })).orders).toEqual([]);
+				expect((await orders.listOrders({ search, to: later })).orders).toEqual([order]);
+			}
+		});
+
 		test("paging walks the filtered set by cursor, repeats no row, and keeps the same total", async () => {
 			for (const n of [1, 2, 3]) {
 				await tier.arrange.order({ orderId: `adm-o-page-${n}`, buyerRef: "page@example.test" });
@@ -5673,6 +5691,20 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 		});
 
 		// ── reporting: getOrdersByStatus ──────────────────────────────────
+
+		test("reports include both endpoints, even when the input is finer than milliseconds", async () => {
+			const orderId = "rep-time-edge";
+			await tier.arrange.order({ orderId, buyerRef: "edge@example.test" });
+			const order = await orders.getOrder(orderId);
+			if (order === null) throw new Error("arranged order did not read back");
+			const at = order.order.createdAt;
+			const later = at.replace("Z", "1Z");
+			const pending = async (from: string, to: string) =>
+				countOf(await reporting.getOrdersByStatus({ from, to }), "pending");
+			expect(await pending(at, at)).toBeGreaterThan(0);
+			expect(await pending(at, later)).toBe(await pending(at, at));
+			expect(await pending(later, later)).toBe(0);
+		});
 
 		test("orders-by-status counts EVERY state, with no allow-list, and omits the empty ones", async () => {
 			await tier.arrange.order({

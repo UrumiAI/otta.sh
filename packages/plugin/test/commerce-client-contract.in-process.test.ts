@@ -1030,6 +1030,187 @@ describe("in-process admin clients: the forged coupon cursor and the sku-conflic
 		await harness.close();
 	});
 
+	const REAL_INSTANT = "2024-02-29T23:59:59.123Z";
+	const IMPOSSIBLE_INSTANTS = [
+		"2026-02-29T00:00:00Z",
+		"2026-04-31T12:00:00.5Z",
+		"2024-02-29T24:00:00Z",
+	];
+
+	test("order windows and reports refuse impossible UTC dates at either end", async () => {
+		const orders = new InProcessAdminOrdersClient(harness.ctx);
+		const reports = new InProcessReportingSettingsClient(harness.ctx);
+		for (const at of IMPOSSIBLE_INSTANTS) {
+			await expectRefusal(orders.listOrders({ from: at }), "from");
+			await expectRefusal(orders.listOrders({ to: at }), "to");
+			await expectRefusal(reports.getOrdersByStatus({ from: at, to: REAL_INSTANT }), "from");
+			await expectRefusal(reports.getOrdersByStatus({ from: REAL_INSTANT, to: at }), "to");
+		}
+	});
+
+	test("all three lists refuse a cursor with an impossible date or a malformed filter", async () => {
+		const orders = new InProcessAdminOrdersClient(harness.ctx);
+		const real = REAL_INSTANT;
+		for (const [createdAt, filter, rejected] of [
+			[real, {}, false],
+			["2024-02-29T23:59:59.123000Z", {}, false],
+			["2024-02-29T23:59:59.123001Z", {}, true],
+			...IMPOSSIBLE_INSTANTS.map((at) => [at, {}, true] as const),
+			[real, [], true],
+			[real, { unknown: true }, true],
+			[real, { search: "\u0000" }, true],
+			[real, { search: "\ud800" }, true],
+			[real, { search: "🙌" }, false],
+		] as const) {
+			const options = (key: string) => ({
+				cursor: encodeToken({ pos: { createdAt, [key]: "row" }, filter, limit: 1 }),
+			});
+			expect((await orders.listOrders({}, options("id"))).cursorRejected === true).toBe(rejected);
+			expect((await products.listProducts({}, options("productId"))).cursorRejected === true).toBe(
+				rejected,
+			);
+			const coupons = rules.listCoupons({}, options("couponId"));
+			if (rejected) await expectRefusal(coupons, "cursor");
+			else expect((await coupons).coupons).toEqual([]);
+		}
+	});
+
+	test("cursor-only reads keep the token's predicate, explicit limits and filters must agree", async () => {
+		const orders = new InProcessAdminOrdersClient(harness.ctx);
+		const createdAt = "2024-02-29T23:59:59.123Z";
+		for (const limit of [0, 1, 3.5, 25, 100, 101]) {
+			const cursor = encodeToken({
+				pos: { createdAt, id: "row" },
+				filter: { states: ["paid", "pending"] },
+				limit,
+			});
+			const pageSize = Math.max(1, Math.min(100, Math.floor(limit)));
+			const filter = { states: ["pending", "paid", "pending"] };
+			expect((await orders.listOrders({}, { cursor })).cursorRejected).toBeUndefined();
+			expect(
+				(await orders.listOrders(filter, { cursor, limit: pageSize })).cursorRejected,
+			).toBeUndefined();
+			expect(
+				(await orders.listOrders(filter, { cursor, limit: pageSize === 1 ? 2 : 1 })).cursorRejected,
+			).toBe(true);
+			expect((await orders.listOrders({ states: ["paid"] }, { cursor })).cursorRejected).toBe(true);
+		}
+	});
+
+	test("a shipment dated on an impossible day is refused and the order does not ship", async () => {
+		const orders = new InProcessAdminOrdersClient(harness.ctx);
+		const orderId = "ship-impossible-day";
+		await sharedTierSeeders(harness.stores).order({
+			orderId,
+			buyerRef: "ship@example.test",
+			captured: { amountCents: 1500, providerRef: "pi_ship" },
+		});
+		const key = { idempotencyKey: "ship-processing" };
+		expect((await orders.transitionOrder(orderId, "processing", key)).ok).toBe(true);
+		const before = await orders.getOrder(orderId);
+		for (const shippedAt of ["2026-02-29T00:00:00.000Z", "2024-02-29T24:00:00Z"]) {
+			expect(
+				await orders.recordFulfillment(
+					orderId,
+					{ carrier: "Post", trackingNumber: "T-1", shippedAt, recordedBy: "ops" },
+					{ idempotencyKey: `ship-${shippedAt}` },
+				),
+			).toEqual({ ok: false, status: 400 });
+		}
+		expect(await orders.getOrder(orderId)).toEqual(before);
+	});
+
+	test("rows sharing one timestamp page exactly once, under tokens spelled as they always were", async () => {
+		const clock = new FixedClock(new Date("2026-03-04T05:06:07.089Z"));
+		const tied = await makeInProcessCommerce({ clock });
+		try {
+			const createdAt = clock.now().toISOString();
+			const orderList = new InProcessAdminOrdersClient(tied.ctx);
+			const productList = new InProcessAdminProductsClient(tied.ctx);
+			const couponList = new InProcessAdminRulesClient(tied.ctx, { clock });
+			const seed = sharedTierSeeders(tied.stores);
+			for (const n of [3, 1, 5, 2, 4]) {
+				const id = `tie-${n}`;
+				await seed.order({ orderId: id, buyerRef: "tie@example.test" });
+				await tied.client.upsertProductCommerce(
+					id,
+					{ sku: `SKU-${id}`, title: id, price: { amount: 500, currency: "USD" } },
+					`seed-${id}`,
+				);
+				const created = await couponList.createCoupon({
+					id,
+					code: `TIE-${n}`,
+					type: "fixed_amount",
+					amountCents: 100,
+					currency: "USD",
+				});
+				expect(created.ok).toBe(true);
+			}
+
+			type Page = { ids: string[]; next: string | null; total: number | undefined };
+			type Read = (opts: { cursor?: string; limit?: number }) => Promise<Page>;
+			const lists: [string, object, Read][] = [
+				[
+					"id",
+					{ search: "tie-" },
+					async (opts) => {
+						const page = await orderList.listOrders({ search: "tie-" }, opts);
+						expect(page.cursorRejected).toBeUndefined();
+						return { ids: page.orders.map((o) => o.id), next: page.nextCursor, total: page.total };
+					},
+				],
+				[
+					"productId",
+					{ search: "tie-" },
+					async (opts) => {
+						const page = await productList.listProducts({ search: "tie-" }, opts);
+						expect(page.cursorRejected).toBeUndefined();
+						return {
+							ids: page.products.map((p) => p.productId),
+							next: page.nextCursor,
+							total: page.total,
+						};
+					},
+				],
+				[
+					"couponId",
+					{},
+					async (opts) => {
+						const page = await couponList.listCoupons({}, opts);
+						return { ids: page.coupons.map((c) => c.id), next: page.nextCursor, total: page.total };
+					},
+				],
+			];
+			for (const [key, filter, read] of lists) {
+				const token = (id: string, limit?: number) =>
+					encodeToken({ pos: { createdAt, [key]: id }, filter, limit });
+				expect(await read({ limit: 2 }), key).toEqual({
+					ids: ["tie-5", "tie-4"],
+					next: token("tie-4", 2),
+					total: 5,
+				});
+				// The token's page size holds without a restated limit, and with it.
+				for (const opts of [{}, { limit: 2 }]) {
+					expect(await read({ ...opts, cursor: token("tie-4", 2) }), key).toEqual({
+						ids: ["tie-3", "tie-2"],
+						next: token("tie-2", 2),
+						total: 5,
+					});
+				}
+				expect(await read({ cursor: token("tie-2", 2) }), key).toEqual({
+					ids: ["tie-1"],
+					next: null,
+					total: 5,
+				});
+				// A token naming no limit takes the caller's, or the default.
+				expect((await read({ cursor: token("tie-4"), limit: 1 })).ids, key).toEqual(["tie-3"]);
+				expect((await read({ cursor: token("tie-4") })).ids, key).toHaveLength(3);
+			}
+		} finally {
+			await tied.close();
+		}
+	});
+
 	test("a coupon cursor that decodes but was not issued — bad position, unrevalidatable filter, not an object — is refused, never a restart", async () => {
 		for (const [id, code] of [
 			["cur-f-1", "CUR-F-ONE"],

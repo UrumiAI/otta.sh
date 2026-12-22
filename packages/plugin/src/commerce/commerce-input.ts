@@ -325,6 +325,14 @@ export function utcInstant(
 	return next.getUTCFullYear() <= 9999 ? next.toISOString() : null;
 }
 
+export function requireInstant(
+	field: string,
+	value: string,
+	precision: "ceil" | "floor" = "floor",
+): string {
+	return utcInstant(value, precision) ?? fail(field, "must be an ISO-8601 UTC instant");
+}
+
 /** Sync watermarks must already have canonical millisecond precision. */
 export function requireWatermark(field: string, value: string): string {
 	const iso = utcInstant(value);
