@@ -107,6 +107,32 @@ domain is a build-breaking bug, not a code-review nit.
 - **Orders snapshot price and title at purchase time.** A test asserts that editing a
   product after an order never rewrites that order's line items.
 
+**Solver checks (optional, not in CI).** With [uv](https://docs.astral.sh/uv/) installed, run
+`uv run scripts/check-invariants.py`. It needs no database and pins its own solver.
+
+It checks small hand-written models, **not the TypeScript**, and only the rules listed here. A
+pass does not show that the code matches a model. The contract, race and crash tests check the
+code.
+
+Models labeled **PROPOSED**, here and in the script and its output, describe behavior that is not
+on `main`:
+
+| Model | Status | Scope |
+|---|---|---|
+| Allocating an amount, and payment rounding to 10 | On `main` | The arithmetic only, not tax, coupon or refund sums |
+| Next edit timestamp | On `main` | Valid stored timestamps and clocks |
+| Refusing an exhausted edit timestamp | **PROPOSED** | Shows only that no later timestamp exists |
+| Stock counts | **PROPOSED** | One SKU, including room for every hold on a restock |
+| Stock movement replay | **PROPOSED** | One key, with claims that are never deleted |
+| Reservation settlement | **PROPOSED** | One reservation on one existing SKU, including a refused reserve |
+| Stock carried by a SKU rename | **PROPOSED** | One carry whose receipt on the new SKU is kept until the last replay |
+| Tax zone delete against rate create | Race on `main`; fence **PROPOSED** | Two rate creates and one zone delete, one attempt each |
+| Taking over and settling a tax rate id | **PROPOSED** | One old and one new create |
+
+The models assume atomic writes to one document and revisions that are never reused. They leave
+out records and writers from older versions, and whether an interrupted operation is ever
+retried. Each expected counterexample shows what goes wrong without one rule.
+
 ## 5. The plugin is sandbox-clean, and we prove it
 
 The plugin ships to other merchants' sites, so it must run under the sandbox with no
