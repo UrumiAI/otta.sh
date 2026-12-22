@@ -5,7 +5,7 @@ as a dependency, `@urumi.ai/otta-store`. Most releases need nothing from you: me
 Dependabot pull request and Workers Builds deploys it. Each version's release notes are in
 [`docs/release-notes/`](./docs/release-notes/).
 
-Two kinds of release need you.
+Three kinds of release need you.
 
 **A release that moves EmDash, Astro or React.** `@urumi.ai/otta-store` declares them as peer
 dependencies (EmDash and `@emdash-cms/cloudflare` exactly, the others to the minor), and the
@@ -30,6 +30,176 @@ and nothing is deployed: the store keeps running the last version that built. Fo
 section for each contract number between yours and the new one, in order, then set
 `template` to the new number and push. This message covers template-file changes only; a
 version move announces itself as above.
+
+**One that needs a coordinated cutover. Do not merge the Dependabot pull request first.** Such a
+release changes how stock is written, and the old and new versions must never write at the same
+time. The pull request looks like any other and its build passes, so nothing stops you from
+merging it: the release notes say when a release is one of these. Follow
+["Releases that change how stock is written"](#releases-that-change-how-stock-is-written).
+
+## Releases that change how stock is written
+
+Otta keeps each SKU's count, its holds and the record of recent stock movements in one document.
+A release can add something to that document that the previous version does not understand. If
+both versions write during the switch, the old one can miss a decision the new one made, and the
+count can end up wrong. So for these releases the store closes, the old version stops, and only
+then does the new one start. The first such change is the settlement of cart-held stock
+([ADR-0019](./adr/0019-commerce-aggregates-are-one-document-each.md), "Cart-held settlement").
+
+These steps are for a store made from the template. A store deployed by hand, and one on
+Postgres, are covered after them. **They were checked against Cloudflare's documentation and with
+Wrangler 4.131.1 on a local machine, never on a live Cloudflare account.** Plan for the store to
+be closed for an hour or more, at a quiet time.
+
+### Before you start
+
+1. **Leave the Dependabot pull request open**, and push nothing to the store's repository until
+   the switch. Any push to the production branch redeploys the store and turns its cron back on.
+2. **Stop branch builds.** In the dashboard: your Worker → **Settings** → **Build** → **Branch
+   control**, turn off **Enable Preview Builds** (older Workers call it builds for non-production
+   branches). Otherwise the open pull request can be built and run
+   [against your live database](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/).
+   If your Worker has [Previews](https://developers.cloudflare.com/workers/previews/), delete
+   every one that uses the store's database: closing the store does not close them.
+3. **Check that `wrangler.jsonc` says `"preview_urls": false`.** The template does. A
+   [Version URL](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/)
+   runs an old version on your production database, is on by default when `workers.dev` is on, and
+   leaves no logs. Leaving the setting out keeps whatever was set before, so it must be written.
+   If it is missing, add it to `wrangler.jsonc` in your working copy, and push that change to the
+   Dependabot pull request's own branch, never to the production branch.
+4. **Note the version that is live**: `npx wrangler deployments status`. The steps below call it
+   the old version.
+
+### Close the store
+
+1. In the store's repository, save this as `maintenance-worker.js`:
+
+   ```js
+   export default {
+     fetch() {
+       return new Response("The store is closed for a short upgrade. Please try again soon.\n", {
+         status: 503,
+         headers: { "Retry-After": "600", "Cache-Control": "no-store" },
+       });
+     },
+   };
+   ```
+
+2. Copy `wrangler.jsonc` to `wrangler.maintenance.jsonc` and change two values in the copy:
+   `"main"` to `"./maintenance-worker.js"`, and `"crons"` to `[]`. The
+   [empty list](https://developers.cloudflare.com/workers/configuration/cron-triggers/) is what
+   removes the cron; deleting the setting would leave it running. Keep everything else, above all
+   `name`, `preview_urls`, `workers_dev`, and any `routes`: this deploy applies them exactly as a
+   normal one does. If you turned `workers.dev` off only in the dashboard, write
+   `"workers_dev": false` in both files, or the deploy can turn it back on.
+3. Deploy the copy:
+
+   ```bash
+   npx wrangler deploy --config wrangler.maintenance.jsonc --keep-vars
+   ```
+
+   `--config` is right here, and only here. A normal deploy
+   [follows the build's own configuration](https://developers.cloudflare.com/workers/wrangler/configuration/#generated-wrangler-configuration);
+   naming a file skips that, so this uploads the small Worker and not your last build.
+   [`--keep-vars`](https://developers.cloudflare.com/workers/wrangler/commands/workers/#deploy)
+   keeps variables set in the dashboard. A deploy never deletes secrets.
+
+This closes the storefront, the admin, the webhooks and the cron together. Stripe retries a
+webhook that gets a 503.
+
+### Confirm that the old version has stopped
+
+Deploying does not stop work that is already running. A cron change takes
+[up to 15 minutes](https://developers.cloudflare.com/workers/configuration/cron-triggers/) to
+reach every location and a cron run can last
+[another 15](https://developers.cloudflare.com/workers/platform/limits/), so wait at least 30
+minutes. That is a minimum and proves nothing: a request has no time limit while its client stays
+connected. Then check **all** of these:
+
+- **The store answers 503**, on every address it has (your domain and, if it is on, `workers.dev`),
+  for the home page and for `/_emdash/admin`.
+- **Only the maintenance version is deployed**: `npx wrangler deployments status` shows one
+  version, at 100%, and it is not the old one.
+- **The old version's own address does not run it.** Request
+  `https://<first 8 characters of the old version's ID>-<worker>.<subdomain>.workers.dev/`. It
+  must not show the store.
+- **The old version is quiet.** In the dashboard, your Worker → **Metrics** → **Invocations by
+  version** shows none for the old version since the wait began, cron runs included.
+  `npx wrangler tail <worker> --version-id <old version ID>` watches it live. Neither is
+  complete: a request that is still running may not show until it ends, a busy tail is sampled,
+  and Version URLs cannot be logged at all.
+- **Otta's data is not changing.** Run this, wait at least five minutes, and run it again:
+
+  ```bash
+  npx wrangler d1 execute <your-database-name> --remote --command \
+    "SELECT collection, count(*) AS documents, max(updated_at) AS last_write, sum(instr('123456789abcdef', substr(revision, 1, 1)) * 1048576 + instr('123456789abcdef', substr(revision, 2, 1)) * 65536 + instr('123456789abcdef', substr(revision, 3, 1)) * 4096 + instr('123456789abcdef', substr(revision, 4, 1)) * 256 + instr('123456789abcdef', substr(revision, 5, 1)) * 16 + instr('123456789abcdef', substr(revision, 6, 1))) AS revisions FROM _plugin_storage WHERE plugin_id = 'otta' GROUP BY collection ORDER BY collection"
+  ```
+
+  It only reads. Every write gives a document a new random revision, so `revisions` changes even
+  when the number of documents does not. Every row must be the same both times.
+
+**If any check fails, keep the store closed, wait and repeat them all.** If the data keeps
+changing, something is still writing: find it before you go on, or stop the upgrade. Passing
+every check is good evidence, not a guarantee: a stalled old request could still write later.
+
+### Back up
+
+Record a [Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) bookmark and
+keep it somewhere safe: `npx wrangler d1 time-travel info <your-database-name>`. Cloudflare keeps
+7 days of history on Workers Free and 30 on Workers Paid. The bookmark can move on without any
+write by the store, so use the query above, not the bookmark, to see whether data changed.
+
+### Switch
+
+1. Do anything the release notes ask for before the switch.
+2. Run the data query once more. **If it differs from your last result, an old write arrived
+   late.** What you checked and backed up no longer describes the store: go back to "Confirm that
+   the old version has stopped", then take a new bookmark.
+3. Merge the Dependabot pull request. Workers Builds deploys the new version
+   to all traffic and restores the cron. Never split traffic between the two versions with a
+   gradual deployment.
+
+**To stop before the switch instead**, build and deploy the old version again by pushing an empty
+commit to the production branch (`git commit --allow-empty`). That is safe, because the new
+version has written nothing. A rollback in **Deployments** is not enough: it selects a version, and
+[cron triggers are deployed separately](https://developers.cloudflare.com/workers/versions-and-deployments/deployment-management/).
+
+### After the switch
+
+1. `npx wrangler deployments status` shows one version at 100%, and the cron is listed again under
+   the Worker's **Settings**.
+2. Load a product page, place a test order, and check that the product's stock went down by what
+   you ordered. Look again 30 minutes later, after the cron's maintenance work has run at least
+   twice: stock and orders should still agree.
+3. Delete `maintenance-worker.js` and `wrangler.maintenance.jsonc` once you are satisfied.
+
+**If the old version turns out to have written after the switch** (it appears in **Invocations by
+version**), close the store again, keep the data as it is, and compare the affected products' stock
+with a physical count before you reopen.
+
+### If something goes wrong
+
+- **You merged first, by mistake.** Do not roll back: the new version has already written, and the
+  old one does not understand what it wrote. Take a bookmark now, check that only the new version
+  is deployed, and compare stock with your orders, starting with products that sold during the
+  deploy.
+- **You need to go back after the switch.** Deploying the old version again is **not** safe on its
+  own, for the same reason, and a Worker rollback
+  [does not change the database](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
+  Restoring the bookmark does undo the new version's writes, but it also discards every order,
+  cart and customer since then. Close the store and prefer a fixed new version.
+
+### A site deployed by hand, or on Postgres
+
+**By hand** (DEPLOYMENT.md §2.1 to §2.5): the same steps, run in `sites/staging`, copying
+`wrangler.local.jsonc` instead of `wrangler.jsonc`, and passing `--config wrangler.local.jsonc` to
+the other `wrangler` commands. Merging Otta's code into your checkout deploys nothing. The switch
+is your own build and plain `wrangler deploy` (§2.1), with `"preview_urls": false` in
+`wrangler.local.jsonc` first: `sites/staging/wrangler.jsonc` does not set it.
+
+**On Postgres:** the same order. Stop **every** process that runs the store, scheduled jobs
+included, and confirm that none is left and that no database session of theirs is open. Back up
+with `pg_dump`, then start only the new version. Never do a rolling restart.
 
 ## Deploying this repository's `sites/staging` by hand
 

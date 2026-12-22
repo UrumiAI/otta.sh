@@ -65,6 +65,7 @@ import {
 	parkCall,
 	withCollection,
 } from "../helpers/fault-injection.js";
+import { inventoryAdjustReplayCases } from "../inventory-adjust-replay-cases.js";
 import { INVENTORY_LAYOUT } from "../inventory-collections.js";
 import { useD1Storage } from "./describe-d1.js";
 
@@ -72,6 +73,7 @@ import { useD1Storage } from "./describe-d1.js";
 const NOW = "2026-07-10T00:00:00.000Z";
 
 const bound = useD1Storage(INVENTORY_LAYOUT);
+inventoryAdjustReplayCases(bound);
 
 /** The real, undecorated collection a wrapper decorates. */
 const raw = (name: string): StorageCollection => {
@@ -203,15 +205,8 @@ describe("(c) the inventory compare-and-set landed and the terminal answer was n
 	});
 });
 
-describe("(e) prune-before-terminal is the forbidden order [d1]", () => {
-	/**
-	 * This cannot be injected, because the store does not do it. So it is pinned
-	 * from the other side: the terminal write is PARKED, and while it is parked the
-	 * hold must still be LIVE. It must never be weakened into "a replay works" — a
-	 * store that pruned first and recorded the outcome afterwards would pass every
-	 * replay case above and fail exactly here.
-	 */
-	it("commit parks its terminal write: the hold is still live while parked, and the prune follows", async () => {
+describe("(e) the SKU decision stays durable until archived [d1]", () => {
+	it("commit parks its index write: the hold is already spent", async () => {
 		await seed("SKU-E1", 5);
 		const key = idempotencyKey("k-e1");
 		const first = await makeStore().reserve("SKU-E1", 2, key);
@@ -223,9 +218,7 @@ describe("(e) prune-before-terminal is the forbidden order [d1]", () => {
 		);
 		await parked.arrived;
 
-		// THE ORDERING ASSERTION. The terminal write has not committed yet, so the
-		// prune cannot have happened: the hold is live and the count is unchanged.
-		expect(await holdCount("SKU-E1")).toBe(1);
+		expect(await holdCount("SKU-E1")).toBe(0);
 		expect(await onHand("SKU-E1")).toBe(3);
 		expect((await reverseIndex().get(first.reservationId))?.terminalState).toBeUndefined();
 		// And the replay answer is ALREADY durable on the key document.
@@ -239,7 +232,7 @@ describe("(e) prune-before-terminal is the forbidden order [d1]", () => {
 		expect(await onHand("SKU-E1")).toBe(3);
 	});
 
-	it("release parks its terminal write: the units are still off the shelf while parked", async () => {
+	it("release parks its index write: the units are already back", async () => {
 		await seed("SKU-E2", 5);
 		const key = idempotencyKey("k-e2");
 		const first = await makeStore().reserve("SKU-E2", 2, key);
@@ -251,10 +244,8 @@ describe("(e) prune-before-terminal is the forbidden order [d1]", () => {
 		);
 		await parked.arrived;
 
-		// THE ORDERING ASSERTION: units are returned by the prune, and the prune has
-		// not run, because the terminal record has not landed.
-		expect(await onHand("SKU-E2")).toBe(3);
-		expect(await holdCount("SKU-E2")).toBe(1);
+		expect(await onHand("SKU-E2")).toBe(5);
+		expect(await holdCount("SKU-E2")).toBe(0);
 		expect((await reverseIndex().get(first.reservationId))?.terminalState).toBeUndefined();
 
 		parked.release();
@@ -302,17 +293,15 @@ describe("(g) a partial commitMany across 3 SKUs [d1]", () => {
 			InjectedCrashError,
 		);
 
-		// SKU 1 fully committed; SKU 2 terminal-but-unpruned; SKU 3 untouched.
+		// SKU 1 fully committed; SKU 2 still held; SKU 3 untouched.
 		expect(await holdCount(SKUS[0])).toBe(0);
 		expect(await onHand(SKUS[0])).toBe(8);
 		expect(await holdCount(SKUS[1])).toBe(1);
-		expect((await reverseIndex().get(id2))?.terminalState).toBe("committed");
+		expect((await reverseIndex().get(id2))?.terminalState).toBeUndefined();
 		expect(await holdCount(SKUS[2])).toBe(1);
 		expect((await reverseIndex().get(id3))?.terminalState).toBeUndefined();
 
-		// THE REVERSED-ORDER ASSERTION, for the SKU caught mid-settle: its terminal
-		// record exists while its hold is still live, so a same-key reserve replay is
-		// answered terminally instead of decrementing again.
+		// The interrupted decision left the reserve answer and held stock intact.
 		const store = makeStore();
 		expect(await store.reserve(SKUS[1], 2, idempotencyKey(KEYS[1]))).toEqual({
 			ok: true,
@@ -326,10 +315,6 @@ describe("(g) a partial commitMany across 3 SKUs [d1]", () => {
 		expect(await store.commitMany(ids)).toEqual({ lost: [] });
 		expect(await holdCount(SKUS[2])).toBe(0);
 		expect(await onHand(SKUS[2])).toBe(8);
-		// `commitMany` skips an id that is ALREADY terminal, so the singular `commit`
-		// any replayer runs is what completes SKU 2 — exactly once.
-		expect(await holdCount(SKUS[1])).toBe(1);
-		await expect(store.commit(id2)).resolves.toBeUndefined();
 		expect(await holdCount(SKUS[1])).toBe(0);
 		await expect(store.commit(id2)).resolves.toBeUndefined();
 

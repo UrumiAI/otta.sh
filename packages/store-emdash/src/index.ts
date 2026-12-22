@@ -98,6 +98,7 @@ export {
 	OutboxEntryUnlocatableError,
 	isPaymentRefConflictError,
 	isReservationNotReleasableError,
+	InventoryMovementRecoveryError,
 	isReservationReleaseLostError,
 	isScanPageLimitError,
 	OrderIdCollisionError,

@@ -72,10 +72,9 @@
  *
  * An intent whose `completedAt` is `null` is the marker that work is owed; each
  * completion is idempotent and callable by ANY replayer, which is what makes a
- * partial batch safe. The commit completion drives the **singular** `commit` per
- * id rather than re-running `commitMany`, because ADR-0019 §2 is explicit that
- * `commitMany` SKIPS an already-`committed` id: a SKU caught between its terminal
- * record and its prune is finished by the singular call, never by the batch.
+ * partial batch safe. The commit completion drives the singular `commit` per
+ * id. Both commit paths finish pruning a hold whose terminal record was written
+ * before the previous attempt stopped.
  *
  * ## The refund ceiling is one write on this document
  *
@@ -1120,10 +1119,8 @@ export class EmdashOrderStore implements OrderStore {
 	 * Complete the COMMIT intent the `→ paid` flip recorded, driving the
 	 * **singular** `commit` per reservation id.
 	 *
-	 * It is deliberately not a re-run of `commitMany`: ADR-0019 §2 records that
-	 * `commitMany` skips only an already-`committed` id — leaving its hold live in
-	 * the aggregate — so a SKU caught between its terminal record and its prune is
-	 * finished by the singular call and by nothing else.
+	 * A replay finishes pruning a hold whose terminal record is already committed
+	 * and commits any reservations the earlier attempt did not reach.
 	 *
 	 * **It completes only while the order is `paid`.** The commit intent means "this
 	 * order's money arrived, so its holds are spent"; on any other state the flip
