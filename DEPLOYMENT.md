@@ -1349,7 +1349,7 @@ than 300 empty carts a day never fully catches up; the rest wait their turn, unt
 deactivations, about 33,400 rows written; see "Rows written, and the daily repair cap" below), and
 so does the Reports backfill (#572, below). All three together write about 81,000–86,000 rows a
 day, which leaves about 14,000–19,000 for the store's traffic and the sweep's own cursor and
-tick-state writes.
+tick-state writes (about 480–600 rows a day on an idle store; see "The sweep's bookmarks" below).
 
 `stranded-holds` is a one-off repair (#631): it reads the inventory until one whole pass releases
 nothing, then records `done` in its kv cursor (`cron:sweep:cursor:stranded-holds`) and costs one kv
@@ -1666,7 +1666,7 @@ Together the three capped legs bound the sweep's **daily rows written on Free** 
 33,400 (200 syncs and the reserve of 30 deactivations) and the Reports backfill about 15,900–21,200
 (100 days of three or four writes). That leaves about 14,000–19,000 (13,610–18,910) of D1 Free's
 100,000 for the store's own traffic (carts, checkouts, orders, admin edits) and the sweep's own
-cursor and tick-state writes. On the deploy day of a new index layout none of the three spends its
+cursor and tick-state writes (about 480–600 on an idle store). On the deploy day of a new index layout none of the three spends its
 allowance (see "Deploying the Reports month cache" above). All three caps key off the **Background
 work per minute** setting the same way — 50 or less counts as Free — and all three are derived from
 the index model, not measured on D1. Overlapping ticks can pass the day's repair cap by at most one
@@ -1763,6 +1763,34 @@ under your plan's per-invocation limit after the host's own share.**
 A leg the budget did not reach is listed as deferred and runs on a later tick — that is not a
 failure, and a backlog (say, hundreds of expired holds after an outage) drains over several
 ticks. Five deferrals in a row of the same leg log a warning.
+
+**The sweep's bookmarks.** Each scan's place, the daily counts and the cadence stamps are kept
+between ticks in the plugin's `ctx.kv` (EmDash's `options` table), one key each, under
+`cron:sweep:cursor:`. The host stops waiting for a slow tick but does not cancel it, so two ticks
+can overlap. A tick saves a bookmark only over the revision it read (EmDash's `compareAndSet`), so
+a late tick never puts an older bookmark back over a newer one. Its save is dropped, with one
+`cron sweep cursor not saved` warning, and is not retried. A bookmark that cannot be **read** is
+never taken for "none stored": that would make every scan due at once and start a capped leg on a
+new daily allowance.
+
+| Condition | What happens | Recovery |
+| --- | --- | --- |
+| One bookmark read or save fails | It is logged (`cron sweep cursor read failed` / `write failed`). A scan whose bookmark could not be read fails visibly and does no work. After a failed save the scan's work still counts as done, and some of it may be checked again, which changes nothing. | A failed read: the scan's next fifteen-minute cadence. A failed save: its next run. |
+| The cadence state (`cron:sweep:cursor:state`) cannot be read | Orders and holds still expire, and emails, intent cancels and hold completions still run. Every maintenance leg waits, reported as deferred. On Workers Free a late refund may not resume, because it no longer leads a tick; one past the age limit is still handed to a human. A failing order's back-off is unknown too, so it may be retried every tick, ahead of others. No daily allowance starts again. | Automatic, from the last saved bookmarks |
+| Bookmarks can be read but not saved | Each tick stays within its query budget, but **a daily cap is not guaranteed**: finished work cannot be counted. Scans repeat their last stretch. | Automatic once saves work |
+| Two ticks overlap | The late tick's count is lost, so a cap can be passed by one run's work. | None needed |
+| A release from before this rule is still running beside this one | It saves unconditionally, so it can still overwrite a newer bookmark. A late save from this release loses to it. | Complete once the older version has stopped |
+| Ordinary `ctx.kv` calls fail but the conditional ones work | The sweep runs, on the Free preset (the setting cannot be read). | Automatic |
+
+EmDash 1.5.0, the oldest version Otta supports, has the conditional calls. On a host whose `ctx.kv`
+lacks them the sweep falls back to plain reads and writes, and logs once per process that
+overlapping ticks are not protected.
+
+Reading or saving a bookmark is one query. On D1 a save writes one row, two when it creates the
+bookmark, and none when it is lost or nothing changed (read from `meta.rows_written` on local D1,
+`cron-bookmark-d1-rows.test.ts`). An idle store on the Free preset saved 482–585 bookmarks a day,
+482–594 rows, in a two-day simulation on SQLite, with and without a CMS. That run had no shopper
+traffic and was not measured on a deployed store.
 
 **Order emails: every timeout counts as an attempt.** Each send gets at most 5 s, or what is
 left of the outbox's share of the tick, whichever is sooner — and that limit covers the whole

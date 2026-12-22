@@ -88,7 +88,7 @@ import {
 import { CRITICAL_LEGS, minimumQueryBudget } from "../src/cron/sweeps.js";
 import plugin from "../src/plugin.js";
 import type { PluginContext } from "../src/types.js";
-import { fakeCms } from "./cron-sweep-fixtures.js";
+import { fakeCms, memoryKv } from "./cron-sweep-fixtures.js";
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 
 const MINUTE_MS = 60_000;
@@ -1180,29 +1180,13 @@ function context(
 	seed: Record<string, unknown> = {},
 	onKvCall?: () => void,
 ): PluginContext {
-	const kv = new Map<string, unknown>(Object.entries(seed));
 	return {
 		http: {
 			fetch() {
 				throw new Error("a sweep must not make an HTTP request");
 			},
 		},
-		kv: {
-			async get<T>(key: string): Promise<T | null> {
-				onKvCall?.();
-				return kv.has(key) ? (kv.get(key) as T) : null;
-			},
-			async set(key: string, value: unknown): Promise<void> {
-				onKvCall?.();
-				kv.set(key, value);
-			},
-			async delete(key: string): Promise<boolean> {
-				return kv.delete(key);
-			},
-			async list(): Promise<Array<{ key: string; value: unknown }>> {
-				return [...kv].map(([key, value]) => ({ key, value }));
-			},
-		},
+		kv: memoryKv(seed, onKvCall),
 		storage: store,
 		// A CMS in which every product exists, so `product-orphans` and
 		// `product-reconcile` run (and are budgeted) like any scan here rather than

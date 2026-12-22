@@ -37,7 +37,7 @@
 import type { StorageAccess, StorageCollection } from "../src/index.js";
 import { collectionOf } from "../src/index.js";
 import Database from "better-sqlite3";
-import { PluginStorageRepository } from "emdash";
+import { OptionsRepository, PluginStorageRepository } from "emdash";
 import { runMigrations } from "emdash/db";
 import { Kysely, PostgresDialect, sql, SqliteDialect } from "kysely";
 import pg from "pg";
@@ -130,6 +130,29 @@ export function hostShapedCollection<T>(repo: StorageCollection<T>): StorageColl
 			});
 			return { items: result.items, cursor: result.cursor, hasMore: result.hasMore };
 		},
+	};
+}
+
+/**
+ * `ctx.kv` over the host's own `options` rows: its `OptionsRepository`, under the key
+ * prefix its `createKVAccess` (not exported) gives this plugin. Settings keys, which
+ * the host routes elsewhere, are not handled. `reset()` leaves this table alone.
+ */
+export function makeHostKv(db: DialectStorage["db"]) {
+	const options = new OptionsRepository(db);
+	const at = (key: string): string => `plugin:${PLUGIN_ID}:${key}`;
+	return {
+		get: async <T>(key: string) => await options.get<T>(at(key)),
+		set: async (key: string, value: unknown) => await options.set(at(key), value),
+		getVersioned: async <T>(key: string) => await options.getVersioned<T>(at(key)),
+		compareAndSet: async (key: string, expectedRevision: string | null, value: unknown) =>
+			await options.compareAndSet(at(key), expectedRevision, value),
+		delete: async (key: string) => await options.delete(at(key)),
+		list: async (prefix = "") =>
+			[...(await options.getByPrefix(at(prefix)))].map(([name, value]) => ({
+				key: name.slice(at("").length),
+				value,
+			})),
 	};
 }
 

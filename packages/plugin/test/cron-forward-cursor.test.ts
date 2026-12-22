@@ -40,6 +40,7 @@ import {
 	type SweepCursorStore,
 	type SweepLeg,
 } from "../src/cron/index.js";
+import type { KvAccess, PluginContext } from "../src/types.js";
 import { BACKGROUND_WORK_KEY } from "../src/cron/background-work-setting.js";
 import { MAINTENANCE_LEG_INTERVAL_MS } from "../src/cron/sweeps.js";
 import {
@@ -84,6 +85,35 @@ beforeEach(async () => {
  *  ticking after the leg first finishes, to see it run again (#787 review). */
 const SETTLE_TICKS = 2 * (MAINTENANCE_LEG_INTERVAL_MS / MINUTE_MS) + 1;
 
+/** `kv`, refusing the unconditional pair for a bookmark: the sweep must reach those by
+ *  revision. `onSave` sees each bookmark save the host answered. */
+function bookmarksByRevisionOnly(
+	kv: KvAccess,
+	onSave: (name: string, applied: boolean) => void = () => undefined,
+): KvAccess {
+	const refuse = (key: string): void => {
+		if (key.startsWith(CURSOR_KEY_PREFIX)) throw new Error(`unconditional kv call for ${key}`);
+	};
+	return {
+		...kv,
+		async get<T>(key: string) {
+			refuse(key);
+			return await kv.get<T>(key);
+		},
+		async set(key, value) {
+			refuse(key);
+			await kv.set(key, value);
+		},
+		async compareAndSet(key, expectedRevision, value) {
+			const result = await kv.compareAndSet!(key, expectedRevision, value);
+			if (key.startsWith(CURSOR_KEY_PREFIX)) {
+				onSave(key.slice(CURSOR_KEY_PREFIX.length), result.applied);
+			}
+			return result;
+		},
+	};
+}
+
 /**
  * Tick minute by minute on Free until a tick RUNS `leg` to completion, then on for
  * `SETTLE_TICKS` more: how many ticks the first completion took (`null` if it never
@@ -97,16 +127,19 @@ async function ticksToFinish(
 	given: SweepCursorStore | "kv",
 	within: number,
 	onTick?: (cursor: string | null, tick: number) => Promise<void>,
+	onSave?: (name: string, applied: boolean) => void,
 ): Promise<{ ticks: number | null; relapses: number[]; trail: string }> {
 	const counter: CallCounter = { calls: 0 };
-	const ctx = sweepContext(storage, counter, { [BACKGROUND_WORK_KEY]: FREE });
+	const base = sweepContext(storage, counter, { [BACKGROUND_WORK_KEY]: FREE });
+	const ctx: PluginContext =
+		given === "kv" ? { ...base, kv: bookmarksByRevisionOnly(base.kv, onSave) } : base;
 	// "kv": the DEFAULT cursor store — `ctx.kv`, every read and write counted against
 	// the tick's calls, as in production. Read here between ticks, outside the count.
 	const cursors: SweepCursorStore =
 		given === "kv"
 			? {
-					read: async (name) => ctx.kv.get<string>(`${CURSOR_KEY_PREFIX}${name}`),
-					write: async (name, value) => ctx.kv.set(`${CURSOR_KEY_PREFIX}${name}`, value),
+					read: async (name) => base.kv.get<string>(`${CURSOR_KEY_PREFIX}${name}`),
+					write: async (name, value) => base.kv.set(`${CURSOR_KEY_PREFIX}${name}`, value),
 				}
 			: given;
 	await cursors.write(
@@ -412,6 +445,7 @@ describe("order-sku-index over an instant far larger than one Free tick reads (#
 		vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
 			if (String(args[0]).includes("order-sku-index:page")) refused.push(String(args[0]));
 		});
+		const saves = { applied: 0, lost: 0 };
 		const orders = collectionOf<OrderDoc>(storage, ORDERS_COLLECTION);
 		const pointerIds: string[] = [];
 		for (let i = 0; i < THREE_SKU; i++) {
@@ -434,6 +468,10 @@ describe("order-sku-index over an instant far larger than one Free tick reads (#
 			"order-sku-index",
 			"kv",
 			THREE_SKU_WITHIN,
+			undefined,
+			(name, applied) => {
+				if (name === "order-sku-index:page") saves[applied ? "applied" : "lost"]++;
+			},
 		);
 		expect(
 			ticks,
@@ -442,6 +480,9 @@ describe("order-sku-index over an instant far larger than one Free tick reads (#
 		expect(relapses, `ran incomplete again after finishing\n${trail}`).toEqual([]);
 		// The leg keeps a call back for the page cursor's write, as for its own cursor's.
 		expect(refused).toEqual([]);
+		// And the hint really was saved, by revision, with no other tick to lose to.
+		expect(saves.applied).toBeGreaterThan(0);
+		expect(saves.lost).toBe(0);
 		expect(await missing(pointerIds)).toEqual([]);
 	}, 600_000);
 

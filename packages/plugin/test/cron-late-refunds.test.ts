@@ -25,6 +25,7 @@ import {
 	SWEEP_LEGS,
 	type SweepCursorStore,
 } from "../src/cron/sweeps.js";
+import { placeLapsedOrder } from "./cron-sweep-fixtures.js";
 import {
 	makeInProcessCommerce,
 	type InProcessCommerceHarness,
@@ -189,6 +190,42 @@ describe("cron late-refunds", () => {
 		});
 		const refunds = await h.stores.orderStore.listRefunds(toOrderId("lr-lead"));
 		expect(refunds.map((r) => r.status)).toEqual(["recorded"]);
+	});
+
+	test("while the cadence state cannot be read no refund LEADS a Free tick, and a stale one is still ESCALATED", async () => {
+		const stripe = new FakePaymentGateway({ id: "stripe" });
+		await stuckLateRefund("lr-unread", stripe);
+		stripe.clearRefundResult();
+		const calls = stripe.refundCalls.length;
+		vi.spyOn(console, "error").mockImplementation(() => undefined);
+		const cursors = memoryCursors();
+		const unreadable: SweepCursorStore = {
+			read: async (name) => {
+				if (name === "state") throw new Error("D1_ERROR: timed out");
+				return await cursors.read(name);
+			},
+			write: async (name, value) => await cursors.write(name, value),
+		};
+		const tick = async (hours: number) =>
+			await runCommerceSweeps(h.ctx, SWEEP_TASK_NAME, {
+				now: new Date(Date.now() + hours * 3_600_000),
+				queryBudget: 30,
+				gateways: { stripe },
+				cursors: unreadable,
+			});
+
+		// Whether it already led this interval is unknown, so it takes its ordinary turn:
+		// behind an expiry, where on this preset its unit does not fit.
+		const lapsed = await placeLapsedOrder(h.ctx.storage!, "ahead", soon());
+		await tick(2);
+		expect((await h.stores.orderStore.getById(toOrderId(lapsed.id)))?.state).toBe("expired");
+		expect(stripe.refundCalls).toHaveLength(calls);
+		expect(cursors.writes).toBe(0);
+
+		await tick(4 * 24);
+		expect(stripe.refundCalls).toHaveLength(calls);
+		const refunds = await h.stores.orderStore.listRefunds(toOrderId("lr-unread"));
+		expect(refunds.map((r) => r.status)).toEqual(["unverified"]);
 	});
 
 	test("on Paid it never LEADS — it just runs last — and a Free lead is capped at ONE unit", async () => {
