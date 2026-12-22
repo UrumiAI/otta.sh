@@ -4,7 +4,12 @@ import { defineTool } from "../tool.js";
 import { instantInput, MONEY_NOTE, readOrRefuse } from "./common.js";
 
 const RANGE =
-	"The range is half-open: `from` is included, `to` is not. At most 400 days wide; `from` after `to` is refused.";
+	"Both ends are included, to the millisecond. Orders are timed to the millisecond, so a finer `from` rounds up and a finer `to` rounds down. To cover whole days, end at 23:59:59.999Z on the last day. For back-to-back ranges, give `to` in whole milliseconds and start the next range one millisecond later. At most 400 days wide; `from` after `to` is refused.";
+
+/** The digits finer than a millisecond, which `Date.parse` drops. They sort as text. */
+function finerDigits(instant: string): string {
+	return /\.\d{3}(\d*[1-9])0*Z$/.exec(instant)?.[1] ?? "";
+}
 
 /**
  * The range, refused before any read when `from` is after `to`: the reporting
@@ -15,7 +20,7 @@ const RANGE =
 function range(input: { from: string; to: string }): { from: string; to: string } {
 	const from = Date.parse(input.from);
 	const to = Date.parse(input.to);
-	if (!Number.isNaN(from) && !Number.isNaN(to) && from > to) {
+	if (from > to || (from === to && finerDigits(input.from) > finerDigits(input.to))) {
 		toolFailure("INVALID_INPUT", "`from` is after `to`: the range is empty. Swap them.", {
 			field: "from",
 		});

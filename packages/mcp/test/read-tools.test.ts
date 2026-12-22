@@ -2,7 +2,22 @@
  * The read-only tools, driven through `withMcp`'s routes over a real SQLite
  * document store with one product, one order and one coupon seeded.
  */
+import {
+	cents,
+	currency as toCurrency,
+	idempotencyKey,
+	orderId as toOrderId,
+	productId as toProductId,
+	sku as toSku,
+} from "@urumi.ai/otta-domain";
+import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import { createOttaPlugin, STRIPE_WEBHOOK_SECRET_KEY } from "@urumi.ai/otta-plugin";
+import {
+	EmdashInventoryStore,
+	EmdashOrderStore,
+	EmdashReportingStore,
+	uuidIdGen,
+} from "@urumi.ai/otta-store-emdash";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { OTTA_MCP_TOOLS, withMcp, type McpRouteEntry } from "../src/index.js";
 import { makeAdminHarness, type AdminHarness } from "./helpers/admin-harness.js";
@@ -24,12 +39,12 @@ afterAll(async () => {
 });
 
 /** Call a tool the way EmDash does, resolving to its result or its thrown error. */
-async function call(name: string, input: unknown = {}): Promise<any> {
+async function call(name: string, input: unknown = {}, ctx = harness.ctx): Promise<any> {
 	const route = plugin.routes[`mcp/${name}`] as McpRouteEntry | undefined;
 	if (route === undefined) throw new Error(`no route mcp/${name}`);
 	return route.handler(
 		{ input, request: new Request("http://x"), user: { name: "Ada" } } as never,
-		harness.ctx,
+		ctx,
 	);
 }
 
@@ -223,7 +238,7 @@ describe("reports", () => {
 			expect(err.details).toEqual({ field: "from" });
 		},
 	);
-	test("from equal to to is an empty range, not a refusal", async () => {
+	test("from equal to to is one instant, not a refusal: empty when no order was placed then", async () => {
 		const at = "2026-06-01T00:00:00.000Z";
 		expect(await call("reports_orders_by_status", { from: at, to: at })).toEqual({ items: [] });
 	});
@@ -232,7 +247,119 @@ describe("reports", () => {
 			"INVALID_INPUT",
 		);
 	});
+
+	describe.each([
+		["reports_revenue", "revenueOrderCount"],
+		["reports_orders_by_status", "orderCount"],
+		["reports_top_products", "qtySold"],
+	])("%s does what its description says about the ends of a range", (name, count) => {
+		/** How many orders the tool counts from `from` to `to`. */
+		const counted = async (from: string, to: string, ctx = harness.ctx): Promise<number> =>
+			(await call(name, { from, to }, ctx)).items.reduce((n: number, i: any) => n + i[count], 0);
+		const placed = async (): Promise<string> =>
+			(await call("orders_get", { orderId: SEED.orderId })).order.createdAt;
+
+		test("the description: both ends included, finer times rounded", () => {
+			const { description } = OTTA_MCP_TOOLS.find((t) => t.name === name)!;
+			expect(description).toContain("Both ends are included, to the millisecond.");
+			expect(description).toContain("a finer `from` rounds up and a finer `to` rounds down");
+			expect(description).toContain("give `to` in whole milliseconds");
+			expect(description).not.toMatch(/half-open|`to` is not/);
+		});
+
+		test("an order placed exactly at both ends is counted", async () => {
+			const at = await placed();
+			expect(await counted(at, at)).toBe(1);
+		});
+
+		test("a finer `to` rounds down onto the order, a finer `from` rounds up past it", async () => {
+			const at = await placed();
+			const finer = at.replace("Z", "9Z");
+			expect(await counted(at, finer)).toBe(1);
+			expect(await counted(finer, `${at.slice(0, 4)}-12-31T23:59:59.999Z`)).toBe(0);
+		});
+
+		test("back-to-back ranges one millisecond apart count the order at the join once", async () => {
+			const at = await placed();
+			const before = new Date(Date.parse(at) - 1).toISOString();
+			expect(await counted(`${at.slice(0, 4)}-01-01T00:00:00.000Z`, before)).toBe(0);
+			expect(await counted(at, `${at.slice(0, 4)}-12-31T23:59:59.999Z`)).toBe(1);
+		});
+
+		test("back-to-back ranges count an order on each side of the join once each", async () => {
+			const joined = await makeAdminHarness();
+			try {
+				await placeOrder(joined, "before-join", "2026-07-01T23:59:59.999Z");
+				await placeOrder(joined, "after-join", "2026-07-02T00:00:00.000Z");
+				const first = ["2026-07-01T00:00:00.000Z", "2026-07-01T23:59:59.999Z"] as const;
+				const second = ["2026-07-02T00:00:00.000Z", "2026-07-02T23:59:59.999Z"] as const;
+				expect(await counted(...first, joined.ctx)).toBe(1);
+				expect(await counted(...second, joined.ctx)).toBe(1);
+				expect(await counted(first[0], second[1], joined.ctx)).toBe(2);
+			} finally {
+				await joined.close();
+			}
+		});
+
+		test("the last millisecond of year 9999 is an empty range, not the whole history", async () => {
+			const last = "9999-12-31T23:59:59.999Z";
+			expect(await call(name, { from: last, to: last.replace("Z", "9Z") })).toEqual({ items: [] });
+		});
+
+		test("`from` after `to` inside one millisecond is refused too", async () => {
+			const backwards = { from: "2026-06-01T00:00:00.0009Z", to: "2026-06-01T00:00:00.0001Z" };
+			const err = (await failure(name, backwards)) as { code: string; details?: unknown };
+			expect(err.code).toBe("INVALID_INPUT");
+			expect(err.details).toEqual({ field: "from" });
+		});
+
+		test.each([
+			["2026-06-01T00:00:00.0001Z", "2026-06-01T00:00:00.0009Z"],
+			["2026-06-01T00:00:00.00010Z", "2026-06-01T00:00:00.0001Z"],
+			["2026-06-01T00:00:00Z", "2026-06-01T00:00:00.0001Z"],
+		])("%s to %s is in order, so it is answered", async (from, to) => {
+			expect(await call(name, { from, to })).toEqual({ items: [] });
+		});
+	});
 });
+
+/** One paid order for one unit, placed at exactly `at`. */
+async function placeOrder({ ctx }: AdminHarness, id: string, at: string): Promise<void> {
+	const storage = ctx.storage!;
+	const clock = new FixedClock(new Date(at));
+	const idGen = uuidIdGen;
+	const orders = new EmdashOrderStore({
+		storage,
+		inventory: new EmdashInventoryStore({ storage, idGen, clock }),
+		idGen,
+		clock,
+		reporting: new EmdashReportingStore({ storage, clock }),
+	});
+	const currency = toCurrency("USD");
+	await orders.createFromCart({
+		orderId: toOrderId(id),
+		cartId: null,
+		currency,
+		idempotencyKey: idempotencyKey(id),
+		holdExpiresAt: "2099-01-01T00:00:00.000Z",
+		buyerRef: "buyer@example.test",
+		paymentMethod: "stripe",
+		lines: [
+			{
+				productId: toProductId("join-prod"),
+				sku: toSku("JOIN-SKU"),
+				title: "Join",
+				unitPrice: cents(100),
+				currency,
+				quantity: 1,
+				fulfillmentKind: "digital",
+				reservationId: null,
+			},
+		],
+		totals: { subtotal: cents(100), total: cents(100), currency },
+	});
+	await orders.markPaid(toOrderId(id));
+}
 
 describe("settings_get", () => {
 	test("reports secrets as set / not_set and never their value", async () => {
