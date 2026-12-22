@@ -387,10 +387,15 @@ export class EmdashCartStore implements CartStore {
 					`the line recorded for cart mutation ${input.key} no longer exists and cannot be recreated`,
 				);
 			}
-			// The sweep has already reaped this claim's hold and retired the claim: a
-			// late replay must not put a line back over returned stock. Re-read on
-			// EVERY attempt, so a reaping that lands mid-retry is still seen.
-			if (recorded?.abandoned === true && input.reservationId !== null) {
+			// The sweep has retired this claim, or holds the token to: a late replay must
+			// not put a line back over returned stock, and a line attached under a token
+			// would be deleted when that expiry completes. Re-read on EVERY attempt, so a
+			// reaping that lands mid-retry is still seen.
+			if (
+				(recorded?.abandoned === true || recorded?.expiring !== undefined) &&
+				input.reservationId !== null
+			) {
+				await this.#releaseRefusedAdd(input.reservationId, input.key);
 				throw new HoldExpiredError(input.reservationId);
 			}
 			// Why bounding `abandoned` records (`CART_ABANDONED_LEDGER_SIZE`) is safe:
@@ -1053,6 +1058,21 @@ export class EmdashCartStore implements CartStore {
 		const stamped = await this.#inventory.stampHoldDeadline(reservationId, expiresAt);
 		if (!stamped) throw new HoldExpiredError(reservationId);
 		return { reserveKey: index.idempotencyKey };
+	}
+
+	/**
+	 * Return what a retry of an expired add has just taken. When the first attempt
+	 * stopped before its stock debit, the expiry had nothing to return and the retry's
+	 * reserve makes that debit now, for a line that can never be written.
+	 *
+	 * Only the hold this add's own key reserved, and only while it is cart-held:
+	 * `releaseHeld` leaves an adopted or committed one alone and returns units once. A
+	 * failure PROPAGATES. `HOLD_EXPIRED` tells the shopper to start again with a fresh
+	 * key, and a retry of this key is the only thing that comes back for these units.
+	 */
+	async #releaseRefusedAdd(reservationId: string, key: IdempotencyKey): Promise<void> {
+		const index = await this.#reservationIndex.get(reservationId);
+		if (index?.idempotencyKey === key) await this.#inventory.releaseHeld(reservationId);
 	}
 
 	async #holdOf(
