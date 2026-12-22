@@ -2,7 +2,7 @@ import { cents, currency as toCurrency, money } from "../money/cents.js";
 import type { IdempotencyKey, ProductId, Sku } from "../money/ids.js";
 import type { Clock } from "../ports/clock.js";
 import { NO_TITLE, resolveTitleWrite } from "../product-commerce/title-write.js";
-import { nextWatermark } from "../product-commerce/next-watermark.js";
+import { nextWatermark, validateCommerceClock } from "../product-commerce/next-watermark.js";
 import {
 	upsertChangesOwnedFields,
 	upsertVariantChangesOwnedFields,
@@ -219,7 +219,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			throw new MissingProductIdError();
 		}
 
-		const now = this.#clock.now();
+		const now = validateCommerceClock(this.#clock.now());
 		const existing = this.#rows.get(input.productId);
 
 		if (existing !== undefined) {
@@ -244,9 +244,6 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			this.#assertProductSkuFreeOfVariants(input.sku);
 			// THE SKU-RENAME RULE — before the row is replaced, so a refusal leaves
 			// the stored row exactly as it was (the adapters' rollback).
-			if (input.sku !== undefined && existing.sku !== null) {
-				this.#carrySkuStock(existing.sku, input.sku);
-			}
 			const applied: ProductCommerce = {
 				...existing,
 				sku: input.sku !== undefined ? input.sku : existing.sku,
@@ -270,6 +267,9 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 					? nextWatermark(existing.updatedAt, now)
 					: existing.updatedAt,
 			};
+			if (input.sku !== undefined && existing.sku !== null) {
+				this.#carrySkuStock(existing.sku, input.sku);
+			}
 			this.#rows.set(input.productId, updated);
 			return updated;
 		}
@@ -412,6 +412,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		this.#assertProductSkuFreeOfVariants(input.sku);
 		// THE SKU-RENAME RULE — only an APPLYING edit reaches here (every zero-row
 		// branch returned above), so a replay/stale/not_found never moves stock.
+		const updatedAt = nextWatermark(existing.updatedAt, validateCommerceClock(this.#clock.now()));
 		if (input.sku !== undefined && existing.sku !== null) {
 			this.#carrySkuStock(existing.sku, input.sku);
 		}
@@ -435,7 +436,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			productKind: nextKind,
 			downloadAsset: nextAsset === null ? null : { ...nextAsset },
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt,
 		};
 		this.#rows.set(input.productId, updated);
 		return { ok: true, product: updated };
@@ -526,7 +527,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			...existing,
 			active: true,
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt: nextWatermark(existing.updatedAt, validateCommerceClock(this.#clock.now())),
 		});
 		this.#activeWatermark.set(productId, contentUpdatedAt);
 	}
@@ -551,7 +552,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			...existing,
 			active: false,
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt: nextWatermark(existing.updatedAt, validateCommerceClock(this.#clock.now())),
 		});
 		this.#activeWatermark.set(productId, contentUpdatedAt);
 	}
@@ -569,12 +570,13 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		const existing = this.#rows.get(productId);
 		if (existing === undefined) return; // unknown product_id: no-op.
 		if (existing.deletedAt !== null) return; // already deleted: stable no-op.
+		const now = validateCommerceClock(this.#clock.now());
 		this.#rows.set(productId, {
 			...existing,
 			active: false,
-			deletedAt: this.#clock.now(),
+			deletedAt: now,
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt: nextWatermark(existing.updatedAt, now),
 		});
 	}
 
@@ -599,7 +601,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			sku: keep ? s : null,
 			deletedAt: null,
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt: nextWatermark(existing.updatedAt, validateCommerceClock(this.#clock.now())),
 		});
 		// The draft's gate watermark: a publish older than the restore is stale. It
 		// never moves BACKWARDS, so a newer publish's watermark survives a late restore.
@@ -759,6 +761,10 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		input: UpsertProductVariantInput,
 		key: IdempotencyKey,
 	): Promise<ProductVariant> {
+		return this.#upsertVariant(input, key);
+	}
+
+	#upsertVariant(input: UpsertProductVariantInput, key: IdempotencyKey): ProductVariant {
 		if (typeof input.productId !== "string" || input.productId.length === 0) {
 			throw new MissingProductIdError();
 		}
@@ -766,7 +772,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			throw new MissingVariantKeyError();
 		}
 		const id = InMemoryProductCommerceStore.#variantId(input.productId, input.variantKey);
-		const now = this.#clock.now();
+		const now = validateCommerceClock(this.#clock.now());
 		const existing = this.#variants.get(id);
 
 		if (existing !== undefined) {
@@ -914,6 +920,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		//    product-level writers.
 		this.#assertVariantSkuFree(input);
 		// THE SKU-RENAME RULE — only an APPLYING edit reaches here.
+		const updatedAt = nextWatermark(existing.updatedAt, validateCommerceClock(this.#clock.now()));
 		if (input.sku !== undefined && existing.sku !== null) {
 			this.#carrySkuStock(existing.sku, input.sku);
 		}
@@ -922,7 +929,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 			sku: input.sku !== undefined ? input.sku : existing.sku,
 			price: input.price !== undefined ? input.price : existing.price,
 			idempotencyKey: key,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt,
 		};
 		this.#variants.set(id, updated);
 		return { ok: true, variant: updated };
@@ -937,6 +944,15 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		key: IdempotencyKey,
 		contentUpdatedAt: string,
 	): Promise<void> {
+		this.#deactivateVariant(productId, variantKey, key, contentUpdatedAt);
+	}
+
+	#deactivateVariant(
+		productId: ProductId,
+		variantKey: string,
+		key: IdempotencyKey,
+		contentUpdatedAt: string,
+	): void {
 		const id = InMemoryProductCommerceStore.#variantId(productId, variantKey);
 		const existing = this.#variants.get(id);
 		if (existing === undefined) return; // unknown variant: no row minted.
@@ -947,12 +963,13 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		if (existing.contentUpdatedAt !== null && existing.contentUpdatedAt > contentUpdatedAt) {
 			return; // a delayed "the row is gone" never orphans a newer declaration.
 		}
+		const now = validateCommerceClock(this.#clock.now());
 		this.#variants.set(id, {
 			...existing,
-			orphanedAt: this.#clock.now(),
+			orphanedAt: now,
 			idempotencyKey: key,
 			contentUpdatedAt,
-			updatedAt: nextWatermark(existing.updatedAt, this.#clock.now()),
+			updatedAt: nextWatermark(existing.updatedAt, now),
 		});
 	}
 
@@ -970,28 +987,35 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 				throw new MissingVariantKeyError();
 			}
 		}
-		for (const declare of input.declares) {
-			await this.upsertVariant(
-				{
-					productId: input.productId,
-					variantKey: declare.variantKey,
-					...(declare.title !== undefined ? { title: declare.title } : {}),
-					contentUpdatedAt: input.contentUpdatedAt,
-				},
-				declare.key,
-			);
-		}
-		if (input.orphanKey === null) return;
-		const declared = new Set(input.declares.map((declare) => declare.variantKey));
-		for (const variant of this.#variants.values()) {
-			if (variant.productId !== input.productId) continue;
-			if (declared.has(variant.variantKey) || variant.orphanedAt !== null) continue;
-			await this.deactivateVariant(
-				input.productId,
-				variant.variantKey,
-				input.orphanKey(variant.variantKey),
-				input.contentUpdatedAt,
-			);
+		const previous = this.#variants;
+		this.#variants = new Map(previous);
+		try {
+			for (const declare of input.declares) {
+				this.#upsertVariant(
+					{
+						productId: input.productId,
+						variantKey: declare.variantKey,
+						...(declare.title !== undefined ? { title: declare.title } : {}),
+						contentUpdatedAt: input.contentUpdatedAt,
+					},
+					declare.key,
+				);
+			}
+			if (input.orphanKey === null) return;
+			const declared = new Set(input.declares.map((declare) => declare.variantKey));
+			for (const variant of this.#variants.values()) {
+				if (variant.productId !== input.productId) continue;
+				if (declared.has(variant.variantKey) || variant.orphanedAt !== null) continue;
+				this.#deactivateVariant(
+					input.productId,
+					variant.variantKey,
+					input.orphanKey(variant.variantKey),
+					input.contentUpdatedAt,
+				);
+			}
+		} catch (err) {
+			this.#variants = previous;
+			throw err;
 		}
 	}
 

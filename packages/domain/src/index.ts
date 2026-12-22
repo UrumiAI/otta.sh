@@ -751,7 +751,13 @@ export {
 	upsertChangesOwnedFields,
 	upsertVariantChangesOwnedFields,
 } from "./product-commerce/upsert-owned-fields.js";
-export { nextWatermark, nextWatermarkIso } from "./product-commerce/next-watermark.js";
+export {
+	EditWatermarkError,
+	matchesEditWatermark,
+	nextWatermark,
+	nextWatermarkIso,
+	validateCommerceClock,
+} from "./product-commerce/next-watermark.js";
 export {
 	HoldExpiredError,
 	type AdjustLineInput,
