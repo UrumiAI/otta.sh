@@ -4,18 +4,23 @@
 store, run this check and switch. This page explains the two scripts it uses, what each finding
 means, and whether you can go on.
 
-Neither script changes anything in the store. You need Python 3.9 or newer, Node, and the Wrangler
-login you deploy with. The scripts were tested on local D1 databases with Wrangler 4.110.0 and
+Neither script changes anything in the store. The copy needs Python 3.9 or newer, Node, the store's
+own Wrangler (`npm install` puts it there) and the login you deploy with. The report needs only
+Python and the copy. The scripts were tested on local D1 databases with Wrangler 4.110.0 and
 4.131.1, one with a product search table. **They have never been run against a live D1 database.**
 
 ## Copy the records
 
 `scripts/copy-inventory-snapshot.py` copies the documents the report reads into a new local SQLite
-file. Run it from the store's repository, so that it uses the store's own Wrangler:
+file. Run it from the store's repository, so that it uses the store's own Wrangler. `check` is this
+attempt's own folder, as UPGRADING sets it up:
 
 ```bash
-python3 ../otta-release/scripts/copy-inventory-snapshot.py <your-database-name> ../otta-check/first.sqlite
+check=../otta-check/attempt-1
+python3 ../otta-release/scripts/copy-inventory-snapshot.py <your-database-name> "$check/first.sqlite"
 ```
+
+It never writes over a file, so **every new attempt needs a new folder**. Keep the earlier ones.
 
 It asks for pages of rows through `wrangler d1 execute --remote --json`, and every query only
 reads. D1's own export is no use here: Cloudflare
@@ -26,7 +31,8 @@ It copies plugin `otta` and six collections: `inventory`, `reservation_keys`, `r
 `inventory_movements`, `product_commerce` and `sku_owners`. For each one it compares the number of
 documents, their size and the sum of their revisions before the first page, after the last page and
 in the local file. If any of them differ, it stops and leaves no file. `--compare <earlier file>`
-also checks every document's revision and contents against an earlier copy.
+also checks every document's revision and contents against an earlier copy. If that finds a change,
+the new file stays, but do not use it: start a new attempt.
 
 | Exit | Meaning |
 | --- | --- |
@@ -40,7 +46,7 @@ database, add `--local .wrangler/state`.
 ## Run the report
 
 ```bash
-python3 ../otta-release/scripts/check-inventory-cutover.py ../otta-check/second.sqlite > ../otta-check/report.json
+python3 ../otta-release/scripts/check-inventory-cutover.py "$check/second.sqlite" > "$check/report.json"
 echo $?
 ```
 
@@ -48,10 +54,17 @@ echo $?
 | --- | --- | --- |
 | 0 | `no_findings` | Continue. |
 | 1 | `review` | Look up every code under `counts` below. |
-| 2 | `inconclusive` | Stop. `error` says why. |
+| 2 | `inconclusive` | Stop. `error` says why. It is not a clean result, and says nothing about which version has written. |
 
-`counts` covers everything. `examples` lists the documents behind it, at most 100 unless you raise
-`--examples`.
+`counts` covers everything. `examples` lists the documents behind it, and can be incomplete in two ways:
+
+- **Findings left out.** It stops at 100. `examples_omitted` says how many are missing. If that is not
+  0, add `--examples 1000000` to the command above and run it again on the same copy.
+- **Values cut short.** A value longer than 240 characters is cut there and ends in `…`. Two
+  different SKUs can look the same that way. The full value is in the copy.
+
+Never compare two reports, or decide that a finding is one you know, from a list with either problem.
+[The list of held units](#1-list-every-held-reservation) below checks for both.
 
 The report stops with exit 2 above 100,000 documents, 64 MiB or 30 seconds. A large healthy store
 can pass those, so the copy script prints the report command with higher limits when they are
@@ -64,11 +77,19 @@ only the codes and their counts.
 
 ## Decide
 
-Go through the three lists in order. One finding from "Stop" is enough to stop.
+Look up **every** code under `counts` in the three lists below. The worst one decides.
+
+- Any code is under "Stop", or in none of the lists: stop.
+- Any code is under "Held units": stop, and reconcile every reservation it names. Only a later attempt
+  that meets [every condition there](#3-decide-on-a-new-attempt) can go on.
+- Every code is under "Continue": go on with the switch.
+
+**Stopping never decides whether the old version may reopen.** Only what has already run does. Follow
+[Stop before the switch](../../UPGRADING.md#stop-before-the-switch) each time.
 
 ### Continue
 
-The new version finishes these, or they hold no stock.
+The new version finishes these by itself, or they hold no stock.
 
 | Code | What happened | After the switch |
 | --- | --- | --- |
@@ -84,8 +105,10 @@ The new version finishes these, or they hold no stock.
 `settlement_marker` and `owner_withdrawal_pending` are ordinary interruptions too, and the new
 version finishes them the next time that reservation or SKU is used. **But only the new version writes
 them.** Before the first switch to a version with this check, either one, or `settlement_conflict`,
-means that the new version has already written to this store. Do not reopen the old version. Follow
-"You merged first, by mistake" in UPGRADING.
+means that the new version has already written to this store. Do not switch and do not reopen the old
+version: keep the store closed and follow
+[Stop before the switch](../../UPGRADING.md#stop-before-the-switch). A report without these codes does
+not show the opposite, because the new version clears them as it finishes.
 
 ### Held units
 
@@ -97,19 +120,112 @@ means that the new version has already written to this store. Do not reopen the 
 | `reserve_failure_with_hold` | An add was refused, but its stock was taken. |
 | `terminal_hold_residue` | A finished reservation still has its hold. With `"state": "committed"` the units were sold and the count is right. Otherwise they were never given back. |
 
-These units count as held, so the store sells fewer than it has. It never sells more. If the cart
-still remembers the add, its expiry gives the units back. **If it does not, no version gives them back
-by itself.** The same request, sent again, returns many of them but not all, and none once that cart
-has checked out. The report cannot see carts, so it cannot tell these cases apart.
+These units count as held, so the store sells fewer than it has. It never sells more. If the cart still
+remembers the add, its expiry gives the units back. **If it does not, no version gives them back by
+itself.** The same request, sent again, returns many of them but not all, and none once that cart has
+checked out. The switch does not repair them, and there is no repair tool yet.
 
-1. The first time, stop: reopen the old version as UPGRADING describes. Write down each SKU and
-   `qty`, and keep the list private.
-2. Try the upgrade again a day or more later. What has gone was still being finished.
-3. What remains is stranded. If every one is on your list, you may continue: the switch makes them
-   neither better nor worse. Anything new goes on the list and you stop again.
+The report cannot see carts or orders, so it cannot tell these cases apart. **Do not switch on the
+attempt that first shows them.** First follow
+[Stop before the switch](../../UPGRADING.md#stop-before-the-switch). Then account for every
+reservation, one by one.
 
-Do not add the units back by hand. If the original request is ever sent again, it can return them too,
-and the store would then sell units it does not have. There is no repair tool yet.
+None of these shows that units are stranded, or that a hold is one you have already looked at:
+
+- a day, or any other time, has passed;
+- the same SKU has the same quantity held: it can be another customer's reservation;
+- the list is shorter than last time, or most of it is familiar.
+
+#### 1. List every held reservation
+
+This prints one line for each: the reservation, the code, its state, the full SKU, the quantity and
+the full request key. It reads the SKU and key from the copy, so none is cut short. If findings are
+missing or a reservation cannot be read, it prints only a message and there is no list.
+
+```bash
+python3 - "$check/second.sqlite" "$check/report.json" > "$check/held.txt" <<'PY'
+import json, pathlib, sqlite3, sys
+
+HELD = ("hold_without_deadline", "hold_long_expired", "pending_reserve_with_hold",
+        "reserve_failure_with_hold", "terminal_hold_residue")
+copy, report = pathlib.Path(sys.argv[1]).resolve(strict=True), json.load(open(sys.argv[2]))
+if report.get("examples_omitted") != 0:
+    sys.exit("No list: the report is incomplete. If examples_omitted is not 0, add --examples 1000000.")
+db, lines = sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True), []
+for found in report["examples"]:
+    if found["code"] in HELD:
+        row = db.execute("SELECT data FROM _plugin_storage WHERE plugin_id = 'otta' AND "
+                         "collection = 'reservation_index' AND id = ?", (found["reservation"],)).fetchone()
+        if row is None:
+            sys.exit("No list: a reservation cannot be read in full. Ask for help.")
+        index = json.loads(row[0])
+        lines.append(json.dumps([found["reservation"], found["code"], found.get("state"),
+                                 index["sku"], found["qty"], index["idempotencyKey"]]))
+for line in sorted(lines):
+    print(line)
+PY
+```
+
+#### 2. Find the cart or order behind each one
+
+Put the reservations in this query, each in single quotes with commas between. It only reads, but it
+reads every cart and order once for each reservation, so ask about a few at a time in a large store.
+
+```bash
+npx wrangler d1 execute <your-database-name> --remote --command \
+  "WITH held AS (SELECT id, json_extract(data, '$.idempotencyKey') AS request FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'reservation_index' AND id IN ('<reservation>', '<reservation>')) SELECT held.id AS reservation, found.collection, found.id, json_extract(found.data, '$.state') AS state FROM held LEFT JOIN _plugin_storage AS found ON found.plugin_id = 'otta' AND ((found.collection IN ('orders', 'carts') AND instr(found.data, held.id) > 0) OR (found.collection = 'carts' AND EXISTS (SELECT 1 FROM json_each(found.data, '$.mutations') AS step WHERE step.key = held.request AND json_extract(step.value, '$.completed') = 0 AND json_extract(step.value, '$.abandoned') IS NULL))) ORDER BY held.id"
+```
+
+Every reservation you asked about must come back, with an empty `collection` when nothing refers to it.
+
+| Code and state | What the query finds | What it means |
+| --- | --- | --- |
+| `terminal_hold_residue`, `committed` | One order, paid or shipped and not cancelled or refunded, with that SKU and quantity | **Sold.** The count is right: only a leftover note says "held". These units are not missing, so never count them as stranded. |
+| `terminal_hold_residue`, `committed` | Anything else | Not explained. |
+| Any other | An order | Not explained. The order may own these units. |
+| Any other | A cart | Not explained yet. The cart still has the add, so its expiry can return the units. |
+| Any other | Nothing | **Perhaps stranded.** Check it against the shelf. |
+
+For units that may be stranded, compare the SKU with the shelf. This reads the store's numbers, also
+while the store is closed:
+
+```bash
+npx wrangler d1 execute <your-database-name> --remote --command \
+  "SELECT id AS sku, json_extract(data, '$.onHand') AS on_hand, (SELECT sum(json_extract(value, '$.qty')) FROM json_each(data, '$.holds')) AS held FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'inventory' AND id IN (SELECT json_extract(data, '$.sku') FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'reservation_index' AND id IN ('<reservation>', '<reservation>'))"
+```
+
+The shelf should hold `on_hand` plus `held`, minus the units on "Sold" lines for that SKU, plus the units
+in paid orders you have not shipped yet. `held` covers open carts, unpaid orders and the stranded units.
+**If the shelf differs, or stock moved while you counted, those units are not explained.**
+
+Write down what you found beside each line, and keep it with `held.txt`.
+
+#### 3. Decide on a new attempt
+
+If any reservation is not explained, stay on the version you have. Ask for help with the codes and
+counts, or try again once its cart has finished.
+
+Otherwise close the store again and make a complete new attempt: new folder, new copies, new report,
+new list. If the list has any lines, go on only if **all** of these hold:
+
+1. You ran the query again for every reservation in the **new** list, with the store closed. An order
+   or a cart can have taken one since.
+2. Every line is sold, or stranded with a shelf count that agrees with this attempt's numbers. Your
+   earlier notes help only with a line that is the same in both lists, from the reservation to the
+   request key. This shows the lines that are not:
+
+   ```bash
+   diff ../otta-check/attempt-1/held.txt ../otta-check/attempt-2/held.txt
+   ```
+
+   A line marked `>` is new or changed. Treat it as one you have never seen.
+3. Whoever answers for the stock accepts that the stranded units stay off sale after the switch, for
+   as long as there is no repair.
+
+If one line fails, or you are not sure, stop again.
+
+**Never add the units back by hand.** If the original request is ever sent again, it can return them
+too, and the store would then sell units it does not have.
 
 ### Stop
 
@@ -117,27 +233,44 @@ Every other code, including any that starts with `invalid_`, `unlinked_` or `dup
 `_conflict`, `_review` or `_mismatch` (except `transfer_receipt_history_review` above). The records
 disagree or cannot be read, and neither the report nor the new version can say which one is right.
 
-Reopen the old version, keep the copy and the report, and ask for help with the codes and counts. Do
-not edit documents, delete them or correct counts to make a finding go away: that destroys the only
+Do not switch. Follow [Stop before the switch](../../UPGRADING.md#stop-before-the-switch), which says
+whether the old version may reopen, keep the whole folder, and ask for help with the codes and counts.
+Do not edit documents, delete them or correct counts to make a finding go away: that destroys the only
 evidence of what happened.
 
 ## After the switch
 
 Copy and report again after 30 minutes, when the maintenance has run at least twice. The store is
 open now, so an order during the copy ends it with `CHANGED`. Just run it again at a quieter moment.
-The renames should be gone, nothing should be new under "Stop", and the findings marked "can stay"
-may still be there.
+**From here on, never reopen the old version**, whatever the report says.
+
+| What you find | What to do |
+| --- | --- |
+| Codes marked "can stay" above, `settlement_marker`, `owner_withdrawal_pending` | Nothing. They are ordinary now. |
+| `rename_source_holds` | Nothing while the hold is live. If that SKU is also under "Held units", it waits for as long as that hold stays. |
+| The other renames under "Continue" | They should be gone. If not, copy and report again 30 minutes later. If one is still there, ask for help. |
+| Held units, on a line that is the same as one you accepted before the switch | Expected. The switch does not repair them. |
+| Any other held units | An add may have stopped a moment ago. Report again once carts have had time to expire (30 minutes), then list and find each one [as above](#1-list-every-held-reservation). The store can stay open: it sells fewer units than it has, never more. If one stays unexplained, ask for help. |
+| A code under "Stop", or one that is not on this page | Close the store with the maintenance Worker, take a new bookmark, and ask for help. |
+| Exit 2, or a copy that keeps failing | You have no result, which is not a clean one. Fix what the message says and try again. Until it works, treat the switch as unchecked. |
+
+**Keep every copy, report and list until nothing is left to explain.** They are the only record of what
+the store looked like before. Then delete them, except the last `held.txt` and your notes while any of
+those units are still held: the next upgrade needs them. Do not correct counts or edit documents in the
+meantime.
 
 If the old version wrote after the report, the report no longer describes the store. Before the
 switch, start again from the drain checks. After it, close the store, copy, report, and compare the
-affected SKUs with a physical count before you reopen.
+affected SKUs with a physical count before you reopen the new version.
 
 ## Going back
 
 **There is no tested way back to the old version once the new one has written.** The old version
 ignores a settlement the new one left on the SKU, does not know that a SKU claim is being withdrawn,
-and can lose the record of a stock change that is still being finished. A clean report does not make
-it safe: the report checks for unfinished work, not for what an older version can read.
+and can lose the record of a stock change that is still being finished. That holds from the new
+version's first write, and also when you cannot tell whether it has written. A clean report does not
+make it safe: the report checks for unfinished work, not for what an older version can read. Neither
+does an error or an unclear result.
 
 Prefer a fixed new version. Restoring the Time Travel bookmark is consistent, but it discards every
 order, cart and customer since. Keep the store closed while you decide.
@@ -159,6 +292,9 @@ order, cart and customer since. Keep the store closed while you decide.
   interrupted work, holds stranded the way older releases strand them, and damaged records.
 - [Copy tests](../../packages/store-emdash/test/inventory-snapshot.test.ts): paging, writes during
   the copy, failed queries and a search table, with a stand-in for Wrangler.
+- The commands on this page for held units and for a second attempt have no automated test. They were
+  run by hand on local D1 databases with both Wrangler versions, on holds that the release before this
+  one had left behind.
 - [Rename tests](../../packages/store-emdash/test/interrupted-rename-recovery-cases.ts): a rename
   stopped after every storage call, and its recovery stopped after every call too. See also the
   [carry](../../packages/store-emdash/test/sku-rename-ledger.dialects.test.ts) and
