@@ -322,6 +322,11 @@ describe("commerceClientContract over the in-process admin clients", () => {
  * was merely inconvenient to share.
  */
 
+/** A report's order counts added up; a missing one makes the sum NaN, never a match. */
+function sum(counts: readonly (number | undefined)[]): number {
+	return counts.reduce<number>((n, count) => n + (count ?? Number.NaN), 0);
+}
+
 /** Every refusal is this shape: awaited, structural, and it names the field. This
  *  is the STRICTER assertion the shared contract cannot make — see its
  *  `expectRejectedInput`, which drops the code on a transport that carries none. */
@@ -1046,6 +1051,57 @@ describe("in-process admin clients: the forged coupon cursor and the sku-conflic
 			await expectRefusal(reports.getOrdersByStatus({ from: at, to: REAL_INSTANT }), "from");
 			await expectRefusal(reports.getOrdersByStatus({ from: REAL_INSTANT, to: at }), "to");
 		}
+	});
+
+	describe("an order placed at noon on 9999-12-31", () => {
+		const createdAt = "9999-12-31T12:00:00.000Z";
+		const LAST = "9999-12-31T23:59:59.999Z";
+		let edge: InProcessCommerceHarness;
+		beforeAll(async () => {
+			const clock = new FixedClock(new Date(createdAt));
+			edge = await makeInProcessCommerce({ clock });
+			await sharedTierSeeders(edge.stores).order({
+				orderId: "last-day",
+				buyerRef: "last-day@example.test",
+				captured: { amountCents: 1500, providerRef: "pi_last_day" },
+			});
+		});
+		afterAll(async () => {
+			await edge?.close();
+		});
+
+		/** How many orders each of the four report shapes counts. */
+		async function counts(from: string, to: string): Promise<number[]> {
+			const reports = new InProcessReportingSettingsClient(edge.ctx);
+			const range = { from, to };
+			return [
+				sum((await reports.getRevenue(range, "day")).map((b) => b.revenueOrderCount)),
+				sum((await reports.getRevenue(range, "month")).map((b) => b.revenueOrderCount)),
+				sum((await reports.getOrdersByStatus(range)).map((s) => s.orderCount)),
+				sum((await reports.getTopProducts(range, "revenue", 10)).map((p) => p.qtySold)),
+			];
+		}
+
+		test.each([LAST, "9999-12-31T23:59:59.9999Z"])(
+			"every report up to %s counts it once, or not at all if it starts later",
+			async (to) => {
+				expect(await counts("9999-12-31T00:00:00.000Z", to)).toEqual([1, 1, 1, 1]);
+				expect(await counts(createdAt, to)).toEqual([1, 1, 1, 1]);
+				expect(await counts(LAST, to)).toEqual([0, 0, 0, 0]);
+			},
+		);
+
+		test("a report includes an order placed exactly at its `to`", async () => {
+			expect(await counts(createdAt, createdAt)).toEqual([1, 1, 1, 1]);
+		});
+
+		test("an order window includes one placed at its `from`, not at its `to`", async () => {
+			const orders = new InProcessAdminOrdersClient(edge.ctx);
+			const ids = async (filter: { from?: string; to?: string }) =>
+				(await orders.listOrders(filter)).orders.map((o) => o.id);
+			expect(await ids({ to: createdAt })).toEqual([]);
+			expect(await ids({ from: createdAt })).toEqual(["last-day"]);
+		});
 	});
 
 	test("all three lists refuse a cursor with an impossible date or a malformed filter", async () => {

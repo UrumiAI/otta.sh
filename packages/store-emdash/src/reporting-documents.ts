@@ -589,15 +589,32 @@ export function bucketStartOf(dayKey: string, interval: ReportInterval): string 
 	return new Date(at.getTime() - back * 86_400_000).toISOString();
 }
 
-/** Every UTC day from `fromDay` to `toDay`, inclusive. */
+/**
+ * A day's first millisecond. Throws a `RangeError` for anything but a real day of a
+ * four-digit year: `Date` also reads `+010000-01`, whose next day has the same key.
+ */
+function dayStartMs(dayKey: string): number {
+	const start = dayStartOf(dayKey);
+	if (!/^\d{4}-/.test(dayKey) || dayKeyOf(start) !== dayKey) {
+		throw new RangeError(`${dayKey} is not a UTC day`);
+	}
+	return Date.parse(start);
+}
+
+/**
+ * Every UTC day from `fromDay` to `toDay`, inclusive.
+ *
+ * Counted in milliseconds, not by comparing keys: the day after 9999-12-31 is
+ * `+010000-01-01`, which sorts before every four-digit year.
+ */
 export function dayKeysBetween(fromDay: string, toDay: string): string[] {
 	if (toDay < fromDay) return [];
 	const days: string[] = [];
-	for (let at = new Date(dayStartOf(fromDay)).getTime(); ; at += 86_400_000) {
-		const day = new Date(at).toISOString().slice(0, 10);
-		if (day > toDay) return days;
-		days.push(day);
+	const end = dayStartMs(toDay);
+	for (let at = dayStartMs(fromDay); at <= end; at += 86_400_000) {
+		days.push(new Date(at).toISOString().slice(0, 10));
 	}
+	return days;
 }
 
 /**
@@ -736,9 +753,11 @@ export function monthKeyOf(dayKey: string): string {
 
 /** The first and last UTC days of a `YYYY-MM` month. */
 export function monthDays(month: string): { first: string; last: string } {
-	const [year, mon] = month.split("-").map(Number) as [number, number];
-	const last = new Date(Date.UTC(year, mon, 0)).toISOString().slice(0, 10);
-	return { first: `${month}-01`, last };
+	const first = `${month}-01`;
+	// Parsed, not `Date.UTC`, which reads years 0-99 as 1900-1999.
+	const last = new Date(dayStartMs(first));
+	last.setUTCMonth(last.getUTCMonth() + 1, 0);
+	return { first, last: last.toISOString().slice(0, 10) };
 }
 
 /**

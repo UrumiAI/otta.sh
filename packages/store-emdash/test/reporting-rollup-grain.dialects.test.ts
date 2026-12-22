@@ -892,3 +892,106 @@ describeEachDialect("EmdashReportingStore month cache: the review's holes (#572)
 		expect(await h.store.dayBefore("2026-03-03", "2026-06-01")).toBeNull();
 	});
 });
+
+/** A calendar month, to the millisecond. */
+function wholeMonth(month: string, lastDay: number): DateRange {
+	return {
+		from: `${month}-01T00:00:00.000Z`,
+		to: `${month}-${String(lastDay)}T23:59:59.999Z`,
+	};
+}
+
+describeEachDialect("EmdashReportingStore month cache at the edges of the calendar", (ctx) => {
+	const bound = ctx.useStorage(REPORTING_LAYOUT);
+	const monthly = () =>
+		collectionOf<ReportingMonthlyDoc>(bound.storage, REPORTING_MONTHLY_COLLECTION);
+
+	/** One order on each side of every edge, then every day's lines and both months built. */
+	async function edgeMonths(): Promise<ReportingHarness> {
+		const h = makeReportingHarness(bound.storage);
+		for (const [createdAt, totalCents] of [
+			["0004-02-01T00:00:00.000Z", 1],
+			["0004-02-29T23:59:59.999Z", 2],
+			["0004-03-01T00:00:00.000Z", 4],
+			["1904-02-10T00:00:00.000Z", 8],
+			["9999-12-01T00:00:00.000Z", 16],
+			["9999-12-31T23:59:59.999Z", 32],
+		] as const) {
+			const id = `edge-${totalCents}`;
+			await h.seedOrder({ id, state: "paid", currency: "USD", createdAt, totalCents });
+			await h.seedOrderItem({
+				orderId: id,
+				productId: "p-edge",
+				title: "Edge",
+				unitPriceCents: totalCents,
+				quantity: 1,
+			});
+			await h.store.rebuildDayProducts(createdAt.slice(0, 10));
+		}
+		for (const month of ["0004-02", "9999-12"]) {
+			expect(await h.store.rebuildMonth(month)).toBe(true);
+		}
+		return h;
+	}
+
+	/** A month's USD sums with every figure replaced, still clean and of the current format. */
+	async function plant(month: string, revenueCents: number, orders: number): Promise<void> {
+		const doc = (await monthly().get(month))!;
+		expect(doc).toMatchObject({ dirty: 0, format: 1 });
+		await monthly().put(month, {
+			...doc,
+			currencies: {
+				USD: {
+					...doc.currencies!.USD!,
+					stateCounts: { paid: orders },
+					revenueOrders: orders,
+					revenueCents,
+					products: [{ productId: "p-edge", title: "Edge", qty: orders, cents: revenueCents }],
+				},
+			},
+		});
+	}
+
+	test.each([
+		["0004-02", 3],
+		["9999-12", 48],
+	])("a built %s holds only its own days", async (month, revenueCents) => {
+		await edgeMonths();
+		expect((await monthly().get(month))!.currencies).toMatchObject({
+			USD: { stateCounts: { paid: 2 }, revenueOrders: 2, revenueCents },
+		});
+	});
+
+	test("9999-12 is answered from its cache: its days can go", async () => {
+		const h = await edgeMonths();
+		const range = wholeMonth("9999-12", 31);
+		const want = await oracle(h, range);
+		expect(want.month).toMatchObject([{ revenueCents: 48, revenueOrderCount: 2 }]);
+		await h.dailyRaw.delete("USD:9999-12-01");
+		await h.dailyRaw.delete("USD:9999-12-31");
+		expect(await h.store.revenueByPeriod(range, "day")).toEqual([]);
+		expect(await answers(h, range)).toEqual(want);
+	});
+
+	test("a clean 0004-02 that an earlier release summed up to 1904 is never read", async () => {
+		const h = await edgeMonths();
+		// Every order from 0004-02-01 to 1904-02-29, which is where that release's month ended.
+		await plant("0004-02", 15, 4);
+		const range = wholeMonth("0004-02", 29);
+		const want = await oracle(h, range);
+		expect(want.month).toMatchObject([{ revenueCents: 3, revenueOrderCount: 2 }]);
+		expect(await answers(h, range)).toEqual(want);
+	});
+
+	test("every other clean month is still read as it was stored", async () => {
+		const h = makeReportingHarness(bound.storage);
+		await oneOrder(h, "may", "paid", "2026-05-10T10:00:00.000Z");
+		await settle(h);
+		// A figure its days cannot give, so an answer that has it came from this document.
+		await plant("2026-05", 12_345, 7);
+		const read = await answers(h, wholeMonth("2026-05", 31));
+		expect(read.month).toMatchObject([{ revenueCents: 12_345, revenueOrderCount: 7 }]);
+		expect(read.statuses).toEqual([{ status: "paid", orderCount: 7 }]);
+		expect(read.topRevenue).toMatchObject([{ qtySold: 7, revenueCents: 12_345 }]);
+	});
+});

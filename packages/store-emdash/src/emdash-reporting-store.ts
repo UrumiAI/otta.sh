@@ -1902,6 +1902,8 @@ export class EmdashReportingStore implements ReportingStore {
 				slices.push(sliceOf("day", doc.date, doc, lines.get(doc.currency) ?? []));
 			}
 		}
+		// Part of one day has no whole day to read, and 9999-12-31 has no day after it.
+		if (fromDay === toDay && (partialFrom || partialTo)) return slices;
 
 		const wholeFrom = partialFrom ? nextDay(fromDay) : fromDay;
 		const wholeTo = partialTo ? previousDay(toDay) : toDay;
@@ -2203,13 +2205,17 @@ function capMonthLines(
 	return out;
 }
 
-/** The `YYYY-MM` months whose every day lies in `[fromDay, toDay]`, in order. */
+/** Earlier releases summed months before year 100 over the wrong days, so read those by day. */
+const FIRST_CACHED_MONTH = "0100-01";
+
+/** The cached `YYYY-MM` months whose every day lies in `[fromDay, toDay]`, in order. */
 function wholeMonthsBetween(fromDay: string, toDay: string): string[] {
 	const months: string[] = [];
 	for (let month = monthKeyOf(fromDay); ; month = nextMonth(month)) {
 		const { first, last } = monthDays(month);
-		if (last > toDay) return months;
-		if (first >= fromDay) months.push(month);
+		if (month >= FIRST_CACHED_MONTH && first >= fromDay && last <= toDay) months.push(month);
+		// Tested before stepping on: 9999-12 has no month after it.
+		if (last >= toDay) return months;
 	}
 }
 
