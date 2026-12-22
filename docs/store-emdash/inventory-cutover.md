@@ -118,12 +118,12 @@ not show the opposite, because the new version clears them as it finishes.
 | `hold_long_expired` | A cart hold is more than 24 hours past its deadline, so expiry is not finding it. |
 | `pending_reserve_with_hold` | An add took stock and did not record its answer. |
 | `reserve_failure_with_hold` | An add was refused, but its stock was taken. |
-| `terminal_hold_residue` | A finished reservation still has its hold. With `"state": "committed"` the units were sold and the count is right. Otherwise they were never given back. |
+| `terminal_hold_residue` | A finished reservation still has its hold. `"state": "committed"` says the units were sold: check that below. Otherwise they were never given back. |
 
-These units count as held, so the store sells fewer than it has. It never sells more. If the cart still
-remembers the add, its expiry gives the units back. **If it does not, no version gives them back by
-itself.** The same request, sent again, returns many of them but not all, and none once that cart has
-checked out. The switch does not repair them, and there is no repair tool yet.
+These units count as held, so the store sells fewer than it has. It never sells more. If a cart still
+has the add, its expiry may give the units back, but nothing here can promise that. **If no cart has it,
+no version gives them back by itself.** The same request, sent again, returns many of them but not all,
+and none once that cart has checked out. The switch does not repair them, and there is no repair tool yet.
 
 The report cannot see carts or orders, so it cannot tell these cases apart. **Do not switch on the
 attempt that first shows them.** First follow
@@ -133,7 +133,8 @@ reservation, one by one.
 None of these shows that units are stranded, or that a hold is one you have already looked at:
 
 - a day, or any other time, has passed;
-- the same SKU has the same quantity held: it can be another customer's reservation;
+- the same SKU has the same quantity held, or sold in a paid order: it can be another reservation;
+- a cart or an order contains the reservation's text: it can be in a product title;
 - the list is shorter than last time, or most of it is familiar.
 
 #### 1. List every held reservation
@@ -168,23 +169,82 @@ PY
 
 #### 2. Find the cart or order behind each one
 
-Put the reservations in this query, each in single quotes with commas between. It only reads, but it
-reads every cart and order once for each reservation, so ask about a few at a time in a large store.
+**First, look for leads.** Put the reservations in this query, each in single quotes with commas between.
+It only reads, but it reads every cart and order once for each reservation, so ask about a few at a time
+in a large store.
 
 ```bash
 npx wrangler d1 execute <your-database-name> --remote --command \
-  "WITH held AS (SELECT id, json_extract(data, '$.idempotencyKey') AS request FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'reservation_index' AND id IN ('<reservation>', '<reservation>')) SELECT held.id AS reservation, found.collection, found.id, json_extract(found.data, '$.state') AS state FROM held LEFT JOIN _plugin_storage AS found ON found.plugin_id = 'otta' AND ((found.collection IN ('orders', 'carts') AND instr(found.data, held.id) > 0) OR (found.collection = 'carts' AND EXISTS (SELECT 1 FROM json_each(found.data, '$.mutations') AS step WHERE step.key = held.request AND json_extract(step.value, '$.completed') = 0 AND json_extract(step.value, '$.abandoned') IS NULL))) ORDER BY held.id"
+  "WITH held AS (SELECT id, json_extract(data, '$.idempotencyKey') AS request, json_extract(data, '$.sku') AS sku FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'reservation_index' AND id IN ('<reservation>', '<reservation>')) SELECT held.id AS reservation, found.collection, found.id, json_extract(found.data, '$.state') AS state, (SELECT json_extract(hold.value, '$.orderId') FROM _plugin_storage AS stock, json_each(stock.data, '$.holds') AS hold WHERE stock.plugin_id = 'otta' AND stock.collection = 'inventory' AND stock.id = held.sku AND json_extract(hold.value, '$.reservationId') = held.id) AS hold_order FROM held LEFT JOIN _plugin_storage AS found ON found.plugin_id = 'otta' AND ((found.collection IN ('orders', 'carts') AND instr(found.data, held.id) > 0) OR (found.collection = 'carts' AND EXISTS (SELECT 1 FROM json_each(found.data, '$.mutations') AS step WHERE step.key = held.request AND json_extract(step.value, '$.completed') = 0 AND json_extract(step.value, '$.abandoned') IS NULL))) ORDER BY held.id"
 ```
 
-Every reservation you asked about must come back, with an empty `collection` when nothing refers to it.
+Every reservation you asked about must come back, with an empty `collection` when no cart or order
+mentions it. `hold_order` is the order that the hold itself names. **A match is only a place to look.** The
+query finds the text anywhere in a cart or order, so it never shows who owns the units.
 
 | Code and state | What the query finds | What it means |
 | --- | --- | --- |
-| `terminal_hold_residue`, `committed` | One order, paid or shipped and not cancelled or refunded, with that SKU and quantity | **Sold.** The count is right: only a leftover note says "held". These units are not missing, so never count them as stranded. |
-| `terminal_hold_residue`, `committed` | Anything else | Not explained. |
-| Any other | An order | Not explained. The order may own these units. |
-| Any other | A cart | Not explained yet. The cart still has the add, so its expiry can return the units. |
-| Any other | Nothing | **Perhaps stranded.** Check it against the shelf. |
+| `terminal_hold_residue`, `committed` | Anything, or nothing | Not known yet. Run the next query. |
+| Any other | An order, or a `hold_order` | Not explained. The order may own these units. |
+| Any other | A cart | Not explained. The cart may own these units, and the match does not show that expiry will return them. |
+| Any other | Nothing, and no `hold_order` | **Perhaps stranded.** Check it against the shelf. |
+
+**Then check every `committed` line.** This query also only reads. It looks for the one order item that owns
+the reservation:
+
+```bash
+npx wrangler d1 execute <your-database-name> --remote --command \
+  "WITH held AS (
+    SELECT saved.id AS reservation, json_extract(saved.data, '$.sku') AS sku,
+      json_extract(saved.data, '$.terminalState') AS settled,
+      json_extract(hold.value, '$.qty') AS qty, json_extract(hold.value, '$.orderId') AS hold_order
+    FROM _plugin_storage AS saved
+    LEFT JOIN _plugin_storage AS stock ON stock.plugin_id = 'otta' AND stock.collection = 'inventory'
+      AND stock.id = json_extract(saved.data, '$.sku')
+    LEFT JOIN json_each(stock.data, '$.holds') AS hold
+      ON json_extract(hold.value, '$.reservationId') = saved.id
+    WHERE saved.plugin_id = 'otta' AND saved.collection = 'reservation_index'
+      AND saved.id IN ('<reservation>', '<reservation>')
+  ), named AS (
+    SELECT held.reservation, found.id, found.data FROM held
+    JOIN _plugin_storage AS found ON found.plugin_id = 'otta' AND found.collection = 'orders'
+      AND instr(found.data, held.reservation) > 0
+    WHERE EXISTS (SELECT 1 FROM json_tree(found.data) AS part WHERE part.atom = held.reservation)
+  ), items AS (
+    SELECT named.reservation, named.id, named.data, item.value AS item FROM named
+    JOIN json_each(named.data, '$.items') AS item
+      ON json_extract(item.value, '$.reservationId') = named.reservation
+  )
+  SELECT held.reservation, held.sku, held.qty, items.id AS order_id,
+    json_extract(items.data, '$.state') AS state,
+    CASE
+      WHEN held.settled IS NOT 'committed' THEN 'not proven: not committed'
+      WHEN held.qty IS NULL THEN 'not proven: hold not found'
+      WHEN (SELECT count(*) FROM named WHERE named.reservation = held.reservation) <> 1 THEN 'not proven: no order, or several'
+      WHEN (SELECT count(*) FROM items AS every WHERE every.reservation = held.reservation) <> 1 THEN 'not proven: no item, or several'
+      WHEN held.hold_order IS NOT items.id THEN 'not proven: the hold does not name this order'
+      WHEN json_extract(items.item, '$.fulfillmentKind') IS NOT 'physical' THEN 'not proven: not a physical item'
+      WHEN json_extract(items.item, '$.sku') IS NOT held.sku THEN 'not proven: another SKU'
+      WHEN json_extract(items.item, '$.quantity') IS NOT held.qty THEN 'not proven: another quantity'
+      WHEN coalesce(json_extract(items.data, '$.state'), '') NOT IN ('paid', 'processing', 'shipped', 'delivered', 'completed') THEN 'not proven: the order is not in a paid state'
+      WHEN json_extract(items.data, '$.cancellation') IS NOT NULL THEN 'not proven: cancellation on the order'
+      WHEN json_type(items.data, '$.refunds') IS NOT 'array' THEN 'not proven: refunds unknown'
+      WHEN EXISTS (SELECT 1 FROM json_each(items.data, '$.refunds') AS refund WHERE json_extract(refund.value, '$.status') IS NOT 'voided') THEN 'not proven: refund on the order'
+      ELSE 'sold'
+    END AS result
+  FROM held LEFT JOIN items ON items.reservation = held.reservation
+  ORDER BY held.reservation"
+```
+
+| `result` | What it means |
+| --- | --- |
+| `sold`, with the SKU and quantity on its line in `held.txt` | **Sold.** The count is right: only a leftover note says "held". These units are not missing, so never count them as stranded. |
+| `not proven`, for any reason | Not explained. It is not stranded either, even if no order was found. |
+| An error, or no row for that reservation | Not explained. |
+
+`sold` means that one order, and no other, has this reservation, on one physical item with the full SKU and
+quantity. The hold names that order too, the order was paid, and no cancellation or refund is on it. Even a
+partial refund needs a person to look: ask for help.
 
 For units that may be stranded, compare the SKU with the shelf. This reads the store's numbers, also
 while the store is closed:
@@ -203,14 +263,14 @@ Write down what you found beside each line, and keep it with `held.txt`.
 #### 3. Decide on a new attempt
 
 If any reservation is not explained, stay on the version you have. Ask for help with the codes and
-counts, or try again once its cart has finished.
+counts, or try again later: its cart or order may have finished by then.
 
 Otherwise close the store again and make a complete new attempt: new folder, new copies, new report,
 new list. If the list has any lines, go on only if **all** of these hold:
 
-1. You ran the query again for every reservation in the **new** list, with the store closed. An order
-   or a cart can have taken one since.
-2. Every line is sold, or stranded with a shelf count that agrees with this attempt's numbers. Your
+1. You ran both queries again for the **new** list, with the store closed. An order or a cart can have
+   taken a reservation since.
+2. Every line is sold, or perhaps stranded with a shelf count that agrees with this attempt's numbers. Your
    earlier notes help only with a line that is the same in both lists, from the reservation to the
    request key. This shows the lines that are not:
 
@@ -250,7 +310,7 @@ open now, so an order during the copy ends it with `CHANGED`. Just run it again 
 | `rename_source_holds` | Nothing while the hold is live. If that SKU is also under "Held units", it waits for as long as that hold stays. |
 | The other renames under "Continue" | They should be gone. If not, copy and report again 30 minutes later. If one is still there, ask for help. |
 | Held units, on a line that is the same as one you accepted before the switch | Expected. The switch does not repair them. |
-| Any other held units | An add may have stopped a moment ago. Report again once carts have had time to expire (30 minutes), then list and find each one [as above](#1-list-every-held-reservation). The store can stay open: it sells fewer units than it has, never more. If one stays unexplained, ask for help. |
+| Any other held units | An add may have stopped a moment ago. Report again after 30 minutes, then list and find each one [as above](#1-list-every-held-reservation). The store can stay open: it sells fewer units than it has, never more. If one stays unexplained, ask for help. |
 | A code under "Stop", or one that is not on this page | Close the store with the maintenance Worker, take a new bookmark, and ask for help. |
 | Exit 2, or a copy that keeps failing | You have no result, which is not a clean one. Fix what the message says and try again. Until it works, treat the switch as unchecked. |
 
@@ -294,7 +354,8 @@ order, cart and customer since. Keep the store closed while you decide.
   the copy, failed queries and a search table, with a stand-in for Wrangler.
 - The commands on this page for held units and for a second attempt have no automated test. They were
   run by hand on local D1 databases with both Wrangler versions, on holds that the release before this
-  one had left behind.
+  one had left behind. The two queries that look for owners were also run there on made-up records, such as
+  a reservation that appears only in a title.
 - [Rename tests](../../packages/store-emdash/test/interrupted-rename-recovery-cases.ts): a rename
   stopped after every storage call, and its recovery stopped after every call too. See also the
   [carry](../../packages/store-emdash/test/sku-rename-ledger.dialects.test.ts) and
