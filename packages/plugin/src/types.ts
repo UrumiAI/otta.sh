@@ -206,6 +206,8 @@ export type StorageUpdateIfResult<T> = { applied: true; data: T } | { applied: f
  */
 export interface StorageCollection<T = unknown> {
 	get(id: string): Promise<T | null>;
+	/** Optional on older wrappers. EmDash batches up to 50 ids per statement. */
+	getMany?(ids: string[]): Promise<Map<string, T>>;
 	put(id: string, data: T): Promise<void>;
 	delete(id: string): Promise<boolean>;
 	query(options?: StorageQueryOptions): Promise<StorageQueryPage<T>>;

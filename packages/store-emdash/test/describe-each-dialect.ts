@@ -114,6 +114,7 @@ function buildStorage(db: HostDb, layout: StorageLayout): StorageAccess {
 export function hostShapedCollection<T>(repo: StorageCollection<T>): StorageCollection<T> {
 	return {
 		get: (id) => repo.get(id),
+		...(repo.getMany && { getMany: repo.getMany.bind(repo) }),
 		getVersioned: (id) => repo.getVersioned(id),
 		compareAndSet: (id, expectedRevision, data) => repo.compareAndSet(id, expectedRevision, data),
 		compareAndDelete: (id, expectedRevision) => repo.compareAndDelete(id, expectedRevision),
