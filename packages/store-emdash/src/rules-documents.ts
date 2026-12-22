@@ -117,6 +117,12 @@ export interface ShippingMethodDoc {
 	readonly rates: Readonly<Record<string, ShippingRateDoc>>;
 }
 
+/** A guarded tax-rate insertion can only write against this class revision. */
+export interface TaxRateWriteFence {
+	readonly taxClassId: TaxClassId;
+	readonly classRevision: string;
+}
+
 /** The shipping zone aggregate. */
 export interface ShippingZoneDoc {
 	readonly zoneId: string;
@@ -125,6 +131,8 @@ export interface ShippingZoneDoc {
 	readonly regions: unknown;
 	/** The zone's methods, keyed by method id. */
 	readonly methods: Readonly<Record<string, ShippingMethodDoc>>;
+	/** Most recent admin rate write attempt. Older zones have no marker. */
+	readonly taxRateWrite?: TaxRateWriteFence;
 }
 
 /** The method-id claim: which zone document holds that method. */
@@ -156,6 +164,8 @@ export interface TaxRateDoc {
 	 */
 	readonly ratePpm?: number;
 	readonly appliesToShipping: boolean;
+	/** The owner revision used for this embed, preserved through edits. */
+	readonly createClaimRevision?: string;
 }
 
 /**
@@ -181,6 +191,8 @@ export interface TaxRateOwnerDoc {
 	 * Absent on claims written before the field existed, which are read as live.
 	 */
 	readonly state?: "pending" | "live";
+	/** Exact class CAS registered by a guarded create after its zone reservation. */
+	readonly classRevision?: string;
 }
 
 /**
@@ -193,8 +205,7 @@ export interface TaxRateOwnerDoc {
  */
 export function normalizeZoneDoc(doc: ShippingZoneDoc): ShippingZoneDoc {
 	return {
-		zoneId: doc.zoneId,
-		name: doc.name,
+		...doc,
 		regions: doc.regions ?? null,
 		methods: Object.fromEntries(
 			Object.entries(doc.methods ?? {}).map(([id, method]) => [id, normalizeMethodDoc(method)]),

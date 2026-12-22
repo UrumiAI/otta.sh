@@ -49,7 +49,10 @@
  * reasoning). The SAME class may adopt it at once: both embeds then guard on that
  * one class document, so at most one lands. A claim with no `state` predates the
  * field and is read as live — so during a rolling deploy, an older build's claims
- * still allow the pre-#462 race for as long as that build serves writes.
+ * still allow the pre-#462 race for as long as that build serves writes. A guarded
+ * admin create records its exact class revision in the pending claim. Takeover
+ * fences that revision and rechecks for a winning embed before adopting the id,
+ * even across different zones.
  *
  * The 60 s lease is this file's own constant, not the customer store's exported
  * `CLAIM_ABANDON_AFTER_MS`: that one is the email claim's public option default,
@@ -85,6 +88,7 @@ import {
 	type CasStep,
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
+import type { EmdashShippingRulesStore } from "./emdash-shipping-rules-store.js";
 import { ScanPageLimitError } from "./errors.js";
 import {
 	normalizeTaxClassDoc,
@@ -98,8 +102,13 @@ import {
 	type TaxClassDoc,
 	type TaxRateDoc,
 	type TaxRateOwnerDoc,
+	type TaxRateWriteFence,
 } from "./rules-documents.js";
-import { TaxClassIdCollisionError, TaxRateIdCollisionError } from "./rules-errors.js";
+import {
+	TaxClassIdCollisionError,
+	TaxRateIdCollisionError,
+	TaxRateReferenceError,
+} from "./rules-errors.js";
 import type { StorageAccess, StorageCollection } from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so a page larger than that is not askable. */
@@ -204,8 +213,8 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 	 * Own-grain delete-in-use guard (port doc), atomic without the SQL's `NOT
 	 * EXISTS`: the rates are read from the document the delete is guarded on, so a
 	 * concurrent `createRate` makes the `compareAndDelete` refuse and the retried
-	 * attempt answers `in_use_by_rates`. A rate can never be orphaned onto a
-	 * just-deleted class.
+	 * attempt answers `in_use_by_rates`. A create that requires a declared class
+	 * (#742) and loses to this delete is refused on its retry.
 	 */
 	async deleteClass(id: TaxClassId): Promise<DeleteTaxClassStoreResult> {
 		return this.#cas<DeleteTaxClassStoreResult>("deleteTaxClass", async () => {
@@ -248,9 +257,9 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 
 	/**
 	 * Every rate of one class, whatever zone it names, by rate id (#744). The admin
-	 * read that shows a rate whose zone no longer exists (a zone deleted before
-	 * #741, or in `deleteShippingZone`'s accepted race window), so it can be
-	 * deleted without recreating the zone. An adapter read, not a `TaxRulesStore`
+	 * read that shows rates on zones deleted before the admin writes shared a
+	 * zone fence, so they can be removed without recreating the zone.
+	 * An adapter read, not a `TaxRulesStore`
 	 * port method: checkout resolves rates by zone, and only the plugin's admin
 	 * surface needs this. One class document, so one read rather than
 	 * {@link listRatesForZone}'s scan; `[]` for a class with no rates.
@@ -289,16 +298,32 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 	 * back with a compare-and-delete at the revision IT last wrote, so a same-id create
 	 * that adopted the claim since (which moved the revision) keeps it.
 	 *
+	 * Admin calls also pass the shipping store, so the ZONE is guarded too: every
+	 * attempt registers the class revision it will embed against on the zone
+	 * document, where a concurrent admin zone delete finds and fences it. A zone that
+	 * is gone is a {@link TaxRateReferenceError}. That form needs
+	 * `requireDeclaredClass`, because the fence is a revision of an existing class
+	 * document. The raw port call leaves the zone unchecked, as before.
+	 *
 	 * Once the embed lands the claim is set `live` (#462) — see {@link #settleClaim}.
 	 */
-	async createRate(input: CreateTaxRateInput): Promise<TaxRate> {
+	async createRate(input: CreateTaxRateInput): Promise<TaxRate>;
+	async createRate(
+		input: CreateTaxRateInput & { requireDeclaredClass: true },
+		shippingRules: Pick<EmdashShippingRulesStore, "reserveTaxRateWrite">,
+	): Promise<TaxRate>;
+	async createRate(
+		input: CreateTaxRateInput,
+		shippingRules?: Pick<EmdashShippingRulesStore, "reserveTaxRateWrite">,
+	): Promise<TaxRate> {
 		// A rateBps that disagrees with ratePpm throws BEFORE the id is claimed (#425).
 		const value = normalizeTaxRateValue(input);
-		const claim = (state: "pending" | "live"): TaxRateOwnerDoc => ({
+		const claim = (state: "pending" | "live", classRevision?: string): TaxRateOwnerDoc => ({
 			rateId: input.id,
 			taxClassId: input.taxClassId,
 			claimedAt: this.#clock.now().toISOString(),
 			state,
+			...(classRevision === undefined ? {} : { classRevision }),
 		});
 		let claimRevision = await this.#claimRateId(input.id, input.taxClassId, claim("pending"));
 		const rate: TaxRateDoc = {
@@ -307,24 +332,29 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 			...value,
 			appliesToShipping: input.appliesToShipping,
 		};
-		await this.#cas<void>("createTaxRate", async () => {
-			// Re-asserted on EVERY attempt, with the revision carried forward from this
-			// write's own result — which also re-stamps the lease.
+		const reassertClaim = async (classRevision?: string) => {
+			// Carry forward the revision from this write, which re-stamps the lease.
 			const reasserted = await this.#rateOwners.compareAndSet(
 				input.id,
 				claimRevision,
-				claim("pending"),
+				claim("pending", classRevision),
 			);
 			if (!reasserted.applied) {
 				const taken = await this.#rateOwners.get(input.id);
 				throw new TaxRateIdCollisionError(input.id, taken?.taxClassId ?? "a concurrent create");
 			}
 			claimRevision = reasserted.revision;
+		};
+		const embedded = await this.#cas<TaxRateDoc>("createTaxRate", async () => {
+			if (shippingRules === undefined) await reassertClaim();
 			const held = await this.#heldClass(input.taxClassId);
 			// A concurrent create of the SAME id landed here after this one claimed: the
 			// id is live, so this is an id collision — never an embed over that rate (the
 			// rates map is keyed by id).
-			if (held?.doc.rates[input.id] !== undefined) {
+			if (rateInClass(held?.doc, input.id) !== undefined) {
+				// This attempt has no embed to run. If it still owns the exact claim,
+				// it can leave that claim backing the existing rate instead of an unused lease.
+				await this.#markClaimLive(input.id, claimRevision, () => claim("live"));
 				throw new TaxRateIdCollisionError(input.id, input.taxClassId);
 			}
 			// #742: a create that requires a declared class refuses here — on the same
@@ -343,30 +373,36 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 							input.zoneId,
 						);
 			if (occupant !== null) throw new TaxRateDuplicateError(occupant);
-			if (held === null) {
-				const written = await this.#classes.compareAndSet(input.taxClassId, null, {
-					taxClassId: input.taxClassId,
-					// No class was declared: the document exists to hold the rate, and
-					// `listClasses` will not report it.
-					name: null,
-					rates: { [rate.rateId]: rate },
-				});
-				return written.applied ? casDone(undefined) : CAS_RETRY;
+			if (held !== null && shippingRules !== undefined) {
+				const reserved = await shippingRules.reserveTaxRateWrite(
+					input.zoneId,
+					{ taxClassId: input.taxClassId, classRevision: held.revision },
+					this,
+				);
+				if (reserved === "not_found") throw new TaxRateReferenceError(input.zoneId);
+				if (reserved === "retry") return CAS_RETRY;
+				await reassertClaim(held.revision);
 			}
+			const candidate = { ...rate, createClaimRevision: claimRevision };
+			const next =
+				held === null
+					? { taxClassId: input.taxClassId, name: null, rates: { [candidate.rateId]: candidate } }
+					: withTaxRate(held.doc, candidate);
 			const written = await this.#classes.compareAndSet(
 				input.taxClassId,
-				held.revision,
-				withTaxRate(held.doc, rate),
+				held?.revision ?? null,
+				next,
 			);
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(candidate) : CAS_RETRY;
 		}).catch(async (err: unknown) => {
-			// No embed of this create landed — a duplicate or undeclared-class refusal,
-			// or every embed compare-and-set refused until the retries ran out — so its
-			// claim goes back. Never on a crash or an unknown error: the embed may have
-			// landed.
+			// No embed of this create landed — a duplicate, undeclared-class or
+			// missing-zone refusal, or every embed compare-and-set refused until the
+			// retries ran out — so its claim goes back. Never on a crash or an unknown
+			// error: the embed may have landed.
 			if (
 				err instanceof TaxRateDuplicateError ||
 				err instanceof TaxRateClassNotDeclaredError ||
+				err instanceof TaxRateReferenceError ||
 				err instanceof StorageContentionError
 			) {
 				try {
@@ -378,8 +414,20 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 			}
 			throw err;
 		});
-		await this.#settleClaim(input.taxClassId, rate, claimRevision, () => claim("live"));
-		return toTaxRate(input.taxClassId, rate);
+		await this.#settleClaim(input.taxClassId, embedded, claimRevision, () => claim("live"));
+		return toTaxRate(input.taxClassId, embedded);
+	}
+
+	/**
+	 * Cancel a registered insertion by advancing its exact class revision. A lost
+	 * CAS means that revision is already gone, possibly because the insert won.
+	 * Never roll back class contents or touch the rate-id claim.
+	 */
+	async fenceRateWrite(fence: TaxRateWriteFence): Promise<void> {
+		const current = await this.#classes.getVersioned(fence.taxClassId);
+		if (current !== null && current.revision === fence.classRevision) {
+			await this.#classes.compareAndSet(fence.taxClassId, current.revision, current.value);
+		}
 	}
 
 	/**
@@ -526,7 +574,7 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 	 * that state self-healing rather than operator work — the scan is over a
 	 * collection whose size is the merchant's tax-class count, it runs only where the
 	 * claim did not resolve, and the claim written back is create-if-absent (or a
-	 * re-point at the class that really holds the rate), so two concurrent healers
+	 * re-point of a claim that is no longer pending), so two concurrent healers
 	 * cannot disagree.
 	 *
 	 * An id with no rate anywhere still answers `null`, as the missing row did.
@@ -543,7 +591,7 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 		const owner = await this.#rateOwners.get(rateId);
 		if (owner !== null) {
 			const held = await this.#heldClass(owner.taxClassId);
-			const rate = held?.doc.rates[rateId];
+			const rate = rateInClass(held?.doc, rateId);
 			if (held !== null && rate !== undefined) return { held, rate };
 		}
 		return this.#healRateClaim(rateId);
@@ -555,24 +603,25 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 	 */
 	async #healRateClaim(rateId: string): Promise<{ held: HeldClass; rate: TaxRateDoc } | null> {
 		const docs = await this.#scanClasses("findRate");
-		const holder = docs.find((doc) => doc.rates[rateId] !== undefined);
+		const holder = docs.find((doc) => rateInClass(doc, rateId) !== undefined);
 		if (holder === undefined) return null;
 		const current = await this.#rateOwners.getVersioned(rateId);
+		const held = await this.#heldClass(holder.taxClassId);
+		const rate = rateInClass(held?.doc, rateId);
+		if (held === null || rate === undefined) return null;
+
+		// A scan can outlive both the rate and its owner. Never displace a
+		// pending claim for another class just to repair an ID lookup.
 		const mine: TaxRateOwnerDoc = {
 			rateId,
 			taxClassId: holder.taxClassId,
 			claimedAt: this.#clock.now().toISOString(),
 			state: "live",
 		};
-		// A refusal is somebody else having written the claim in the meantime, which is
-		// the state this wanted to reach.
 		if (current === null) await this.#rateOwners.compareAndSet(rateId, null, mine);
-		else if (current.value.taxClassId !== holder.taxClassId) {
+		else if (current.value.taxClassId !== holder.taxClassId && current.value.state !== "pending") {
 			await this.#rateOwners.compareAndSet(rateId, current.revision, mine);
 		}
-		const held = await this.#heldClass(holder.taxClassId);
-		const rate = held?.doc.rates[rateId];
-		if (held === null || rate === undefined) return null;
 		return { held, rate };
 	}
 
@@ -606,12 +655,20 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 			) {
 				throw new TaxRateIdCollisionError(rateId, current.value.taxClassId);
 			}
+			if (current.value.classRevision !== undefined) {
+				// A paused guarded create may still have its class CAS in flight, even
+				// after its lease expires. Invalidate that exact CAS before adoption.
+				await this.fenceRateWrite({
+					taxClassId: current.value.taxClassId,
+					classRevision: current.value.classRevision,
+				});
+			}
 			// The lookup above ran BEFORE this read: a peer's embed and its live claim can
 			// both land in between (#489), so "unbacked" is re-proved against the class
 			// this claim names. Any later embed of the id re-asserts the claim first, which
 			// moves the revision and refuses the compare-and-set below.
 			const backer = await this.#heldClass(current.value.taxClassId);
-			if (backer?.doc.rates[rateId] !== undefined) {
+			if (rateInClass(backer?.doc, rateId) !== undefined) {
 				throw new TaxRateIdCollisionError(rateId, current.value.taxClassId);
 			}
 			const written = await this.#rateOwners.compareAndSet(rateId, current.revision, mine);
@@ -619,49 +676,42 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 		});
 	}
 
+	/** Best-effort settlement owns exactly one claim revision. */
+	async #markClaimLive(
+		rateId: string,
+		ownRevision: string,
+		live: () => TaxRateOwnerDoc,
+	): Promise<boolean> {
+		try {
+			return await this.#cas("createTaxRate.live", async () => {
+				const written = await this.#rateOwners.compareAndSet(rateId, ownRevision, live());
+				return casDone(written.applied);
+			});
+		} catch (err) {
+			// A pending claim can still be followed to the stored rate.
+			console.warn(
+				`[otta] tax rules: a created rate's id claim was not set live ` +
+					`(${err instanceof Error ? err.name : "unknown error"}); the rate is stored and reachable`,
+			);
+			return false;
+		}
+	}
+
 	/**
-	 * Set a create's claim `live` once its embed has landed (#462).
+	 * Promote only this embed's claim. A newer same-class claim may back a
+	 * replacement whose CAS is still in flight, so leave it alone. A newer
+	 * cross-class claim can only have beaten an in-flight embed without a fence
+	 * (raw port or older writers). Roll back solely this create's unchanged rate,
+	 * identified by the claim revision stored with it.
 	 *
-	 * The write is at the create's own revision. A refusal means someone wrote the
-	 * claim since, and the re-read decides:
-	 *  - it names THIS class: a same-class create adopted it (its embed then refuses
-	 *    on ours), so the rate here is the one it backs — set it live at the current
-	 *    revision, or a pending claim would outlive the rate and block other classes;
-	 *  - it names ANOTHER class: this create paused past the whole lease between its
-	 *    re-assertion and its embed, and a create in that class took the id over. The
-	 *    rate just embedded here is taken back out and this create is refused, so the
-	 *    id is never live in two classes;
-	 *  - it is gone, or already live in this class: nothing to do (`#findRate` heals a
-	 *    missing one).
+	 * STUCK PENDING: when the live write fails, the claim stays `pending`. While the
+	 * rate exists `#findRate` follows it like a live one. Once the rate is deleted,
+	 * `#releaseRateClaim` keeps it (it reads as a create in flight), so ANOTHER class
+	 * is refused the id until the lease runs out, while THIS class adopts it at once.
 	 *
-	 * A STORAGE failure setting the claim live does not fail the create — the rate has
-	 * landed, and a pending claim that names its class is followed by `#findRate` like
-	 * a live one.
-	 *
-	 * STUCK PENDING: when that storage failure happens, the claim stays `pending`, and
-	 * nothing sets it live later (`#findRate` heals only a missing or mis-pointed
-	 * claim). While the rate exists nothing changes: a create in another class is
-	 * refused this id by `#findRate`, which follows a pending claim like a live one.
-	 * Once the rate is deleted, `#releaseRateClaim` keeps the pending claim (it reads
-	 * as a create in flight), so a create of this id in ANOTHER class is refused
-	 * (`TAX_RATE_ID_COLLISION`) until 60 s after its `claimedAt`, while a create in
-	 * THIS class adopts it at once.
-	 *
-	 * The rollback re-reads the claim on EVERY attempt and stops, removing nothing, once
-	 * it names this class again: either this create's rate was deleted and the id
-	 * re-created here by someone else (that rate is not this create's to remove), or a
-	 * later id lookup healed the claim back onto this create's own rate. This create is
-	 * still refused in both cases; in the second its rate stays live and reachable, so a
-	 * caller's retry is refused as a collision with it — nothing is lost and the id is
-	 * never in two classes. It also removes `rates[id]` only while it is still exactly
-	 * the document this create embedded.
-	 *
-	 * RESIDUAL: if the rollback itself fails (a storage error, or its retries run out),
-	 * the caller gets that error and both rates may remain. That needs a pause past the
-	 * whole lease AND a failing rollback; the next id-keyed edit or delete reaches only
-	 * the class the claim names. A second RESIDUAL: a create paused past the lease,
-	 * then crashing after its embed but before settle, can leave two classes holding
-	 * the id.
+	 * RESIDUAL, for a create without a zone fence only: one that pauses past the
+	 * lease, embeds late and then crashes, or whose rollback fails, can leave two
+	 * classes holding the id.
 	 */
 	async #settleClaim(
 		taxClassId: string,
@@ -670,35 +720,14 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 		live: () => TaxRateOwnerDoc,
 	): Promise<void> {
 		const rateId = rate.rateId;
-		let revision = ownRevision;
-		let takenBy: string | null;
-		try {
-			takenBy = await this.#cas<string | null>("createTaxRate.live", async () => {
-				const written = await this.#rateOwners.compareAndSet(rateId, revision, live());
-				if (written.applied) return casDone<string | null>(null);
-				const current = await this.#rateOwners.getVersioned(rateId);
-				if (current === null) return casDone<string | null>(null);
-				if (current.value.taxClassId !== taxClassId) {
-					return casDone<string | null>(current.value.taxClassId);
-				}
-				if (current.value.state !== "pending") return casDone<string | null>(null);
-				revision = current.revision;
-				return CAS_RETRY;
-			});
-		} catch (err) {
-			// No ids or values: the error's name is enough to find this line.
-			console.warn(
-				`[otta] tax rules: a created rate's id claim was not set live ` +
-					`(${err instanceof Error ? err.name : "unknown error"}); the rate is stored and reachable`,
-			);
-			return;
-		}
-		if (takenBy === null) return;
+		if (await this.#markClaimLive(rateId, ownRevision, live)) return;
+		const current = await this.#rateOwners.get(rateId).catch(() => null);
+		if (current === null || current.taxClassId === taxClassId) return;
 		await this.#cas<void>("createTaxRate.rollback", async () => {
 			const held = await this.#heldClass(taxClassId);
 			const owner = await this.#rateOwners.get(rateId);
 			if (owner?.taxClassId === taxClassId) return casDone(undefined);
-			const embedded = held?.doc.rates[rateId];
+			const embedded = rateInClass(held?.doc, rateId);
 			if (held === null || embedded === undefined || !sameRateDoc(embedded, rate)) {
 				return casDone(undefined);
 			}
@@ -709,7 +738,7 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 					: await this.#classes.compareAndSet(taxClassId, held.revision, next);
 			return written.applied ? casDone(undefined) : CAS_RETRY;
 		});
-		throw new TaxRateIdCollisionError(rateId, takenBy);
+		throw new TaxRateIdCollisionError(rateId, current.taxClassId);
 	}
 
 	/** Whether a pending claim is older than the lease, by this store's clock. */
@@ -738,7 +767,7 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 		// left), not the claim of the rate this delete removed.
 		if (current.value.state === "pending") return;
 		const holder = await this.#classes.get(current.value.taxClassId);
-		if (holder !== null && normalizeTaxClassDoc(holder).rates[rateId] !== undefined) return;
+		if (holder !== null && rateInClass(normalizeTaxClassDoc(holder), rateId) !== undefined) return;
 		await this.#rateOwners.compareAndDelete(rateId, current.revision);
 	}
 
@@ -756,10 +785,16 @@ export class EmdashTaxRulesStore implements TaxRulesStore {
 	}
 }
 
+/** Rate IDs are opaque and can coincide with inherited object properties. */
+function rateInClass(doc: TaxClassDoc | undefined, rateId: string): TaxRateDoc | undefined {
+	return doc !== undefined && Object.hasOwn(doc.rates, rateId) ? doc.rates[rateId] : undefined;
+}
+
 /** Whether two rate documents carry the same fields — key order aside. */
 function sameRateDoc(a: TaxRateDoc, b: TaxRateDoc): boolean {
 	return (
 		a.rateId === b.rateId &&
+		a.createClaimRevision === b.createClaimRevision &&
 		a.zoneId === b.zoneId &&
 		a.rateBps === b.rateBps &&
 		a.ratePpm === b.ratePpm &&

@@ -104,7 +104,6 @@ import {
 	PPM_PER_BPS,
 	parseCouponInstant,
 	parseZoneRegions,
-	deleteShippingZone,
 	type CouponListCursor,
 	type CouponListFilter,
 	type CouponRecord,
@@ -136,6 +135,7 @@ import {
 	isShippingZoneNotFoundError,
 	isTaxClassIdCollisionError,
 	isTaxRateIdCollisionError,
+	isTaxRateReferenceError,
 } from "@urumi.ai/otta-store-emdash";
 import {
 	createInProcessCommerceStores,
@@ -274,14 +274,10 @@ export class InProcessAdminRulesClient implements AdminRulesSurface {
 	}
 
 	/** Idempotent delete, guarded by the zone's methods AND the tax rates that name
-	 *  it (`deleteShippingZone`, #741): `not_found` is the no-op arm, `in_use` the
-	 *  referential refusal (`in_use_by_methods` / `in_use_by_tax_rates`). */
+	 *  it (#741). The shipping store scans the rates inside its guarded delete attempt. */
 	async deleteZone(zoneId: string): Promise<RulesDeleteResult> {
 		requireIdToken("zoneId", zoneId);
-		const res = await deleteShippingZone(
-			{ shippingRules: this.#stores.shippingRules, taxRules: this.#stores.taxRules },
-			zoneId,
-		);
+		const res = await this.#stores.shippingRules.deleteZone(zoneId, this.#stores.taxRules);
 		// Which guard refused, and how many (#744), so a caller can say what has to
 		// go first. The tax rates are checked first, so a zone with both is refused
 		// for its rates. The methods count is a read after the refusal (the store's
@@ -554,30 +550,34 @@ export class InProcessAdminRulesClient implements AdminRulesSurface {
 		await this.#requireDeclaredTaxClass("taxClassId", input.taxClassId);
 		// …and an existing shipping zone (#743), by the same rule and with the same
 		// answer: a rate on a zone that does not exist is one no checkout can ever
-		// resolve, that no list shows, and that holds its class against delete. Also
-		// a read: a zone deleted between it and the create is #741's accepted race
-		// window (`deleteShippingZone`).
+		// resolve, that no list shows, and that holds its class against delete. The
+		// create passes the shipping store for the same reason it passes the flag: a
+		// zone a peer deletes after this read is refused inside the store's write.
 		await this.#requireExistingZone("zoneId", input.zoneId);
 		await this.#pinTaxSettings();
 		return createOrRefuse(async () => {
 			try {
 				return toTaxRateWire(
-					await this.#stores.taxRules.createRate({
-						id: input.id,
-						taxClassId: input.taxClassId,
-						zoneId: input.zoneId,
-						rateBps: input.rateBps,
-						...ratePpm,
-						// The CREATE's optional-default-false is deliberate and unlike the edit's
-						// required key: there is no prior value to clobber at creation.
-						appliesToShipping: input.appliesToShipping ?? false,
-						requireDeclaredClass: true,
-					}),
+					await this.#stores.taxRules.createRate(
+						{
+							id: input.id,
+							taxClassId: input.taxClassId,
+							zoneId: input.zoneId,
+							rateBps: input.rateBps,
+							...ratePpm,
+							// The CREATE's optional-default-false is deliberate and unlike the edit's
+							// required key: there is no prior value to clobber at creation.
+							appliesToShipping: input.appliesToShipping ?? false,
+							requireDeclaredClass: true,
+						},
+						this.#stores.shippingRules,
+					),
 				);
 			} catch (err) {
 				if (isTaxRateClassNotDeclaredError(err)) {
 					throw undeclaredTaxClass("taxClassId", input.taxClassId);
 				}
+				if (isTaxRateReferenceError(err)) throw missingShippingZone("zoneId", input.zoneId);
 				throw err;
 			}
 		});
@@ -727,7 +727,7 @@ export class InProcessAdminRulesClient implements AdminRulesSurface {
 	 *  that exists. */
 	async #requireExistingZone(field: string, zoneId: string): Promise<void> {
 		if ((await this.#stores.shippingRules.getZone(zoneId)) === null) {
-			throw new CommerceInputError(field, `"${zoneId}" names no shipping zone that exists`);
+			throw missingShippingZone(field, zoneId);
 		}
 	}
 
@@ -1245,6 +1245,11 @@ export async function createOrRefuse<T>(write: () => Promise<T>): Promise<RulesC
  *  surface's read or the store's guarded write (#742) found it missing. */
 function undeclaredTaxClass(field: string, classId: string): CommerceInputError {
 	return new CommerceInputError(field, `"${classId}" names no tax class that exists`);
+}
+
+/** As {@link undeclaredTaxClass}, for a shipping zone that does not exist. */
+function missingShippingZone(field: string, zoneId: string): CommerceInputError {
+	return new CommerceInputError(field, `"${zoneId}" names no shipping zone that exists`);
 }
 
 /** Retire re-reads after a refused write; a currency moves at most once. */
