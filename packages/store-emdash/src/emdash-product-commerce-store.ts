@@ -52,7 +52,9 @@ import {
 	MissingVariantKeyError,
 	NO_TITLE,
 	resolveTitleWrite,
+	matchesEditWatermark,
 	nextWatermarkIso,
+	validateCommerceClock,
 	upsertChangesOwnedFields,
 	upsertVariantChangesOwnedFields,
 	SkuConflictError,
@@ -806,7 +808,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		return this.#cas("upsertProduct", async () => {
 			const current = await this.#products.getVersioned(input.productId);
 			const doc = current === null ? null : normalizeProductDoc(current.value);
-			const now = this.#clock.now().toISOString();
 
 			if (doc !== null && hasProductRow(doc)) {
 				// Replay with the stored key: a provable no-op.
@@ -820,21 +821,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				) {
 					return casDone(toProductCommerce(doc));
 				}
-				// Only an APPLYING write takes a sku or moves stock: every no-op above
-				// returned already, which is the position the SQL adapter's skipped
-				// `DO UPDATE` occupies by construction.
-				// Carries an earlier write recorded but did not finish are completed before
-				// this one moves the same skus; see `#settleRecorded`.
-				const owed = await this.#settleRecorded(doc.pendingRenames, ref, clearStamp);
-				EmdashProductCommerceStore.#refuseWhileOwed(owed, doc.sku, input.sku);
-				const prepared = await this.#prepareSku(ledger, ref, doc.sku, input.sku, key);
-				if (prepared === CONTENDED) return CAS_RETRY;
+				// Checked on every applying write, even one that keeps its token: the sku
+				// claim and a recorded carry below both write before the product does.
+				const clock = validateCommerceClock(this.#clock.now());
 				const applied: ProductCommerceDoc = {
 					...doc,
-					pendingRenames: EmdashProductCommerceStore.#withRecord(
-						doc.pendingRenames,
-						prepared.carry,
-					),
 					sku: input.sku ?? doc.sku,
 					price: input.price ?? doc.price,
 					...resolveTitleWrite(input, {
@@ -855,11 +846,25 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// publish overwrote its key, still stamps the key and the sync watermark
 				// above — ordering and once-only replay are unchanged — but leaves an open
 				// Pricing & inventory form saveable.
+				const updatedAt = upsertChangesOwnedFields(doc, applied)
+					? nextWatermarkIso(doc.updatedAt, clock)
+					: doc.updatedAt;
+				// Only an APPLYING write takes a sku or moves stock: every no-op above
+				// returned already, which is the position the SQL adapter's skipped
+				// `DO UPDATE` occupies by construction.
+				// Carries an earlier write recorded but did not finish are completed before
+				// this one moves the same skus; see `#settleRecorded`.
+				const owed = await this.#settleRecorded(doc.pendingRenames, ref, clearStamp);
+				EmdashProductCommerceStore.#refuseWhileOwed(owed, doc.sku, input.sku);
+				const prepared = await this.#prepareSku(ledger, ref, doc.sku, input.sku, key);
+				if (prepared === CONTENDED) return CAS_RETRY;
 				const next: ProductCommerceDoc = {
 					...applied,
-					updatedAt: upsertChangesOwnedFields(doc, applied)
-						? nextWatermarkIso(doc.updatedAt, new Date(now))
-						: doc.updatedAt,
+					pendingRenames: EmdashProductCommerceStore.#withRecord(
+						doc.pendingRenames,
+						prepared.carry,
+					),
+					updatedAt,
 				};
 				if (current === null) throw new Error("unreachable: a read row has a revision");
 				// The claim is re-asserted HERE, adjacent to the commit, so a takeover that
@@ -877,6 +882,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 
 			// No product row yet — either no document at all, or a shell a variant
 			// created. Both are a CREATE, and neither has a prior sku to move from.
+			const clock = validateCommerceClock(this.#clock.now());
+			const now = clock.toISOString();
+			const updatedAt = nextWatermarkIso(doc?.updatedAt ?? null, clock);
 			const prepared = await this.#prepareSku(ledger, ref, null, input.sku, key);
 			if (prepared === CONTENDED) return CAS_RETRY;
 			const base = doc ?? newShellProductDoc(input.productId, now);
@@ -909,7 +917,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				activeUpdatedAt: null,
 				createdAt: now,
 				// A shell a variant wrote already carries a stamp; never step behind it.
-				updatedAt: nextWatermarkIso(doc?.updatedAt ?? null, new Date(now)),
+				updatedAt,
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -937,7 +945,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * currency guards and the apply, as the port's step 5, and throws.
 	 *
 	 * The `expectedUpdatedAt` comparison is the port's guard and stays exactly
-	 * that: raw ISO text, lexical = chronological. The document's own revision is a
+	 * that: equality with the token a reader was given. The document's own revision is a
 	 * second, cheaper staleness check that only ever causes a RETRY — it can never
 	 * turn an applying edit into a `stale` answer, because the classifier is
 	 * re-derived from the freshly read document on every attempt.
@@ -987,7 +995,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				return casDone<ProductCommerceUpdateResult>({ ok: true, product: toProductCommerce(doc) });
 			}
 			// 3. The port's lost-update guard.
-			if (doc.updatedAt !== expectedUpdatedAt) {
+			if (!matchesEditWatermark(doc.updatedAt, expectedUpdatedAt)) {
 				return casDone<ProductCommerceUpdateResult>({
 					ok: false,
 					reason: "stale",
@@ -1018,6 +1026,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 
 			// 6. Apply.
+			const updatedAt = nextWatermarkIso(doc.updatedAt, validateCommerceClock(this.#clock.now()));
 			const owed = await this.#settleRecorded(doc.pendingRenames, ref, clearStamp);
 			EmdashProductCommerceStore.#refuseWhileOwed(owed, doc.sku, input.sku);
 			const prepared = await this.#prepareSku(ledger, ref, doc.sku, input.sku, key);
@@ -1043,7 +1052,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				productKind: nextKind,
 				downloadAsset: nextAsset,
 				idempotencyKey: key,
-				updatedAt: nextWatermarkIso(doc.updatedAt, this.#clock.now()),
+				updatedAt,
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -1111,7 +1120,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				publishKey: publishKeyFor(active),
 				activeUpdatedAt: contentUpdatedAt,
 				idempotencyKey: key,
-				updatedAt: nextWatermarkIso(doc.updatedAt, this.#clock.now()),
+				updatedAt: nextWatermarkIso(doc.updatedAt, validateCommerceClock(this.#clock.now())),
 			});
 			return written.applied ? casDone(undefined) : CAS_RETRY;
 		});
@@ -1137,7 +1146,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			// Read BEFORE the tombstone, inside the step so a retry re-reads it; see
 			// `#releaseClaimAt` for why the release is pinned to this revision.
 			const claim = doc.sku === null ? null : await this.#readOwnClaim(doc.sku, ref);
-			const at = this.#clock.now().toISOString();
+			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
 				lifecycle: "deleted",
@@ -1188,6 +1197,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			) {
 				return casDone(undefined);
 			}
+			const updatedAt = nextWatermarkIso(doc.updatedAt, validateCommerceClock(this.#clock.now()));
 			const reclaimed = doc.sku === null ? null : await this.#reclaimSku(doc.sku, ref);
 			if (reclaimed !== null) {
 				let held: boolean;
@@ -1204,7 +1214,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				}
 				if (!held) return CAS_RETRY;
 			}
-			const at = this.#clock.now().toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
 				lifecycle: "live",
@@ -1216,7 +1225,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						? doc.activeUpdatedAt
 						: contentUpdatedAt,
 				idempotencyKey: key,
-				updatedAt: nextWatermarkIso(doc.updatedAt, new Date(at)),
+				updatedAt,
 			});
 			return written.applied ? casDone(undefined) : CAS_RETRY;
 		});
@@ -1263,7 +1272,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		};
 		return this.#cas("upsertVariant", async () => {
 			const current = await this.#products.getVersioned(input.productId);
-			const now = this.#clock.now().toISOString();
+			const now = validateCommerceClock(this.#clock.now()).toISOString();
 			const doc =
 				current === null
 					? newShellProductDoc(input.productId, now)
@@ -1305,6 +1314,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				existing.orphanedAt !== null &&
 				input.contentUpdatedAt !== undefined &&
 				(existing.contentUpdatedAt === null || input.contentUpdatedAt > existing.contentUpdatedAt);
+			// A resurrect always moves the token; refuse an exhausted one before reclaiming the sku.
+			if (resurrecting) nextWatermarkIso(existing.updatedAt, new Date(now));
 			let sku = existing.sku;
 			let price = existing.price;
 			let reclaimed: SkuHold | null = null;
@@ -1426,7 +1437,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					variant: toProductVariant(input.productId, existing),
 				});
 			}
-			if (existing.updatedAt !== expectedUpdatedAt) {
+			if (!matchesEditWatermark(existing.updatedAt, expectedUpdatedAt)) {
 				return casDone<ProductVariantUpdateResult>({
 					ok: false,
 					reason: "stale",
@@ -1450,6 +1461,10 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				}
 			}
 
+			const updatedAt = nextWatermarkIso(
+				existing.updatedAt,
+				validateCommerceClock(this.#clock.now()),
+			);
 			const owed = await this.#settleRecorded(existing.pendingRenames, ref, clearStamp);
 			EmdashProductCommerceStore.#refuseWhileOwed(owed, existing.sku, input.sku);
 			const prepared = await this.#prepareSku(ledger, ref, existing.sku, input.sku, key);
@@ -1463,7 +1478,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				sku: input.sku ?? existing.sku,
 				price: input.price ?? existing.price,
 				idempotencyKey: key,
-				updatedAt: nextWatermarkIso(existing.updatedAt, this.#clock.now()),
+				updatedAt,
 			};
 			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
 				return CAS_RETRY;
@@ -1517,7 +1532,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			// Read BEFORE the orphaning write, as `softDelete` does: a resurrect can land
 			// between that write and the release. See `#releaseClaimAt`.
 			const claim = existing.sku === null ? null : await this.#readOwnClaim(existing.sku, ref);
-			const at = this.#clock.now().toISOString();
+			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
 				variants: {
@@ -1571,12 +1586,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const current = await this.#products.getVersioned(productId);
 			// Nothing to declare and nothing live to drop.
 			if (current === null && input.declares.length === 0) return casDone(undefined);
-			const now = this.#clock.now().toISOString();
+			const now = validateCommerceClock(this.#clock.now()).toISOString();
 			const doc =
 				current === null ? newShellProductDoc(productId, now) : normalizeProductDoc(current.value);
 			const variants: Record<string, ProductVariantDoc> = { ...doc.variants };
 			let changed = current === null;
-			const reclaimed: Array<{ hold: SkuHold; ref: SkuOwnerRef }> = [];
+			const reclaim = new Map<string, Sku>();
 
 			// 1. The declares, in order — `upsertVariant`'s guards, row by row.
 			for (const declare of input.declares) {
@@ -1599,16 +1614,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				const resurrecting =
 					existing.orphanedAt !== null &&
 					(existing.contentUpdatedAt === null || contentUpdatedAt > existing.contentUpdatedAt);
-				let sku = existing.sku;
 				let price = existing.price;
 				if (resurrecting) {
-					if (sku !== null) {
-						const ref = refOf(declare.variantKey);
-						const hold = await this.#reclaimSku(sku, ref);
-						// Reused while it was gone: the size comes back without it.
-						if (hold === null) sku = null;
-						else reclaimed.push({ hold, ref });
-					}
+					if (existing.sku !== null) reclaim.set(declare.variantKey, existing.sku);
 					if (price !== null) {
 						const productCurrency = resolveProductCurrency(
 							{ ...doc, variants },
@@ -1620,7 +1628,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				const applied: ProductVariantDoc = {
 					...existing,
 					title: declare.title !== undefined ? declare.title : existing.title,
-					sku,
 					price,
 					orphanedAt: resurrecting ? null : existing.orphanedAt,
 					idempotencyKey: declare.key,
@@ -1665,6 +1672,17 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 
 			if (!changed) return casDone(undefined);
+			// Every edit token is assigned by now, so an exhausted one has already refused
+			// the save. Only then does a resurrect take its sku back.
+			const reclaimed: Array<{ hold: SkuHold; ref: SkuOwnerRef }> = [];
+			for (const [variantKey, sku] of reclaim) {
+				const ref = refOf(variantKey);
+				const hold = await this.#reclaimSku(sku, ref);
+				const resurrected = variants[variantKey];
+				if (hold !== null) reclaimed.push({ hold, ref });
+				// Reused while it was gone: the size comes back without it.
+				else if (resurrected !== undefined) variants[variantKey] = { ...resurrected, sku: null };
+			}
 			// The re-assertion every resurrect owes before it commits (see `upsertVariant`).
 			for (const { hold, ref } of reclaimed) {
 				let held: boolean;

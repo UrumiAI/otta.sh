@@ -37,9 +37,9 @@
  * host's index sync degrades silently (ADR-0019 §5).
  *
  * Dates are stored as ISO-8601 UTC text, never as `Date`: a `Date` does not
- * round-trip through a JSON column, and ISO text compares lexicographically
- * exactly as it compares chronologically, which is what every watermark guard on
- * this port already relies on. Branded types (`Money`, `Sku`, `ProductId`,
+ * round-trip through a JSON column. Four-digit years keep CMS timestamps and
+ * sortable dates in chronological text order. Optimistic edit tokens use
+ * equality and can also carry expanded ISO years. Branded types (`Money`, `Sku`, `ProductId`,
  * `IdempotencyKey`) are stored as themselves — the brands are erased at runtime,
  * so the stored JSON is plain, and the same convention the order documents use.
  */

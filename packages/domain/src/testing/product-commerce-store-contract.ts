@@ -2235,6 +2235,127 @@ export function productCommerceStoreContract(
 		// forward: the clock here is frozen and never advanced, which is exactly the
 		// same-millisecond case.
 		describe("#707 the updatedAt watermark strictly increases on a frozen clock", () => {
+			test("expanded-year product and variant stamps remain usable as equality tokens", async () => {
+				const h = await makeStore();
+				const reference = await seedEditable(h, "reference-clock");
+				const boundary = "9999-12-31T23:59:59.999Z";
+				h.advanceClock(Date.parse(boundary) - reference.updatedAt.getTime());
+				const pid = productId("product-at-boundary");
+				const row = await seedEditable(h, pid);
+				const variant = await h.store.upsertVariant(
+					{ productId: pid, variantKey: "large" },
+					idempotencyKey("seed-variant-at-boundary"),
+				);
+				expect(row.updatedAt.toISOString()).toBe(boundary);
+				expect(variant.updatedAt.toISOString()).toBe(boundary);
+				const update = (key: string, timestamp: string) =>
+					h.store.updateCommerceFields({ productId: pid }, idempotencyKey(key), timestamp);
+				const updateVariant = (key: string, timestamp: string) =>
+					h.store.updateVariantFields(
+						{ productId: pid, variantKey: "large" },
+						idempotencyKey(key),
+						timestamp,
+					);
+				for (const edit of [update, updateVariant]) {
+					expect(await edit("first-edit", boundary)).toMatchObject({ ok: true });
+					expect(await edit("stale-edit", boundary)).toMatchObject({ ok: false, reason: "stale" });
+					expect(await edit("next-edit", "+010000-01-01T00:00:00.000Z")).toMatchObject({
+						ok: true,
+					});
+				}
+			});
+
+			for (const clock of ["an unreadable time", "a year past 9999"] as const) {
+				test(`${clock} from the clock refuses every applying write and leaves the rows unchanged`, async () => {
+					const h = await makeStore();
+					const live = productId("clock-live");
+					const gone = productId("clock-gone");
+					const liveRow = await seedEditable(h, live);
+					await seedEditable(h, gone);
+					await h.seedStock("SKU-clock-live", 4);
+					const declared = { productId: live, contentUpdatedAt: "2026-07-26T10:00:00.000Z" };
+					for (const variantKey of ["kept", "dropped"]) {
+						await h.store.upsertVariant(
+							{ ...declared, variantKey, title: variantKey },
+							idempotencyKey(`clock-declare-${variantKey}`),
+						);
+					}
+					await h.store.deactivateVariant(
+						live,
+						"dropped",
+						idempotencyKey("clock-drop"),
+						"2026-07-26T10:01:00.000Z",
+					);
+					await h.store.softDelete(gone, idempotencyKey("clock-delete"));
+					const state = async () => ({
+						live: await h.store.getByProductId(live),
+						gone: await h.store.getByProductId(gone),
+						variants: await h.store.listVariants(live),
+						created: await h.store.getByProductId(productId("clock-new")),
+						onHand: await onHandOf(h, live),
+					});
+					const before = await state();
+					const kept = before.variants.find((variant) => variant.variantKey === "kept");
+					if (kept === undefined) throw new Error("seed wrote no variant");
+
+					h.advanceClock(
+						clock === "an unreadable time"
+							? Number.NaN
+							: Date.parse("+010000-01-01T00:00:00.000Z") - liveRow.updatedAt.getTime(),
+					);
+					const later = "2026-07-26T12:00:00.000Z";
+					const key = idempotencyKey("clock-refused");
+					const store = h.store;
+					const writes: Record<string, () => Promise<unknown>> = {
+						create: () =>
+							store.upsert({ productId: productId("clock-new"), sku: sku("SKU-clock-new") }, key),
+						sync: () => store.upsert({ productId: live, title: "Renamed" }, key),
+						"content-only sync": () =>
+							store.upsert(
+								{ productId: live, sku: sku("SKU-clock-live"), contentUpdatedAt: later },
+								key,
+							),
+						edit: () =>
+							store.updateCommerceFields(
+								{ productId: live, sku: sku("SKU-clock-moved") },
+								key,
+								liveRow.updatedAt.toISOString(),
+							),
+						activate: () => store.activate(live, key, later),
+						"soft delete": () => store.softDelete(live, key),
+						restore: () => store.restore(gone, key, later, { documentConfirmed: true }),
+						"new variant": () =>
+							store.upsertVariant({ productId: live, variantKey: "new", title: "New" }, key),
+						"restored variant": () =>
+							store.upsertVariant(
+								{ productId: live, variantKey: "dropped", contentUpdatedAt: later },
+								key,
+							),
+						"variant edit": () =>
+							store.updateVariantFields(
+								{ productId: live, variantKey: "kept", sku: sku("SKU-clock-kept") },
+								key,
+								kept.updatedAt.toISOString(),
+							),
+						"dropped variant": () => store.deactivateVariant(live, "kept", key, later),
+						"variant sync": () =>
+							store.applyVariantSync({
+								productId: live,
+								contentUpdatedAt: later,
+								declares: [{ variantKey: "dropped", key }],
+								orphanKey: (variantKey) => idempotencyKey(`clock-refused-${variantKey}`),
+							}),
+					};
+					for (const [name, write] of Object.entries(writes)) {
+						await expect(write(), name).rejects.toMatchObject({
+							name: "EditWatermarkError",
+							field: "expectedUpdatedAt",
+						});
+						expect(await state(), name).toEqual(before);
+					}
+				});
+			}
+
 			test("two guarded edits in one millisecond: the second watermark is newer, and a writer holding the first is stale", async () => {
 				const h = await makeStore();
 				const pid = productId("prod-707-edit");
