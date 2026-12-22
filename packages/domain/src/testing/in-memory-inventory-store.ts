@@ -415,6 +415,12 @@ export class InMemoryInventoryStore implements InventoryStore {
 		if (expectedOnHand !== undefined && current !== expectedOnHand) {
 			result = { ok: false, reason: "STALE_ON_HAND", onHand: current };
 		} else if (direction === "restock") {
+			let total = current + qty;
+			for (const row of this.#reservations.values()) {
+				if (row.sku === sku && (row.state === "held" || row.state === "adopted")) total += row.qty;
+			}
+			if (!Number.isSafeInteger(total))
+				throw new RangeError("stock including holds exceeds the safe integer limit");
 			result = { ok: true, onHand: current + qty };
 		} else if (current < qty) {
 			// Genuine INSUFFICIENT_STOCK on a known sku: key CONSUMED (R2).

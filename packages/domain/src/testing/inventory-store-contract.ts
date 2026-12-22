@@ -5,6 +5,14 @@ import { type InventoryStore, ReservationNotFoundError } from "../ports/inventor
 /** Order-insensitive membership compare: pg RETURNING order ≠ IN order ≠ fake. */
 const sorted = (xs: string[]): string[] => xs.toSorted();
 
+type HoldStep = "adopt" | "cart" | "order" | "commit";
+function holdSchedules(steps: HoldStep[]): HoldStep[][] {
+	if (steps.length === 0) return [[]];
+	return steps.flatMap((step) =>
+		holdSchedules(steps.filter((s) => s !== step)).map((rest) => [step, ...rest]),
+	);
+}
+
 export interface InventoryStoreHarness {
 	store: InventoryStore;
 	seed(sku: string, qty: number): Promise<void>;
@@ -38,6 +46,46 @@ export function inventoryStoreContract(
 	opts: InventoryStoreContractOptions,
 ): void {
 	describe(`inventoryStoreContract [${opts.dialect}]`, () => {
+		test("reserve, stock and adjust keys are independent, including replays after release", async () => {
+			const h = await makeStore();
+			for (const [i, value] of ["same", "constructor", "toString", "__proto__"].entries()) {
+				const key = idempotencyKey(value);
+				const sku = `independent-${String(i)}`;
+				await h.seed(sku, 5);
+				const r = await h.store.reserve(sku, 2, key);
+				if (!r.ok) throw new Error("expected a hold");
+				expect(await h.onHand(sku)).toBe(3);
+				const add = await h.store.restock(sku, 4, key);
+				expect(add).toEqual({ ok: true, onHand: 7 });
+				expect(await h.store.adjust(r.reservationId, 3, key)).toEqual(r);
+				expect(await h.onHand(sku)).toBe(6);
+				await h.store.release(r.reservationId);
+				expect(await h.store.reserve(sku, 2, key)).toEqual(r);
+				expect(await h.store.adjust(r.reservationId, 3, key)).toEqual(r);
+				expect(await h.store.restock(sku, 4, key)).toEqual({ ...add, replayed: true });
+				expect(await h.onHand(sku)).toBe(9);
+			}
+		});
+
+		test("a restock must leave room to release every live hold exactly", async () => {
+			const h = await makeStore();
+			const max = Number.MAX_SAFE_INTEGER;
+			await h.seed("large", max - 1);
+			const r = await h.store.reserve("large", 3, idempotencyKey("held"));
+			if (!r.ok) throw new Error("expected a hold");
+			await expect(h.store.restock("large", 2, idempotencyKey("too-much"))).rejects.toThrow(
+				RangeError,
+			);
+			expect(await h.onHand("large")).toBe(max - 4);
+			// A size rejected before the claim can be corrected under the same key.
+			await h.store.restock("large", 1, idempotencyKey("too-much"));
+			await h.store.release(r.reservationId);
+			await expect(h.store.restock("large", 1, idempotencyKey("overflow"))).rejects.toThrow(
+				RangeError,
+			);
+			expect(await h.onHand("large")).toBe(max);
+		});
+
 		test("reserve within stock decrements and returns ok", async () => {
 			const h = await makeStore();
 			await h.seed("SKU-1", 5);
@@ -687,6 +735,47 @@ export function inventoryStoreContract(
 		const FUTURE = "2026-07-10T00:15:00.000Z"; // hold deadline, > NOW
 		const PAST = "2026-07-10T00:01:00.000Z"; // < NOW ⇒ an expired hold
 		const LATER = "2026-07-10T01:00:00.000Z"; // > FUTURE ⇒ past the deadline
+
+		// #540, #593. Check all serialized orders of these four commands and
+		// a replay of each. Concurrent CAS interleavings have their own tier.
+		// One case per order: together they outlast a slow store's test timeout.
+		test.each(
+			holdSchedules(["adopt", "cart", "order", "commit"]).map((trace) => [trace.join("-"), trace]),
+		)("only the owner can return a hold, and only once: %s", async (sku, trace) => {
+			const h = await makeStore();
+			await h.seed(sku, 5);
+			const id = await h.holdWithExpiry(sku, 3, sku, FUTURE);
+			let state: "held" | "adopted" | "released" | "committed" = "held";
+			for (const step of trace.flatMap((s) => [s, s])) {
+				switch (step) {
+					case "adopt": {
+						const result = await h.store.adopt({
+							reservationId: id,
+							orderId: "A",
+							now: NOW,
+							holdExpiresAt: FUTURE,
+						});
+						if (state === "held") state = "adopted";
+						expect(result.ok).toBe(state === "adopted");
+						break;
+					}
+					case "cart":
+						if (state === "held") state = "released";
+						expect(await h.store.releaseHeld(id)).toBe(state === "released");
+						break;
+					case "order":
+						await h.store.releaseAdoptedMany([id, id], "A");
+						if (state === "adopted") state = "released";
+						break;
+					case "commit":
+						if (state !== "released") state = "committed";
+						expect((await h.store.commitMany([id])).lost).toEqual(state === "released" ? [id] : []);
+						break;
+				}
+				await h.store.releaseAdopted(id, "B");
+				expect(await h.onHand(sku)).toBe(state === "released" ? 5 : 2);
+			}
+		});
 
 		test("adoptMany flips every held line of one order to adopted (all-success)", async () => {
 			const h = await makeStore();
