@@ -114,8 +114,8 @@ It checks small hand-written models, **not the TypeScript**, and only the rules 
 pass does not show that the code matches a model. The contract, race and crash tests check the
 code.
 
-Models labeled **PROPOSED**, here and in the script and its output, describe behavior that is not
-on `main`:
+Models labeled **PROPOSED**, here and in the script and its output, include at least one rule that
+is not on `main`. `main` may already have an earlier form:
 
 | Model | Status | Scope |
 |---|---|---|
@@ -131,7 +131,8 @@ on `main`:
 
 The models assume atomic writes to one document and revisions that are never reused. They leave
 out records and writers from older versions, and whether an interrupted operation is ever
-retried. Each expected counterexample shows what goes wrong without one rule.
+retried. Each expected counterexample shows what goes wrong without one rule. A few guards are
+policy, or rest on an argument rather than a check. Comments beside each model name them.
 
 Contradictory assumptions would prove anything, so each proof first checks that its assumptions can
 all hold at once, and fails if they can't or if the solver can't tell. This does not show that the

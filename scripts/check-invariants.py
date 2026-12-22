@@ -9,10 +9,14 @@ A pass means the modeled rules are consistent under the assumptions stated besid
 each model. It says nothing about code that departs from its model, or about
 invariants with no model here. The contract, race and crash tests check the code.
 
-PROPOSED marks a model of behavior that main does not have: stock counts, movement
-replay, reservation settlement, the SKU rename carry, the tax zone and rate-id
-fences, and refusing an exhausted edit timestamp. Checks without that label describe
-rules main already follows, plus the unfenced tax zone race it still has.
+PROPOSED marks a model with at least one rule that main does not have. main may
+already have an earlier form of the same behavior. The labeled models are stock
+counts, movement replay, reservation settlement, the SKU rename carry, the tax zone
+and rate-id fences, and refusing an exhausted edit timestamp. Checks without that label
+describe rules main already follows, plus the unfenced tax zone race it still has.
+
+Not every guard in a model is checked. Some are policy, or rest on an argument
+written beside them, and the comments there say so.
 
 The solver proves each step keeps its invariant. The tax checks enumerate schedules.
 A counterexample is expected: it shows what fails without one rule.
@@ -25,7 +29,8 @@ from itertools import permutations
 from z3 import And, Bools, If, Implies, Ints, Not, Or, Solver, sat, unsat
 
 PROPOSED = "[PROPOSED]"
-print("Checking models, not the TypeScript. [PROPOSED] marks behavior that is not on main.")
+print("Checking models, not the TypeScript. [PROPOSED] marks a model with at least one rule "
+      "that is not on main. main may have an earlier form.")
 
 
 def prove(name, assumptions, conclusion):
@@ -302,7 +307,7 @@ for disabled_fence in ("delete fence", "replacement fence"):
     print(f"counterexample {PROPOSED} tax zone without {disabled_fence}: " + " → ".join(orphan))
 
 
-# PROPOSED rate-id takeover fence.
+# PROPOSED rate-id takeover fence. main has the lease and the takeover without it.
 # Cross-class rate-id takeover after a pending claim lease expires. The old
 # writer may reassert before or after the takeover reads the owner. Reassertion
 # moves the owner revision and records the exact class revision. Takeover fences
@@ -357,7 +362,8 @@ print(f"counterexample {PROPOSED} rate-id takeover without its fence: " + " → 
 # because a pending claim is left behind and can be adopted in the same class.
 # At issue is the older promotion retry that followed the newest same-class
 # pending revision. The property protects a registered replacement guard until
-# its embed; the negative control lets a delayed promotion strip that guard.
+# its embed. It is tested after every step, because the first promotion can strip
+# the guard as well as the retry. The negative control lets the retry strip it.
 def late_claim_settlement(follow_replacement):
     old_steps = ("promote old", "read replacement claim", "retry promotion")
     replacement_steps = ("unembed old", "claim replacement", "reassert replacement", "embed replacement")
@@ -369,7 +375,7 @@ def late_claim_settlement(follow_replacement):
             continue
         schedules += 1
         owner_revision, setting, backer = 1, "old pending", "old"
-        snapshot, old_refused = None, False
+        snapshot, old_refused, registered = None, False, False
         for step in order:
             if step == "promote old":
                 old_refused = owner_revision != 1
@@ -384,17 +390,17 @@ def late_claim_settlement(follow_replacement):
             elif step == "reassert replacement" and setting == "new pending":
                 owner_revision += 1
                 setting = "new guarded"
+                registered = True
             elif step == "embed replacement" and setting == "new guarded":
                 backer = "new"
             elif step == "read replacement claim" and old_refused:
                 if setting in ("new pending", "new guarded"):
                     snapshot = owner_revision
             elif step == "retry promotion" and owner_revision == snapshot:
-                guarded = setting == "new guarded"
                 if follow_replacement:
                     setting = "old live"
-                if guarded and setting != "new guarded" and backer is None:
-                    return schedules, order[:order.index(step) + 1]
+            if registered and backer != "new" and setting != "new guarded":
+                return schedules, order[:order.index(step) + 1]
     return schedules, None
 
 
@@ -490,6 +496,9 @@ s = settlement
 initial = Settlement(0, NONE, CLAIMED, UNDECIDED, UNDECIDED, opening, 0, 0, 0, 0, False)
 prove(f"{PROPOSED} settlement starts without a decision", And(0 <= opening, opening <= LIMIT),
       settlement_valid(initial))
+# A write lands only on the revision it read. That is an assumption about storage:
+# dropping this guard from a step below would not make that step's proof fail. The
+# proof about opposing cart requests, further down, does use it.
 live_revision = pinned == s.revision
 normal_terminal = Or(requested == COMMITTED, requested == RELEASED)
 decided_cart = remove_hold(s, requested, marker=requested, decisions=s.decisions + 1)
@@ -505,6 +514,7 @@ settlement_steps = [
     ("settlement reserve refusal", s.key == CLAIMED, replace(s, key=REJECTED)),
     ("settlement adopt", And(live_revision, s.hold == CART, s.key == OK),
      sku_write(s, hold=ADOPTED, adopted=True)),
+    # Adjusting only a cart hold is policy. An adopted hold would conserve units too.
     ("settlement adjust", And(live_revision, s.hold == CART,
                               qty > 0, qty <= s.free + s.units),
      sku_write(s, units=qty, free=s.free + s.units - qty)),
@@ -546,8 +556,9 @@ def counterexample(name, scenario, property_holds):
 # Expiry lists a reservation only while its index is undecided. Returning refused
 # units before recording the refusal keeps them findable if the writer stops between
 # the two. This covers one writer's own rollback. If a second caller adds its hold
-# after the refusal is fully recorded and then stops, expiry misses those units and
-# only a retry of the same reserve can return them. settlement_valid permits that.
+# after the refusal is fully recorded and then stops, expiry misses those units. A
+# retry of the same reserve may return them, but the cart refuses that retry after
+# checkout. settlement_valid permits this state.
 def findable(s):
     return Or(s.hold == NONE, s.index == UNDECIDED)
 
@@ -623,7 +634,8 @@ counterexample(f"{PROPOSED} settlement without SKU revision check, stale cart re
 # counterexample below shows why that matters. An old source
 # read is pinned before reading the receipt:
 # a peer that establishes a receipt from an unstamped source must first change
-# that source revision. Target credit reads capacity and receipt at one revision.
+# that source revision. This is argued here, not checked: the stamp step assumes there
+# is no receipt. Target credit reads capacity and receipt at one revision.
 # Stock writes preserve the carry metadata. A crash or refused CAS stutters.
 # Product and allocation leases, token collisions, ring eviction, a second carry from
 # the same source and stock changes on a stamped source are outside the
@@ -655,6 +667,8 @@ def carry_valid(s):
     )
 
 
+# Waiting for the source to have no holds is policy. Units are conserved without it,
+# so no check covers it.
 def can_stamp(s):
     return And(s.source > 0, s.source_held == 0, s.stamp == 0, Not(s.receipt))
 
