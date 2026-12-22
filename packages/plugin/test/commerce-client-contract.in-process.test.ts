@@ -52,7 +52,15 @@ import {
 	sku as toSku,
 } from "@urumi.ai/otta-domain";
 import { FakePaymentGateway, FixedClock } from "@urumi.ai/otta-domain/testing";
-import { EmdashProductCommerceStore } from "@urumi.ai/otta-store-emdash";
+import {
+	EmdashProductCommerceStore,
+	EmdashTaxRulesStore,
+	TAX_CLASSES_COLLECTION,
+	TAX_RATE_OWNERS_COLLECTION,
+	type ConditionalWriteResult,
+	type TaxClassDoc,
+	type TaxRateOwnerDoc,
+} from "@urumi.ai/otta-store-emdash";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import {
 	IDEMPOTENCY_KEY_MAX,
@@ -845,12 +853,20 @@ describe("in-process commerce: a zone tie-break is logged with ids only", () => 
 	});
 });
 
+function raceGate() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
 /**
  * ADR-0021, the SECOND line of defence: the console validates zone regions
  * before it writes, and the rules client refuses a non-code again, so no other
  * caller of the surface can store a region checkout could never match.
  */
-describe("in-process admin rules: zone regions must be ISO codes", () => {
+describe("in-process admin rules: zone regions and tax references", () => {
 	let harness: InProcessCommerceHarness;
 	let rules: InProcessAdminRulesClient;
 
@@ -863,6 +879,490 @@ describe("in-process admin rules: zone regions must be ISO codes", () => {
 	});
 	afterAll(async () => {
 		await harness.close();
+	});
+
+	test.each([1, 2, 5])(
+		"a zone with %i tax classes stays in use down to its last rate (#740, #741, #743)",
+		async (count) => {
+			const rates = Array.from({ length: count }, (_, i) => ({
+				id: "r-" + String(i),
+				zoneId: "zone",
+				taxClassId: "c-" + String(i),
+				rateBps: 500,
+			}));
+			for (const rate of rates) {
+				await expectRefusal(rules.createTaxRate(rate), "taxClassId");
+				expect(
+					(await rules.createTaxClass({ id: rate.taxClassId, name: rate.taxClassId })).ok,
+				).toBe(true);
+				await expectRefusal(rules.createTaxRate(rate), "zoneId");
+				expect(await rules.listTaxRatesForClass(rate.taxClassId)).toEqual([]);
+			}
+			await rules.createZone({ id: "zone", name: "Local" });
+			for (const rate of rates) expect((await rules.createTaxRate(rate)).ok).toBe(true);
+			for (const [i, rate] of rates.entries()) {
+				expect(await rules.deleteZone("zone")).toEqual({
+					ok: false,
+					reason: "in_use",
+					usedBy: "tax_rates",
+					count: count - i,
+				});
+				expect(await rules.deleteTaxRate(rate.id)).toEqual({ ok: true });
+			}
+			expect(await rules.deleteZone("zone")).toEqual({ ok: true });
+			expect(await rules.deleteZone("zone")).toEqual({ ok: false, reason: "not_found" });
+		},
+	);
+
+	const rate = { id: "rate", zoneId: "local", taxClassId: "books", rateBps: 700 };
+
+	async function seedRateParents() {
+		await rules.createZone({ id: "local", name: "Local" });
+		await rules.createTaxClass({ id: "books", name: "Books" });
+		return new InProcessAdminRulesClient(harness.ctx);
+	}
+
+	test.each(["zoneId", "taxClassId"])(
+		"refuses a rate if its %s disappears after validation",
+		async (field) => {
+			const peer = await seedRateParents();
+			const write = EmdashTaxRulesStore.prototype.createRate;
+			const between = vi
+				.spyOn(EmdashTaxRulesStore.prototype, "createRate")
+				.mockImplementationOnce(async function (this: EmdashTaxRulesStore, ...args) {
+					const deleted =
+						field === "zoneId"
+							? await peer.deleteZone("local")
+							: await peer.deleteTaxClass("books");
+					expect(deleted).toEqual({ ok: true });
+					return write.apply(this, args);
+				});
+			try {
+				await expectRefusal(rules.createTaxRate(rate), field);
+			} finally {
+				between.mockRestore();
+			}
+			expect(await rules.listTaxRatesForClass("books")).toEqual([]);
+		},
+	);
+
+	test("a zone delete rechecks its first empty scan when a rate is created", async () => {
+		const peer = await seedRateParents();
+		const scan = EmdashTaxRulesStore.prototype.listRatesForZone;
+		const between = vi
+			.spyOn(EmdashTaxRulesStore.prototype, "listRatesForZone")
+			.mockImplementationOnce(async function (this: EmdashTaxRulesStore, zoneId) {
+				const rates = await scan.call(this, zoneId);
+				expect(rates).toEqual([]);
+				expect((await peer.createTaxRate(rate)).ok).toBe(true);
+				return rates;
+			});
+		try {
+			expect(await rules.deleteZone("local")).toEqual({
+				ok: false,
+				reason: "in_use",
+				usedBy: "tax_rates",
+				count: 1,
+			});
+		} finally {
+			between.mockRestore();
+		}
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: "rate", zoneExists: true },
+		]);
+	});
+
+	test("a stale zone delete preserves a recreated zone and its new rate", async () => {
+		const peer = await seedRateParents();
+		const scan = EmdashTaxRulesStore.prototype.listRatesForZone;
+		const between = vi
+			.spyOn(EmdashTaxRulesStore.prototype, "listRatesForZone")
+			.mockImplementationOnce(async function (this: EmdashTaxRulesStore, zoneId) {
+				const rates = await scan.call(this, zoneId);
+				expect(await peer.deleteZone(zoneId)).toEqual({ ok: true });
+				expect((await peer.createZone({ id: zoneId, name: "Replacement" })).ok).toBe(true);
+				expect((await peer.createTaxRate(rate)).ok).toBe(true);
+				return rates;
+			});
+		try {
+			expect(await rules.deleteZone("local")).toMatchObject({ ok: false, usedBy: "tax_rates" });
+		} finally {
+			between.mockRestore();
+		}
+		expect(await rules.listZones()).toMatchObject([{ id: "local", name: "Replacement" }]);
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: "rate", zoneExists: true },
+		]);
+	});
+
+	function interceptRateEmbed(
+		interleave: (write: () => Promise<ConditionalWriteResult>) => Promise<ConditionalWriteResult>,
+	) {
+		const classes = harness.ctx.storage?.[TAX_CLASSES_COLLECTION];
+		if (classes === undefined) throw new Error("missing tax class collection");
+		const write = classes.compareAndSet.bind(classes);
+		let armed = true;
+		return vi.spyOn(classes, "compareAndSet").mockImplementation(async (id, revision, data) => {
+			if (armed && Object.hasOwn((data as TaxClassDoc).rates, rate.id)) {
+				armed = false;
+				return interleave(() => write(id, revision, data));
+			}
+			return write(id, revision, data);
+		});
+	}
+
+	test.each(["zoneId", "taxClassId"])(
+		"a delete of %s fences a rate parked at its embed CAS",
+		async (field) => {
+			const peer = await seedRateParents();
+			const between = interceptRateEmbed(async (write) => {
+				// A shipping edit must carry the fence forward too.
+				expect((await peer.updateZone("local", { name: "Edited", regions: null })).ok).toBe(true);
+				const deleted =
+					field === "zoneId" ? await peer.deleteZone("local") : await peer.deleteTaxClass("books");
+				expect(deleted).toEqual({ ok: true });
+				const result = await write();
+				expect(result.applied).toBe(false);
+				return result;
+			});
+			try {
+				await expectRefusal(rules.createTaxRate(rate), field);
+			} finally {
+				between.mockRestore();
+			}
+			expect(await rules.listTaxRatesForClass("books")).toEqual([]);
+			expect(await harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION]?.get(rate.id)).toBeNull();
+			if (field === "zoneId") await peer.createZone({ id: "local", name: "Recreated" });
+			else await peer.createTaxClass({ id: "books", name: "Recreated" });
+			expect((await rules.createTaxRate(rate)).ok).toBe(true);
+			expect(await rules.deleteTaxRate(rate.id)).toEqual({ ok: true });
+		},
+	);
+
+	test("replacing a zone's marker fences the previous class before deleting the zone", async () => {
+		const peer = await seedRateParents();
+		await peer.createTaxClass({ id: "other", name: "Other" });
+		const between = interceptRateEmbed(async (write) => {
+			const next = await peer.createTaxRate({ ...rate, id: "replacement", taxClassId: "other" });
+			expect(next.ok).toBe(true);
+			expect(await peer.deleteTaxRate("replacement")).toEqual({ ok: true });
+			expect(await peer.deleteZone(rate.zoneId)).toEqual({ ok: true });
+			const result = await write();
+			expect(result.applied).toBe(false);
+			return result;
+		});
+		try {
+			await expectRefusal(rules.createTaxRate(rate), "zoneId");
+		} finally {
+			between.mockRestore();
+		}
+		expect(await rules.listTaxRatesForClass(rate.taxClassId)).toEqual([]);
+		expect(await harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION]?.get(rate.id)).toBeNull();
+	});
+
+	test("a parked embed retries across class and zone ABA without replacing another rate", async () => {
+		const peer = await seedRateParents();
+		const between = interceptRateEmbed(async (write) => {
+			expect(await peer.deleteTaxClass("books")).toEqual({ ok: true });
+			expect(await peer.deleteZone("local")).toEqual({ ok: true });
+			await peer.createTaxClass({ id: "books", name: "Recreated" });
+			await peer.createZone({ id: "local", name: "Recreated" });
+			expect((await peer.createTaxRate({ ...rate, id: "winner", rateBps: 900 })).ok).toBe(true);
+			const result = await write();
+			expect(result.applied).toBe(false);
+			return result;
+		});
+		try {
+			expect(await rules.createTaxRate(rate)).toMatchObject({
+				ok: false,
+				status: 409,
+				duplicateTaxRate: { id: "winner", rateBps: 900 },
+			});
+		} finally {
+			between.mockRestore();
+		}
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: "winner", rateBps: 900, zoneExists: true },
+		]);
+		expect(await rules.deleteTaxRate("winner")).toEqual({ ok: true });
+		expect((await rules.createTaxRate(rate)).ok).toBe(true);
+	});
+
+	test.each([false, true])(
+		"recovers a lost rate write response (embedded: %s)",
+		async (embedded) => {
+			const peer = await seedRateParents();
+			const between = interceptRateEmbed(async (write) => {
+				if (embedded) expect((await write()).applied).toBe(true);
+				throw new Error("simulated interruption at rate embed");
+			});
+			try {
+				await expect(rules.createTaxRate(rate)).rejects.toThrow(
+					"simulated interruption at rate embed",
+				);
+			} finally {
+				between.mockRestore();
+			}
+			if (embedded) {
+				expect(await peer.deleteZone("local")).toMatchObject({
+					ok: false,
+					usedBy: "tax_rates",
+					count: 1,
+				});
+				expect(await peer.createTaxRate(rate)).toMatchObject({ ok: false, status: 409 });
+				expect(await peer.deleteTaxRate(rate.id)).toEqual({ ok: true });
+			}
+			expect(await peer.deleteZone("local")).toEqual({ ok: true });
+			await peer.createZone({ id: "local", name: "Recreated" });
+			expect((await peer.createTaxRate(rate)).ok).toBe(true);
+		},
+	);
+
+	test("a stale same-id refusal keeps the replacement writer's owner claim", async () => {
+		const peer = await seedRateParents();
+		await peer.createZone({ id: "other", name: "Other" });
+		const classes = harness.ctx.storage?.[TAX_CLASSES_COLLECTION];
+		const owners = harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION];
+		if (classes === undefined || owners === undefined) throw new Error("missing tax storage");
+		const readClass = classes.getVersioned.bind(classes);
+		const between = vi.spyOn(classes, "getVersioned").mockImplementationOnce(async (id) => {
+			const older = await readClass(id);
+			expect((await peer.createTaxRate({ ...rate, zoneId: "other" })).ok).toBe(true);
+			expect(await peer.deleteZone("local")).toEqual({ ok: true });
+			return older;
+		});
+		try {
+			await expectRefusal(rules.createTaxRate(rate), "zoneId");
+		} finally {
+			between.mockRestore();
+		}
+		expect(await owners.get(rate.id)).toMatchObject({ taxClassId: "books", state: "live" });
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: rate.id, zoneId: "other", zoneExists: true },
+		]);
+		expect(await rules.deleteTaxRate(rate.id)).toEqual({ ok: true });
+	});
+
+	test.each([false, true])(
+		"lease takeover keeps one rate after a lost embed response (embed won: %s)",
+		async (embedWon) => {
+			await seedRateParents();
+			await rules.createZone({ id: "other", name: "Other" });
+			await rules.createTaxClass({ id: "other", name: "Other" });
+			const clock = new FixedClock(new Date());
+			const a = new InProcessAdminRulesClient(harness.ctx, { clock });
+			const b = new InProcessAdminRulesClient(harness.ctx, { clock });
+			const between = interceptRateEmbed(async (write) => {
+				clock.advance(61_000);
+				const fence = EmdashTaxRulesStore.prototype.fenceRateWrite;
+				const beforeFence = embedWon
+					? vi
+							.spyOn(EmdashTaxRulesStore.prototype, "fenceRateWrite")
+							.mockImplementationOnce(async function (this: EmdashTaxRulesStore, ...args) {
+								expect((await write()).applied).toBe(true);
+								return fence.apply(this, args);
+							})
+					: undefined;
+				try {
+					const takeover = await b.createTaxRate({ ...rate, zoneId: "other", taxClassId: "other" });
+					if (embedWon) expect(takeover).toMatchObject({ ok: false, status: 409 });
+					else {
+						expect(takeover.ok).toBe(true);
+						expect((await write()).applied).toBe(false);
+					}
+				} finally {
+					beforeFence?.mockRestore();
+				}
+				throw new Error("lost embed response before claim settlement");
+			});
+			try {
+				await expect(a.createTaxRate(rate)).rejects.toThrow(
+					"lost embed response before claim settlement",
+				);
+			} finally {
+				between.mockRestore();
+			}
+			const [loser, winner, zone] = embedWon
+				? ["other", "books", "local"]
+				: ["books", "other", "other"];
+			expect(await a.listTaxRatesForClass(loser)).toEqual([]);
+			expect(await a.listTaxRatesForClass(winner)).toMatchObject([
+				{ id: rate.id, zoneId: zone, zoneExists: true },
+			]);
+			expect(await a.deleteTaxRate(rate.id)).toEqual({ ok: true });
+		},
+	);
+
+	test("late settlement cannot consume a replacement's pending class fence", async () => {
+		const replacement = await seedRateParents();
+		await rules.createZone({ id: "other", name: "Other" });
+		await rules.createTaxClass({ id: "other", name: "Other" });
+		const owners = harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION];
+		if (owners === undefined) throw new Error("missing tax owner collection");
+		const writeClaim = owners.compareAndSet.bind(owners);
+		const originalPaused = raceGate();
+		const resumeOriginal = raceGate();
+		let armed = true;
+		const settlement = vi.spyOn(owners, "compareAndSet").mockImplementation(async (...args) => {
+			if (armed && (args[2] as TaxRateOwnerDoc).state === "live") {
+				armed = false;
+				originalPaused.resolve();
+				await resumeOriginal.promise;
+			}
+			return writeClaim(...args);
+		});
+		const original = rules.createTaxRate(rate);
+		try {
+			await originalPaused.promise;
+			expect(await replacement.deleteTaxRate(rate.id)).toEqual({ ok: true });
+			const between = interceptRateEmbed(async (write) => {
+				const pending = await owners.getVersioned(rate.id);
+				expect(pending?.value).toMatchObject({
+					taxClassId: "books",
+					state: "pending",
+					classRevision: expect.any(String),
+				});
+				resumeOriginal.resolve();
+				expect((await original).ok).toBe(true);
+				expect(await owners.getVersioned(rate.id)).toEqual(pending);
+				const competing = await rules.createTaxRate({
+					...rate,
+					zoneId: "other",
+					taxClassId: "other",
+				});
+				expect(competing).toMatchObject({ ok: false, status: 409 });
+				expect((await write()).applied).toBe(true);
+				throw new Error("simulated crash after replacement rate embed");
+			});
+			try {
+				await expect(replacement.createTaxRate(rate)).rejects.toThrow(
+					"simulated crash after replacement rate embed",
+				);
+			} finally {
+				between.mockRestore();
+			}
+		} finally {
+			resumeOriginal.resolve();
+			settlement.mockRestore();
+			await original.catch(() => undefined);
+		}
+		expect(await owners.get(rate.id)).toMatchObject({ taxClassId: "books", state: "pending" });
+		expect(await rules.listTaxRatesForClass("other")).toEqual([]);
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: rate.id, zoneExists: true },
+		]);
+	});
+
+	test("a stale rate lookup leaves another class's pending fence intact", async () => {
+		const replacement = await seedRateParents();
+		await rules.createZone({ id: "other", name: "Other" });
+		await rules.createTaxClass({ id: "other", name: "Other" });
+		const owners = harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION];
+		if (owners === undefined) throw new Error("missing tax owner collection");
+		expect((await rules.createTaxRate(rate)).ok).toBe(true);
+		// Model an older rate left without its ID lookup document.
+		await owners.delete(rate.id);
+
+		const readClaim = owners.getVersioned.bind(owners);
+		const scanPaused = raceGate();
+		const resumeScan = raceGate();
+		const afterScan = vi.spyOn(owners, "getVersioned").mockImplementationOnce(async (id) => {
+			scanPaused.resolve();
+			await resumeScan.promise;
+			return readClaim(id);
+		});
+		const stale = rules.deleteTaxRate(rate.id);
+		try {
+			await scanPaused.promise;
+			expect(await replacement.deleteTaxRate(rate.id)).toEqual({ ok: true });
+			const between = interceptRateEmbed(async (write) => {
+				resumeScan.resolve();
+				expect(await stale).toEqual({ ok: false, reason: "not_found" });
+				expect(await owners.get(rate.id)).toMatchObject({ taxClassId: "other", state: "pending" });
+				expect(await rules.createTaxRate(rate)).toMatchObject({ ok: false, status: 409 });
+				expect((await write()).applied).toBe(true);
+				throw new Error("simulated crash after replacement rate embed");
+			});
+			try {
+				await expect(
+					replacement.createTaxRate({ ...rate, zoneId: "other", taxClassId: "other" }),
+				).rejects.toThrow("simulated crash after replacement rate embed");
+			} finally {
+				between.mockRestore();
+			}
+		} finally {
+			resumeScan.resolve();
+			afterScan.mockRestore();
+			await stale.catch(() => undefined);
+		}
+		expect(await rules.listTaxRatesForClass("books")).toEqual([]);
+		expect(await rules.listTaxRatesForClass("other")).toMatchObject([
+			{ id: rate.id, zoneExists: true },
+		]);
+	});
+
+	test.each([false, true])(
+		"a stateless legacy owner is occupied only with a backer (%s)",
+		async (backed) => {
+			await seedRateParents();
+			await rules.createZone({ id: "other", name: "Other" });
+			await rules.createTaxClass({ id: "other", name: "Other" });
+			const owners = harness.ctx.storage?.[TAX_RATE_OWNERS_COLLECTION];
+			if (owners === undefined) throw new Error("missing tax owner collection");
+			if (backed) expect((await rules.createTaxRate(rate)).ok).toBe(true);
+			// Old writers stored live claims without a state or class guard.
+			await owners.put(rate.id, {
+				rateId: rate.id,
+				taxClassId: rate.taxClassId,
+				claimedAt: new Date().toISOString(),
+			});
+			const moved = await rules.createTaxRate({ ...rate, taxClassId: "other", zoneId: "other" });
+			const [winner, loser] = backed ? ["books", "other"] : ["other", "books"];
+			expect(moved.ok).toBe(!backed);
+			if (backed) expect(moved).toMatchObject({ ok: false, status: 409 });
+			expect(await rules.listTaxRatesForClass(loser)).toEqual([]);
+			expect(await rules.listTaxRatesForClass(winner)).toMatchObject([{ id: rate.id }]);
+			expect(await rules.deleteTaxRate(rate.id)).toEqual({ ok: true });
+			expect(await owners.get(rate.id)).toBeNull();
+		},
+	);
+
+	test.each(["__proto__", "constructor", "toString", "hasOwnProperty"])(
+		"rate ID %s behaves like an ordinary opaque ID",
+		async (id) => {
+			await seedRateParents();
+			expect(await rules.deleteTaxRate(id)).toEqual({ ok: false, reason: "not_found" });
+			expect(await rules.createTaxRate({ ...rate, id })).toMatchObject({ ok: true, value: { id } });
+			expect(await rules.createTaxRate({ ...rate, id })).toMatchObject({ ok: false, status: 409 });
+			expect(
+				await rules.updateTaxRate(id, {
+					rateBps: 900,
+					expectedRateBps: rate.rateBps,
+					appliesToShipping: true,
+					expectedAppliesToShipping: false,
+				}),
+			).toMatchObject({ ok: true, value: { id, rateBps: 900 } });
+			expect(await rules.listTaxRatesForClass(rate.taxClassId)).toMatchObject([
+				{ id, rateBps: 900 },
+			]);
+			expect(await rules.deleteTaxRate(id)).toEqual({ ok: true });
+			expect(await rules.listTaxRatesForClass(rate.taxClassId)).toEqual([]);
+			expect(await rules.deleteTaxRate(id)).toEqual({ ok: false, reason: "not_found" });
+			expect(await rules.createTaxRate({ ...rate, id })).toMatchObject({ ok: true, value: { id } });
+		},
+	);
+
+	test("legacy orphaned rates remain visible and removable by id (#744)", async () => {
+		await rules.createTaxClass({ id: "books", name: "Books" });
+		// Simulate a rate written before the admin reference guards.
+		await harness.stores.taxRules.createRate({ ...rate, appliesToShipping: false });
+		expect(await rules.listTaxRatesForClass("books")).toMatchObject([
+			{ id: "rate", zoneId: "local", zoneExists: false },
+		]);
+		expect(await rules.deleteZone("local")).toEqual({ ok: false, reason: "not_found" });
+		expect((await rules.deleteTaxClass("books")).ok).toBe(false);
+		expect(await rules.deleteTaxRate("rate")).toEqual({ ok: true });
+		expect(await rules.deleteTaxClass("books")).toEqual({ ok: true });
 	});
 
 	test("createZone / updateZone refuse ['UK'] and a non-array, and store codes uppercased", async () => {

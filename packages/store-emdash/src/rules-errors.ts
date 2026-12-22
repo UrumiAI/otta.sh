@@ -1,12 +1,6 @@
 /**
- * The rules adapters' own errors — the primary keys and foreign keys the SQL
- * adapters leaned on, raised here instead.
- *
- * All four are LOUD, and deliberately so: each replaces a constraint violation
- * that aborted a transaction, and the ports' result types have no member for
- * "that id is taken" or "that zone does not exist" because the SQL adapters had
- * none either. A caller that could be handed one is a caller with a bug, not a
- * caller in a runtime condition.
+ * Adapter errors for identity collisions and missing parents outside the rules
+ * port result unions.
  */
 
 /** `createZone` was handed an id that already has a zone document (the PK). */
@@ -156,6 +150,23 @@ export class TaxRateIdCollisionError extends Error {
 	}
 }
 
+/**
+ * A guarded `createRate` named a shipping zone that does not exist, or that a peer
+ * deleted before the rate could be written. No rate was written. The tax class half
+ * is the domain's `TaxRateClassNotDeclaredError` (#742).
+ */
+export class TaxRateReferenceError extends Error {
+	override readonly name = "TaxRateReferenceError";
+	/** Structural discriminator — survives a sandbox bridge, unlike `instanceof`. */
+	readonly code = "TAX_RATE_REFERENCE";
+	readonly zoneId: string;
+
+	constructor(zoneId: string) {
+		super(`shipping zone ${zoneId} does not exist — a tax rate naming it was refused`);
+		this.zoneId = zoneId;
+	}
+}
+
 /** Structural test for {@link ShippingZoneIdCollisionError}. */
 export function isShippingZoneIdCollisionError(err: unknown): err is ShippingZoneIdCollisionError {
 	return hasCode(err, "SHIPPING_ZONE_ID_COLLISION");
@@ -191,6 +202,11 @@ export function isTaxClassIdCollisionError(err: unknown): err is TaxClassIdColli
 /** Structural test for {@link TaxRateIdCollisionError}. */
 export function isTaxRateIdCollisionError(err: unknown): err is TaxRateIdCollisionError {
 	return hasCode(err, "TAX_RATE_ID_COLLISION");
+}
+
+/** Structural test for {@link TaxRateReferenceError}. */
+export function isTaxRateReferenceError(err: unknown): err is TaxRateReferenceError {
+	return hasCode(err, "TAX_RATE_REFERENCE");
 }
 
 function hasCode(err: unknown, code: string): boolean {

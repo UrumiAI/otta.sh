@@ -87,6 +87,7 @@ import {
 	type DeleteShippingMethodResult,
 	type DeleteShippingRateResult,
 	type DeleteShippingZoneResult,
+	type DeleteShippingZoneOutcome,
 	type ShippingMethod,
 	type ShippingRate,
 	type ShippingRulesStore,
@@ -107,6 +108,7 @@ import {
 	type CasStep,
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
+import type { EmdashTaxRulesStore } from "./emdash-tax-rules-store.js";
 import { ScanPageLimitError } from "./errors.js";
 import {
 	methodsOf,
@@ -124,6 +126,7 @@ import {
 	type ShippingMethodDoc,
 	type ShippingMethodOwnerDoc,
 	type ShippingZoneDoc,
+	type TaxRateWriteFence,
 } from "./rules-documents.js";
 import {
 	ShippingMethodIdCollisionError,
@@ -269,18 +272,66 @@ export class EmdashShippingRulesStore implements ShippingRulesStore {
 	 * answers `in_use_by_methods`. A method can never be orphaned onto a
 	 * just-deleted zone.
 	 */
-	async deleteZone(zoneId: string): Promise<DeleteShippingZoneResult> {
-		return this.#cas<DeleteShippingZoneResult>("deleteShippingZone", async () => {
+	async deleteZone(zoneId: string): Promise<DeleteShippingZoneResult>;
+	async deleteZone(
+		zoneId: string,
+		taxRules: Pick<EmdashTaxRulesStore, "fenceRateWrite" | "listRatesForZone">,
+	): Promise<DeleteShippingZoneOutcome>;
+	async deleteZone(
+		zoneId: string,
+		taxRules?: Pick<EmdashTaxRulesStore, "fenceRateWrite" | "listRatesForZone">,
+	): Promise<DeleteShippingZoneOutcome> {
+		return this.#cas<DeleteShippingZoneOutcome>("deleteShippingZone", async () => {
 			const held = await this.#heldZone(zoneId);
-			if (held === null) {
-				return casDone<DeleteShippingZoneResult>({ ok: false, reason: "not_found" });
+			if (held === null) return casDone({ ok: false, reason: "not_found" });
+			if (taxRules !== undefined) {
+				// Fence the write registered at this revision before scanning. A
+				// new registration changes the zone revision and forces a new scan.
+				if (held.doc.taxRateWrite !== undefined) {
+					await taxRules.fenceRateWrite(held.doc.taxRateWrite);
+				}
+				const rates = await taxRules.listRatesForZone(zoneId);
+				if (rates.length > 0) {
+					return casDone({ ok: false, reason: "in_use_by_tax_rates", count: rates.length });
+				}
 			}
 			if (Object.keys(held.doc.methods).length > 0) {
-				return casDone<DeleteShippingZoneResult>({ ok: false, reason: "in_use_by_methods" });
+				return casDone({ ok: false, reason: "in_use_by_methods" });
 			}
 			const removed = await this.#zones.compareAndDelete(zoneId, held.revision);
-			return removed.applied ? casDone<DeleteShippingZoneResult>({ ok: true }) : CAS_RETRY;
+			return removed.applied ? casDone({ ok: true }) : CAS_RETRY;
 		});
+	}
+
+	/**
+	 * Register the exact class CAS a rate create will attempt. Replacing a marker
+	 * fences its previous class revision first. Keeping the marker after completion
+	 * makes a crash on either side of the embed recoverable with no cleanup work:
+	 * either the embed already moved the revision or the next writer can move it.
+	 */
+	async reserveTaxRateWrite(
+		zoneId: string,
+		fence: TaxRateWriteFence,
+		taxRules: Pick<EmdashTaxRulesStore, "fenceRateWrite">,
+	): Promise<"reserved" | "not_found" | "retry"> {
+		const held = await this.#heldZone(zoneId);
+		if (held === null) return "not_found";
+		const previous = held.doc.taxRateWrite;
+		if (previous !== undefined) {
+			await taxRules.fenceRateWrite(previous);
+			if (
+				previous.taxClassId === fence.taxClassId &&
+				previous.classRevision === fence.classRevision
+			) {
+				// The guard we just read was the one we invalidated. Re-read the class.
+				return "retry";
+			}
+		}
+		const written = await this.#zones.compareAndSet(zoneId, held.revision, {
+			...held.doc,
+			taxRateWrite: fence,
+		});
+		return written.applied ? "reserved" : "retry";
 	}
 
 	// -- methods ---------------------------------------------------------------

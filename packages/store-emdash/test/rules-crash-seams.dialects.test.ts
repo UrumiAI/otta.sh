@@ -1534,6 +1534,45 @@ describeEachDialect("EmdashTaxRulesStore cross-class claim race (#462)", (ctx) =
 		expect(await plain.rateOwners.get("x")).toMatchObject({ taxClassId: "a", state: "live" });
 	});
 
+	test("late rollback keeps an identically recreated rate under a mismatched legacy owner", async () => {
+		const raw = bound.storage;
+		const plain = makeTaxRulesHarness(raw);
+		let writes = 0;
+		const settlement = parkCall(
+			raw["tax_rate_owners"] ?? never(),
+			(call) => call.method === "compareAndSet" && ++writes === 3,
+		);
+		const input = {
+			id: "x",
+			taxClassId: "a",
+			zoneId: "z",
+			rateBps: 725,
+			appliesToShipping: false,
+		};
+		const original = makeTaxRulesHarness(raw, {
+			storageForStore: withCollection(raw, "tax_rate_owners", settlement.collection),
+		}).store.createRate(input);
+		try {
+			await settlement.arrived;
+			expect(await plain.store.deleteRate("x")).toEqual({ ok: true });
+			await plain.store.createRate(input);
+			// The fallback rollback is exercised when an old writer mispoints the claim.
+			await plain.rateOwners.put("x", {
+				rateId: "x",
+				taxClassId: "legacy",
+				state: "live",
+				claimedAt: plain.clock.now().toISOString(),
+			});
+		} finally {
+			settlement.release();
+		}
+		expect(await settleOne(original)).toMatchObject({
+			code: "TAX_RATE_ID_COLLISION",
+			heldBy: "legacy",
+		});
+		expect(await plain.store.getRate("a", "z")).toMatchObject({ id: "x", rateBps: 725 });
+	});
+
 	test("a same-class adoption of an in-flight claim still ends live, so a later delete frees the id", async () => {
 		const raw = bound.storage;
 		const plain = makeTaxRulesHarness(raw);
@@ -1567,8 +1606,8 @@ describeEachDialect("EmdashTaxRulesStore cross-class claim race (#462)", (ctx) =
 		parkedB.release();
 		expect(await settleOne(b)).toMatchObject({ code: "TAX_RATE_ID_COLLISION" });
 
-		// A's own-revision live write was refused (B moved the claim); A re-read it, saw
-		// its own class, and set it live anyway.
+		// B saw A's embed and closed its own unused claim, leaving A's rate reachable
+		// and the later delete free to release the ID.
 		expect(await plain.rateOwners.get("x")).toMatchObject({ taxClassId: "a", state: "live" });
 		expect(await plain.store.deleteRate("x")).toEqual({ ok: true });
 		expect(await plain.rateOwners.get("x")).toBeNull();

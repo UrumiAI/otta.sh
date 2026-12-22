@@ -226,6 +226,7 @@ export {
 	isShippingZoneNotFoundError,
 	isTaxClassIdCollisionError,
 	isTaxRateIdCollisionError,
+	isTaxRateReferenceError,
 	ShippingMethodIdCollisionError,
 	ShippingMethodNotFoundError,
 	ShippingRateExistsError,
@@ -233,6 +234,7 @@ export {
 	ShippingZoneNotFoundError,
 	TaxClassIdCollisionError,
 	TaxRateIdCollisionError,
+	TaxRateReferenceError,
 } from "./rules-errors.js";
 export {
 	EmdashProductCommerceStore,

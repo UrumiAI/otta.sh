@@ -35,19 +35,10 @@ export type DeleteShippingZoneOutcome =
  *
  * Every refusal writes nothing.
  *
- * NOTE the TOCTOU window between the rate read and the zone delete, the same one
- * `deleteTaxClass` accepts for products: the methods guard is atomic because the
- * methods live IN the zone document the delete is conditioned on, but a tax rate
- * lives in its CLASS document, so no single compare-and-delete can see both. A
- * rate created in that gap is left naming a deleted zone, exactly as every zone
- * delete left its rates before #741. It is inert at checkout (a deleted zone never
- * matches an address), but it blocks deleting its tax class (`in_use_by_rates`).
- * The admin surface lists it under its class, flagged as on a deleted zone (the
- * Tax page's class level, `tax_rates_list {taxClassId}`, and the class-delete
- * refusal's `details.rates`), and it deletes by id with no zone recreated (#744).
- * Accepted for a rare admin maintenance action rather than a cross-document lock. The admin
- * rate create checks its zone exists (#743), so this window is the one way left
- * to a rate on a deleted zone.
+ * The generic ports cannot make the cross-document rate check atomic. An
+ * adapter that also serves concurrent rate writes should coordinate those
+ * writes with its zone deletion. The EmDash admin surface uses its adapters'
+ * shared revision fence instead of this port-level composition.
  */
 export async function deleteShippingZone(
 	deps: DeleteShippingZoneDeps,
