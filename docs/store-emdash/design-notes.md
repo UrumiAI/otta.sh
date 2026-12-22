@@ -1156,20 +1156,31 @@ exactly as it is for every other document write in this package.
   `SkuHeldStockError` meanwhile. The contract pins only the SEQUENTIAL refusal, which is
   unchanged and green; the window is reachable only by a concurrent reserve, and
   `product-commerce-crash-seams.dialects.test.ts` drives it deliberately.
+- **A restock can fill the claimed target before the carry lands.** The target CAS
+  checks available stock plus all live holds, so a later release can still return
+  its full quantity. When the whole carry would exceed the safe integer limit,
+  the rename remains committed and both the product record and the source's
+  stamped quantity stay durable. The same command or the sweeper retries once
+  stock removal or a sale makes enough room. A further SKU change waits for this
+  carry to finish. If the carry wins instead, the restock checks the new capacity
+  on its own CAS retry. A completion pins the source revision before checking the
+  target receipt and reuses the target revision for the credit. A replay after the
+  source stamp was cleared therefore leaves any newer source stock in place.
 - **The SOURCE sku's claim is held until the carry is terminal.** Releasing it while the
   carry is owed would leave a sku that still holds units looking free, and a first-sku
   assignment ADOPTS an existing inventory document by design (THE FIRST-SKU ASYMMETRY) —
   so a different owner would take those units and the eventual completion would zero them
   out from under it. The claim is released only by whoever finishes the move.
-- **A contended target claim.** "This owner won the sku's claim while the target had no
-  inventory document, and by the time the document was claimed one existed" has two
-  producers: a second call renaming the SAME product onto the SAME sku (legitimate) and
-  `seedOnHand` slipping into a one-write window (a genuine occupancy). They are
-  indistinguishable from the documents, so the write waits `TARGET_CLAIM_CONTENTION_ATTEMPTS`
-  = 6 jittered attempts — the peer case resolves within a round trip — and refuses
-  `SkuStockConflictError` if it does not.
+- **Whose empty target row it is.** A rename's claim carries an `allocationId`, and the
+  inventory row it creates carries the same value as `renameAllocationId`. A target row
+  with that id belongs to this rename: a retry, or a second call renaming the SAME product
+  onto the SAME sku, carries on with it. A row with another id, or none (`seedOnHand`
+  slipping into the one-write window), is a genuine occupancy and is refused with
+  `SkuStockConflictError` at once. A claim written by an older release has no id and
+  matches only a row with none.
 - **An abandoned claim, and its inventory residue.** A call that takes a sku claim and
-  then never commits gives it back in a `finally`. A process that DIES in that window
+  then fails gives it back, unless the catalog shows that its write had committed after
+  all or a peer of the same product moved the claim on. A process that DIES in that window
   cannot, and both residues are durable: a live claim nothing backs, plus — for a rename
   — an empty inventory document under the target, which "occupied is occupied" would
   otherwise refuse forever. So the claim is a LEASE, and a live claim held by another
@@ -1183,8 +1194,14 @@ exactly as it is for every other document write in this package.
   | `abandoned` | nothing backs it, nobody owes it, and it is older than the lease | taken over |
 
   A takeover also withdraws the empty inventory document, and only that one, which is
-  what `SkuOwnerDoc.createsTarget` records; a seeded empty row is never withdrawn, so
-  "occupied is occupied" still holds for real stock. `CLAIM_ABANDON_AFTER_MS` defaults to
+  what `SkuOwnerDoc.createsTarget` and the allocation id record; a seeded empty row is
+  never withdrawn, so "occupied is occupied" still holds for real stock. Giving a claim
+  back takes three writes, in this order: mark the claim `withdrawing`, which also stops
+  its owner from using it; delete the row, only if it is still exactly the empty one this
+  claim allocated; release the claim. A row with units, a hold, a stamp, a ring or an
+  unarchived settlement is left alone. A process that dies between the writes leaves a
+  `withdrawing` claim, and the next claimant finishes it after the lease.
+  `CLAIM_ABANDON_AFTER_MS` defaults to
   60 s and is overridable per store.
 
   **What a merchant sees.** Retrying a rename whose first attempt died mid-write is
@@ -1216,14 +1233,16 @@ exactly as it is for every other document write in this package.
   compare-and-set fails and it refuses typed instead of committing a second live row.
   Skew costs a merchant a spurious retry, never a sku with two owners.
 
-  **One residue an overtaken writer can leave.** If its empty target inventory document
-  had already landed before the takeover, it survives under the NEWCOMER's sku, and no
-  claim can withdraw it afterwards: the withdrawal is gated on the claim that created it,
-  and that claim is gone. Nothing is lost — the document holds no units, and it is exactly
-  what `seedOnHand` would have created for that sku anyway. The only visible effect is
-  that a THIRD writer renaming onto that sku is refused `SkuStockConflictError` on an
-  occupancy nobody chose, until the newcomer stocks the sku (at which point the document
-  is legitimately occupied) or a sweep clears it.
+  **One residue an overtaken writer can leave.** If its empty target row lands only after
+  the takeover, it survives under the NEWCOMER's sku with an allocation id no claim
+  carries, so nothing withdraws it. Nothing is lost — the row holds no units. The visible
+  effect is that a writer renaming onto that sku is refused `SkuStockConflictError` on an
+  occupancy nobody chose.
+
+  **One claim a finished rename can leave.** The carry's record is cleared before the
+  source's claim is released. A process that dies between the two leaves a live claim on
+  the old sku that nothing backs and nothing retries. No stock is involved: the units have
+  landed. Another product can take the old sku once the lease has passed.
 - **The audit trail of a swept carry.** A carry finished by
   `completeRecordedRenames`/`completePendingSkuTransfer` writes NO `rename_out`/`rename_in`
   pair: the entry ids derive from the write's idempotency key, which a completion does not
