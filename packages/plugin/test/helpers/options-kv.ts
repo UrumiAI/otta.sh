@@ -1,22 +1,20 @@
 /**
- * `ctx.kv` over REAL `options` rows: EmDash's own `OptionsRepository` on a migrated
- * database, under the key prefix its `createKVAccess` gives this plugin (that
- * function is not exported by the package). For suites where the conditional writes
- * must be the host's, not a stand-in's.
+ * `ctx.kv` over REAL `options` rows (the store package's `makeHostKv`), recording each
+ * call and able to fail it. For suites where the conditional writes must be the host's,
+ * not a stand-in's.
  */
-import { OptionsRepository } from "emdash";
+import { makeHostKv, type DialectStorage } from "@urumi.ai/otta-store-emdash/testing";
 import type { KvAccess } from "../../src/types.js";
 
 /** The migrated host database, as the dialect harness hands it over. */
-export type OptionsDb = ConstructorParameters<typeof OptionsRepository>[0];
+export type OptionsDb = DialectStorage["db"];
 
-export type VersionedKv = Required<KvAccess>;
 export type KvMethod = "get" | "set" | "getVersioned" | "compareAndSet";
 
 const KV_PREFIX = "plugin:otta:";
 export const BOOKMARK_PREFIX = "cron:sweep:cursor:";
 
-export interface OptionsKv extends VersionedKv {
+export interface OptionsKv extends Required<KvAccess> {
 	/** Every call made, as `<method> <key>`, in order. */
 	readonly calls: string[];
 	/** Runs before a call reaches the database. Throw to fail it uncommitted. */
@@ -26,7 +24,7 @@ export interface OptionsKv extends VersionedKv {
 }
 
 export function optionsKv(db: OptionsDb): OptionsKv {
-	const options = new OptionsRepository(db);
+	const host = makeHostKv(db);
 	const call = async <T>(method: KvMethod, key: string, run: () => Promise<T>): Promise<T> => {
 		kv.calls.push(`${method} ${key}`);
 		await kv.before?.(method, key);
@@ -35,31 +33,16 @@ export function optionsKv(db: OptionsDb): OptionsKv {
 		return result;
 	};
 	const kv: OptionsKv = {
+		...host,
 		calls: [],
-		get: async <T>(key: string) =>
-			await call("get", key, async () => await options.get<T>(`${KV_PREFIX}${key}`)),
-		set: async (key, value) =>
-			await call("set", key, async () => {
-				await options.set(`${KV_PREFIX}${key}`, value);
-			}),
+		get: async <T>(key: string) => await call("get", key, async () => await host.get<T>(key)),
+		set: async (key, value) => {
+			await call("set", key, async () => await host.set(key, value));
+		},
 		getVersioned: async <T>(key: string) =>
-			await call(
-				"getVersioned",
-				key,
-				async () => await options.getVersioned<T>(`${KV_PREFIX}${key}`),
-			),
-		compareAndSet: async (key, expectedRevision, value) =>
-			await call(
-				"compareAndSet",
-				key,
-				async () => await options.compareAndSet(`${KV_PREFIX}${key}`, expectedRevision, value),
-			),
-		delete: async (key) => await options.delete(`${KV_PREFIX}${key}`),
-		list: async (prefix = "") =>
-			[...(await options.getByPrefix(`${KV_PREFIX}${prefix}`))].map(([key, value]) => ({
-				key: key.slice(KV_PREFIX.length),
-				value,
-			})),
+			await call("getVersioned", key, async () => await host.getVersioned<T>(key)),
+		compareAndSet: async (key, revision, value) =>
+			await call("compareAndSet", key, async () => await host.compareAndSet(key, revision, value)),
 	};
 	return kv;
 }
