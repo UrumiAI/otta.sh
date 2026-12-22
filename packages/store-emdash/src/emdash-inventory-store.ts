@@ -429,21 +429,48 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		return winner;
 	}
 
-	/** Only the losing hold's own units can come back, at most once. */
+	/**
+	 * Roll back a refused reserve: return the units of the hold it left, then record
+	 * the refusal in the index.
+	 *
+	 * **The units come first, and that order is the recovery.** The expiry listing
+	 * skips a reservation whose index is final, so a `failed` written ahead of the
+	 * stock would hide a hold that nothing but a retry of this key could then find.
+	 * Stopped after the stock write, the index still reads live: expiry offers the add,
+	 * finds nothing left to return, and retires it.
+	 *
+	 * One conditional write removes exactly this reservation's cart-held hold and
+	 * returns its units, so racing rollbacks return them once and an adoption that wins
+	 * the revision keeps them. An order can own such a hold: before the refusal became
+	 * the shared answer, the caller that debited late was told it had the units.
+	 */
 	async #undoRejectedHold(
 		sku: string,
 		reserveKey: string,
 		reservationId: string,
-	): Promise<TerminalReservationState> {
-		const state = await this.#setTerminalState(reservationId, "failed");
-		if (state === "failed") {
-			await this.#prune(
-				sku,
-				[{ reserveKey, reservationId, terminal: "released" }],
-				"reserveRollback",
+	): Promise<Exclude<SettleState, "pending">> {
+		return this.#cas<Exclude<SettleState, "pending">>("reserveRollback", async () => {
+			const current = await this.#inventory.getVersioned(sku);
+			const doc = current === null ? null : normalizeInventoryDoc(current.value);
+			const hold = doc?.holds[reserveKey];
+			if (current === null || doc === null || hold?.reservationId !== reservationId) {
+				return casDone(await this.#setTerminalState(reservationId, "failed"));
+			}
+			if (hold.state === "adopted") return casDone<"adopted">("adopted");
+			// Read after the SKU: an index that an older release settled before removing
+			// the hold already says where these units went.
+			const index = await this.#index.getVersioned(reservationId);
+			const settled = index?.value.terminalState;
+			if (settled !== undefined && settled !== "failed") return casDone(settled);
+			const returned = await this.#pruneAt(sku, current.revision, doc, [
+				{ reserveKey, reservationId, terminal: "released" },
+			]);
+			if (!returned) return CAS_RETRY;
+			if (index === null || settled === "failed") return casDone<"failed">("failed");
+			return casDone(
+				await this.#setTerminalStateAt(reservationId, index.value, index.revision, "failed"),
 			);
-		}
-		return state;
+		});
 	}
 
 	// -- commit / release ------------------------------------------------------

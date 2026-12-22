@@ -220,7 +220,14 @@ copy was interrupted is still offered. Expiry then finishes the copy, mints no
 token and moves no stock. Left alone, that hold would be offered on every tick and,
 at a small limit, keep live holds behind it waiting. An expiry that already has a
 token still completes. A hold found under a refused reserve key is rolled back,
-because no one was sold those units.
+because no one was sold those units. The rollback returns the units in one SKU write
+and only then marks the index `failed`: the listing skips a final index, so the other
+order would let an interruption hide the hold from every later sweep. Stopped after
+the stock write, the index still reads live and expiry retires the add. An order's
+hold is never rolled back. One window is left. If a second caller of the same reserve
+debits after the refusal was recorded in full, and dies before its own rollback, those
+units wait for a retry of that key. Closing it would cost a stock write on every
+reserve refused after its claim, which today makes none.
 An older terminal index with inventory residue still
 drives the prune. A pre-upgrade cart release found only as an already-pruned
 successful reservation can be archived by `releaseHeld` after it confirms the
@@ -429,8 +436,9 @@ refusing the cart write would gain nothing, and `HoldExpiredError` is documented
 throwing there would escape unmapped whenever a checkout or the sweep took the hold
 between `inventoryStore.adjust` returning and the re-stamp. The SQL's adjust stamp
 was likewise unguarded. `upsertLine` additionally re-reads the claim's `abandoned`
-marker on every attempt, so a reaping that lands mid-retry is still seen — and that
-marker is only a fast path, which is what makes bounding the abandoned records safe:
+and `expiring` markers on every attempt, so a reaping that lands mid-retry is still
+seen. For a hold already reaped the `abandoned` marker is only a fast path, which is
+what makes bounding the abandoned records safe:
 the guarantee is the guarded stamp, which refuses the same replay one round trip
 later even with the marker evicted. The regression case is in `cart-fence.dialects.test.ts`: a real `addLine`, then
 `adoptMany` for an order, asserting `adopted` and not `lost` — nothing in the cart
@@ -454,6 +462,19 @@ terminal record is written before the hold is pruned, so a `committed` reservati
 can leave a hold that still looks live, and returning its spent units would be an
 oversell. An **existing** token is not gated — it means the expiry is owed its
 completion.
+
+**An expired add that is retried keeps no stock.** An add that stopped before its
+stock debit expires with nothing to return, and a retry of its key then makes that
+debit for a line that can no longer be written. `upsertLine` refuses the attach once
+the claim is retired or carries an expiry token, and first releases the hold that key
+reserved, through `releaseHeld`, so an adopted or committed hold is untouched. The
+token counts because the completion deletes whatever line it finds for the
+reservation: a line attached under it would disappear and strand its hold. The answer
+stays `HOLD_EXPIRED`. If the release fails, the error propagates instead, because
+`HOLD_EXPIRED` sends the shopper to a fresh key and only a retry of the old one
+returns those units. The same holds for a process that dies between that debit and
+the release once the claim is retired: the sweep no longer lists it, so the units
+wait for one more retry. Under an unfinished token the next sweep returns them.
 
 **`adjustLine` converges, and the reconcile is a REPAIR.** The stored qty is
 re-derived from the hold the store just read (ADR-0019's R5), and the hold can move
@@ -528,6 +549,11 @@ typed error rather than a crash. The file says so, rather than claiming otherwis
 - **(g) a release the cart may not perform** — a typed `ReservationNotReleasableError`
   the expiry can classify, rather than a bare `Error` a caller would have to match by
   message.
+
+`test/interrupted-hold-recovery-cases.ts` covers the holds nobody was sold: the
+rollback of a refused reserve, and an expired add that is retried. It cuts each
+sequence after every storage call in turn, then checks that every unit is back. It
+runs on SQLite, Postgres and D1.
 
 ## Order document model
 
