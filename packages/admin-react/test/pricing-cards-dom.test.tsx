@@ -6,7 +6,10 @@
  * the wiring: what is read, what is sent, and what the merchant sees after.
  */
 import * as React from "react";
+import { readFileSync } from "node:fs";
+import { URL as NodeURL } from "node:url";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { createPlugin } from "../src/index.js";
 import { fire, mount, type Mounted } from "./dom.js";
 
 const apiFetch = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>();
@@ -165,6 +168,82 @@ test("on a saved product it mounts the editor for that product", async () => {
 	expect(sent()[0]).toMatchObject({ resource: "products.detail", productId: "p_tee" });
 	expect(input(mounted.container, "Price").value).toBe("32.00");
 });
+
+test.each([
+	{ currency: "USD", initial: "32.00", invalid: "29,99", valid: "29.99" },
+	{ currency: "JPY", initial: "3200", invalid: "29.99", valid: "29" },
+	{ currency: "KWD", initial: "3.200", invalid: "29.0123", valid: "29.012" },
+])(
+	"seed-bound pricing editor validates and saves in $currency after the product exists",
+	async ({ currency, initial, invalid, valid }) => {
+		const seed = JSON.parse(
+			readFileSync(new NodeURL("../../../sites/store/seed/seed.json", import.meta.url), "utf8"),
+		) as {
+			collections: Array<{
+				slug: string;
+				fields: Array<{ slug: string; type: string; widget?: string }>;
+			}>;
+		};
+		const field = seed.collections
+			.find((collection) => collection.slug === "products")
+			?.fields.find((entry) => entry.slug === "pricing");
+		const registration = createPlugin();
+		const widget = registration.admin?.fieldWidgets?.find(
+			(entry) => `${registration.id}:${entry.name}` === field?.widget,
+		);
+		expect(widget?.fieldTypes).toContain(field?.type);
+		const editors: Record<string, typeof PricingStockField> = admin.fields;
+		const Editor = editors[widget?.name ?? ""];
+		if (Editor === undefined) throw new Error("seed widget is missing from the native admin entry");
+		const legacyValue = { price: 1 };
+		window.history.replaceState(null, "", "/_emdash/admin/content/products/new");
+		mounted = await mount(<Editor value={legacyValue} />);
+		expect(mounted.container.textContent).toContain("Save this product first");
+		expect(apiFetch).not.toHaveBeenCalled();
+
+		window.history.replaceState(null, "", "/_emdash/admin/content/products/p_tee");
+		apiFetch.mockImplementation((_url, init) => {
+			const body = JSON.parse(String(init?.body)) as { action_id?: string };
+			return Promise.resolve(
+				body.action_id === "products:save"
+					? json({ ok: true, notice: { variant: "default", title: "Saved", description: "" } })
+					: detail({
+							currency,
+							compareAtCents: null,
+							compareAtCurrency: null,
+							unitCostCents: null,
+							unitCostCurrency: null,
+						}),
+			);
+		});
+		for (let i = 0; i < 4; i++) await mounted.rerender(<Editor value={legacyValue} />);
+		const container = mounted.container;
+		const price = input(container, "Price");
+		expect(price.value).toBe(initial);
+		expect(sent()[0]).toMatchObject({ resource: "products.detail", productId: BASE.productId });
+
+		await type(price, invalid);
+		expect(price.getAttribute("aria-invalid")).toBe("true");
+		await fire(button(container, "Save pricing & stock"), "click");
+		expect(writes()).toEqual([]);
+
+		await type(price, valid);
+		expect(price.getAttribute("aria-invalid")).toBe("false");
+		await fire(button(container, "Save pricing & stock"), "click");
+		for (let i = 0; i < 4; i++) await mounted.rerender(<Editor value={legacyValue} />);
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]).toMatchObject({
+			action_id: "products:save",
+			value: {
+				productId: BASE.productId,
+				currency,
+				price: valid,
+				expectedUpdatedAt: BASE.updatedAt,
+			},
+		});
+		expect(container.textContent).toContain("Saved");
+	},
+);
 
 test("a store admin's 403 is not an alarm: a non-admin sees a quiet note, once", async () => {
 	apiFetch.mockImplementation(() =>

@@ -15,6 +15,7 @@
  */
 import {
 	CART_COOKIE_NAME,
+	CART_COOKIE_PATH,
 	STOREFRONT_CART_CREATE_ROUTE,
 	STOREFRONT_CART_LINE_ADD_ROUTE,
 	STOREFRONT_CART_READ_ROUTE,
@@ -108,18 +109,22 @@ function newCartId(replaces: unknown): string {
 function makeJar(initial: Record<string, string>) {
 	const jar = new Map(Object.entries(initial));
 	const deleted: string[] = [];
+	const cartPaths: Array<{ operation: "set" | "delete"; path: string }> = [];
 	return {
 		jar,
 		deleted,
+		cartPaths,
 		cookies: {
 			get: (name: string) => {
 				const value = jar.get(name);
 				return value === undefined ? undefined : { value };
 			},
-			set: (name: string, value: string) => {
+			set: (name: string, value: string, options: { path: string }) => {
+				if (name === CART_COOKIE_NAME) cartPaths.push({ operation: "set", path: options.path });
 				jar.set(name, value);
 			},
-			delete: (name: string) => {
+			delete: (name: string, options: { path: string }) => {
+				if (name === CART_COOKIE_NAME) cartPaths.push({ operation: "delete", path: options.path });
 				deleted.push(name);
 				jar.delete(name);
 			},
@@ -259,6 +264,10 @@ describe("POST /cart/add on a checked-out cart", () => {
 		expect(response.status).toBe(303);
 		expect(response.headers.get("location")).toBe("/cart");
 		expect(jar.jar.get(CART_COOKIE_NAME)).toBe("new-for-cart-old");
+		expect(jar.cartPaths).toEqual([
+			{ operation: "delete", path: CART_COOKIE_PATH },
+			{ operation: "set", path: CART_COOKIE_PATH },
+		]);
 		// The replacement names the spent cart and the plugin keys it on that cart, so a
 		// racing duplicate lands in it too.
 		expect(
