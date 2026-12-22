@@ -1863,64 +1863,69 @@ export async function runCommerceSweeps(
 				const canList = legBudget.gate();
 				const firstPage = expiredCartPage;
 				expiredCartPage = undefined;
+				/** The holds listed and not tried yet, in order, each with the place after it. */
+				const untried = new Map<string, CartExpiryPosition>();
 				const scan: NonNullable<Parameters<typeof stores.cartStore.listExpired>[4]> = {
 					position: state.cartExpiryPosition,
-					afterCandidate: new Map(),
+					afterCandidate: untried,
 				};
+				const result = await expireHoldsBatch(
+					{
+						cartStore: stores.cartStore,
+						inventoryStore: stores.inventory,
+						clock: stores.clock,
+						logger: CONSOLE_LOGGER,
+						ttlMs: settings.holdTtlMinutes * 60_000,
+					},
+					now,
+					{
+						limit,
+						shouldContinue: legBudget.gate(0, unit),
+						listExpired: async (at, cutoff, listing) => {
+							try {
+								const holds = await stores.cartStore.listExpired(
+									at,
+									cutoff,
+									listing,
+									firstPage,
+									scan,
+								);
+								if (scan.error !== undefined) {
+									console.error("[otta] cron sweep expire-holds listing interrupted:", scan.error);
+								}
+								resumeCartExpiry(scan.position);
+								return holds;
+							} catch (err) {
+								if (isInvalidCursorError(err)) resumeCartExpiry(undefined);
+								else if (scan.position !== undefined) resumeCartExpiry(scan.position);
+								throw err;
+							}
+						},
+						expireHold: async (id, at, cutoff) => {
+							// Step past a hold that failed or was refused, so neither can hold up
+							// the ones behind it. The next lap looks at it again.
+							const next = untried.get(id);
+							untried.delete(id);
+							let won = false;
+							try {
+								won = await stores.cartStore.expireHold(id, at, cutoff);
+								return won;
+							} finally {
+								if (!won && next !== undefined) resumeCartExpiry(next);
+							}
+						},
+						// Once a live candidate is found, leave room to flip it.
+						// Inspecting more rows just to report a backlog can wait.
+						shouldContinueListing: (calls = 1, candidates = 0) =>
+							canList(calls + (candidates > 0 ? unit : 0)),
+					},
+				);
+				// The listing can find more than the tick had room to try. The next one starts
+				// AT the first of those, or it would wait for a whole lap.
+				const [left] = untried.values();
+				if (left !== undefined) resumeCartExpiry({ ...left, after: undefined });
 				return batchOutcome(
-					await expireHoldsBatch(
-						{
-							cartStore: stores.cartStore,
-							inventoryStore: stores.inventory,
-							clock: stores.clock,
-							logger: CONSOLE_LOGGER,
-							ttlMs: settings.holdTtlMinutes * 60_000,
-						},
-						now,
-						{
-							limit,
-							shouldContinue: legBudget.gate(0, unit),
-							listExpired: async (at, cutoff, listing) => {
-								try {
-									const holds = await stores.cartStore.listExpired(
-										at,
-										cutoff,
-										listing,
-										firstPage,
-										scan,
-									);
-									if (scan.error !== undefined) {
-										console.error(
-											"[otta] cron sweep expire-holds listing interrupted:",
-											scan.error,
-										);
-									}
-									resumeCartExpiry(scan.position);
-									return holds;
-								} catch (err) {
-									if (isInvalidCursorError(err)) resumeCartExpiry(undefined);
-									else if (scan.position !== undefined) resumeCartExpiry(scan.position);
-									throw err;
-								}
-							},
-							expireHold: async (id, at, cutoff) => {
-								// Step past a hold that failed or was refused, so neither can hold up
-								// the ones behind it. The next lap looks at it again.
-								let won = false;
-								try {
-									won = await stores.cartStore.expireHold(id, at, cutoff);
-									return won;
-								} finally {
-									const next = scan.afterCandidate?.get(id);
-									if (!won && next !== undefined) resumeCartExpiry(next);
-								}
-							},
-							// Once a live candidate is found, leave room to flip it.
-							// Inspecting more rows just to report a backlog can wait.
-							shouldContinueListing: (calls = 1, candidates = 0) =>
-								canList(calls + (candidates > 0 ? unit : 0)),
-						},
-					),
+					result,
 					(count) => noteUnits("expire-holds", count, legBudget),
 					// A list the budget cut short reads as "drained" to the use-case (it got
 					// a short list); it is not — more carts may be lapsed behind it.

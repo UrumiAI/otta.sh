@@ -40,6 +40,7 @@ import {
 } from "@urumi.ai/otta-domain";
 import { CountingIdGen, FixedClock } from "@urumi.ai/otta-domain/testing";
 import {
+	CART_MUTATION_INDEX_COLLECTION,
 	CARTS_COLLECTION,
 	collectionOf,
 	EmdashCartStore,
@@ -653,12 +654,13 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		};
 		const shared = freshContext();
 		let tickNumber = 0;
-		async function tickSummary(ctx: "fresh" | "shared" = "fresh") {
+		async function tickSummary(ctx: "fresh" | "shared" = "fresh", tickClock?: () => number) {
 			counter.calls = 0;
 			const from = ctx === "fresh" ? freshContext() : shared;
 			const summary = await runCommerceSweeps(from, SWEEP_TASK_NAME, {
 				emailSender: recordingSender([]),
 				now: new Date(now.getTime() + tickNumber++ * MINUTE_MS),
+				...(tickClock === undefined ? {} : { tickClock }),
 			});
 			clock.advance(MINUTE_MS);
 			expect(summary.budget.queries).toBe(queries);
@@ -1164,6 +1166,111 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			await h.db.close();
 		}
 	}, 120_000);
+
+	// Above the Free preset one listing can find more holds than its tick can release:
+	// here for want of queries (100), and for want of time (600, Workers Paid).
+	test.each(
+		(
+			[
+				[30, 0, 6],
+				[100, 0, 30],
+				[600, 40, 60],
+			] as const
+		).flatMap((row) =>
+			(["is released", "fails", "is refused"] as const).map((second) => [...row, second] as const),
+		),
+	)(
+		"the next tick starts with the first hold this one listed and did not try (budget %i, %i ms a call, %i holds, the second %s)",
+		async (queries, callMs, holds, second) => {
+			const slow = new SimulatedClock();
+			let secondSku: string | undefined;
+			let failing = second === "fails";
+			let tries = 0;
+			const h = await fixture(
+				"healthy",
+				(base) => {
+					const stocks = collectionOf<InventoryDoc>(base, INVENTORY_COLLECTION);
+					const locators = collectionOf<unknown>(base, CART_MUTATION_INDEX_COLLECTION);
+					return slowStorage(
+						{
+							...base,
+							[INVENTORY_COLLECTION]: {
+								...stocks,
+								async compareAndSet(id: string, revision: string | null, data: InventoryDoc) {
+									if (failing && id === secondSku)
+										throw new Error("stock write unavailable for one SKU");
+									return stocks.compareAndSet(id, revision, data);
+								},
+							},
+							// Each try of a hold starts by looking up the add that made it.
+							[CART_MUTATION_INDEX_COLLECTION]: {
+								...locators,
+								async get(id: string) {
+									if (id === secondSku) tries++;
+									return locators.get(id);
+								},
+							},
+						},
+						slow,
+						callMs,
+					);
+				},
+				queries,
+			);
+			try {
+				// One hold to a cart, in the order the sweep reads them.
+				const skuOf = new Map<string, string>();
+				for (let i = 0; i < holds; i++) {
+					const sku = toSku(`QUEUED-${String(i)}`);
+					await h.inventory.seedOnHand(sku, 1);
+					const id = await h.reserve(sku, sku);
+					await h.attach(sku, sku, id, await h.carts.create(currency("USD")));
+					skuOf.set(id, sku);
+				}
+				const listed = await h.carts.listExpired(h.now.toISOString(), h.expired);
+				const queue = listed.map(({ reservationId }) => skuOf.get(reservationId)!);
+				expect(queue).toHaveLength(holds);
+				secondSku = queue[1]!;
+				if (second !== "is released") queue.splice(1, 1);
+				// With no add to lead back to, the hold is listed and refused on every lap.
+				if (second === "is refused")
+					await collectionOf(h.db.storage, CART_MUTATION_INDEX_COLLECTION).delete(secondSku);
+
+				const releasedNow = async () => {
+					const skus: string[] = [];
+					for (const sku of queue) if ((await h.inventory.getOnHand(sku)) === 1) skus.push(sku);
+					return skus;
+				};
+				const trace: number[] = [];
+				let released: string[] = [];
+				for (let tick = 0; tick < holds * 4 && released.length < queue.length; tick++) {
+					const before = released.length;
+					slow.reset();
+					await h.tickSummary("fresh", slow.read);
+					expect(slow.elapsed()).toBeLessThanOrEqual(SWEEP_TICK_BUDGET_MS);
+					released = await releasedNow();
+					trace.push(released.length - before);
+					// Never one further back before the first one left over.
+					expect(released, `tick ${String(tick)}`).toEqual(queue.slice(0, released.length));
+					// On Free, other legs take some ticks.
+					if (queries > DEFAULT_BACKGROUND_WORK)
+						expect(released.length, `tick ${String(tick)}`).toBeGreaterThan(before);
+					// Tried once, and then not again before the ones behind it.
+					if (released.length > 1 && released.length < queue.length) expect(tries).toBe(1);
+				}
+				report(`queue at ${String(queries)}, the second ${second}`, trace, {});
+				expect(released).toEqual(queue);
+
+				if (second !== "fails") return;
+				failing = false;
+				for (let tick = 0; tick < 8; tick++) await h.tickSummary();
+				expect(await h.inventory.getOnHand(toSku(secondSku))).toBe(1);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
 
 	test("a grouped commit crash and an interrupted dangling reserve fit alongside an in-flight expiry", async () => {
 		const h = await fixture();
