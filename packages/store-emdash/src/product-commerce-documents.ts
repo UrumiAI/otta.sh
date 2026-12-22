@@ -119,7 +119,7 @@ export interface CollectionIndexDeclaration {
  * `EmdashProductCommerceStore.listProducts`.
  *
  * `sku_owners` declares its natural key, which IS its document id — a lookup
- * plan, never the enforcement. The store reaches it by id alone.
+ * plan, never the enforcement. The store reaches it by document id.
  *
  * Declared as a plain (non-unique) `indexes` entry, NOT `uniqueIndexes`: the
  * host materializes a declared unique index as ONE PHYSICAL SQLITE INDEX per
@@ -336,6 +336,10 @@ export interface SkuOwnerDoc {
 	 * FIRST-SKU ASYMMETRY), so a takeover leaves the sku's stock exactly where it is.
 	 */
 	createsTarget?: boolean;
+	/** Identifies the empty inventory row allocated by this claim. */
+	allocationId?: string;
+	/** A lease holder is withdrawing the unused allocation before releasing the claim. */
+	withdrawing?: true;
 }
 
 /** Who is asking about a sku claim — a product row, or one variant of one. */
@@ -355,6 +359,7 @@ export function newSkuOwnerDoc(
 	ref: SkuOwnerRef,
 	claimedAt: string,
 	createsTarget: boolean,
+	allocationId?: string,
 ): SkuOwnerDoc {
 	return {
 		sku,
@@ -364,6 +369,7 @@ export function newSkuOwnerDoc(
 		live: true,
 		claimedAt,
 		createsTarget,
+		...(allocationId === undefined ? {} : { allocationId }),
 	};
 }
 

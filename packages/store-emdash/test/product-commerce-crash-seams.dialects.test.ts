@@ -38,10 +38,12 @@ import {
 } from "@urumi.ai/otta-domain";
 import { expect, test } from "vitest";
 import {
+	EmdashInventoryStore,
 	INVENTORY_COLLECTION,
 	PRODUCT_COMMERCE_COLLECTION,
 	SKU_OWNERS_COLLECTION,
 	skuTransferToken,
+	uuidIdGen,
 	type InventoryDoc,
 	type ProductCommerceDoc,
 	type SkuOwnerDoc,
@@ -94,6 +96,222 @@ describeEachDialect("sku-rename crash seams", (ctx) => {
 		const doc = await bound.collection<InventoryDoc>(INVENTORY_COLLECTION).get(s);
 		return doc?.transferOut;
 	}
+
+	test.each(["edit", "upsert", "variant"] as const)(
+		"%s preserves or withdraws the allocation according to the catalog CAS outcome",
+		async (operation) => {
+			const h = makeProductCommerceHarness(bound.storage);
+			for (const mode of ["instead", "after"] as const) {
+				const pid = productId(`product-${mode}`);
+				const from = sku(`FROM-${mode}`);
+				const to = sku(`TO-${mode}`);
+				const variantKey = "size";
+				let wm = await seedStocked(h, pid, from, 7);
+				if (operation === "variant") {
+					const variant = await h.store.upsertVariant(
+						{ productId: pid, variantKey },
+						idempotencyKey("declare"),
+					);
+					const assigned = await h.store.updateVariantFields(
+						{ productId: pid, variantKey, sku: sku(`VARIANT-${from}`) },
+						idempotencyKey("assign variant"),
+						variant.updatedAt.toISOString(),
+					);
+					if (!assigned.ok) throw new Error("could not assign the variant SKU");
+					wm = assigned.variant.updatedAt.toISOString();
+					await h.seedStock(`VARIANT-${from}`, 7);
+				}
+				const source = operation === "variant" ? `VARIANT-${from}` : from;
+				const input = { productId: pid, sku: to };
+				const key = idempotencyKey("rename");
+				const rename = async (store: typeof h.store) => {
+					if (operation === "upsert") return (await store.upsert(input, key)).sku;
+					if (operation === "variant") {
+						const result = await store.updateVariantFields({ ...input, variantKey }, key, wm);
+						return result.ok ? result.variant.sku : result.reason;
+					}
+					const result = await store.updateCommerceFields(input, key, wm);
+					return result.ok ? result.product.sku : result.reason;
+				};
+				const fault = failCall(h.products, onId(pid, isUpdateWrite), { mode });
+				const writer = makeProductCommerceHarness(bound.storage, {
+					storageForStore: withCollection(
+						bound.storage,
+						PRODUCT_COMMERCE_COLLECTION,
+						fault.collection,
+					),
+				}).store;
+				await expect(rename(writer)).rejects.toBeInstanceOf(InjectedCrashError);
+				const row = await h.products.get(pid);
+				const unit = operation === "variant" ? row?.variants[variantKey] : row;
+				expect(unit?.sku).toBe(mode === "after" ? to : source);
+				expect(await claimOf(to)).toMatchObject({ live: mode === "after", ownerId: pid });
+				expect(await h.onHandOf(to)).toBe(mode === "after" ? 0 : null);
+				expect(await h.onHandOf(source)).toBe(7);
+				if (mode === "after") {
+					await expect(
+						h.store.upsert(
+							{ productId: productId(`rival-${pid}`), sku: to },
+							idempotencyKey("take destination"),
+						),
+					).rejects.toBeInstanceOf(SkuConflictError);
+				}
+				await expect(rename(h.store)).resolves.toBe(to);
+				await expect(rename(h.store)).resolves.toBe(to);
+				expect(await claimOf(source)).toMatchObject({ live: false });
+				expect(await claimOf(to)).toMatchObject({ live: true, ownerId: pid });
+				expect(await h.onHandOf(source)).toBe(0);
+				expect(await h.onHandOf(to)).toBe(7);
+			}
+		},
+	);
+
+	test.each(["inventory", "catalog"] as const)(
+		"a failed writer preserves the allocation while its peer is parked at the %s write",
+		async (seam) => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const pid = productId("peer");
+			const wm = await seedStocked(h, pid, "peer-source", 5);
+			const target = sku("peer-target");
+			const update = onId(pid, isUpdateWrite);
+			const fault = failCall(h.products, update, { mode: "instead" });
+			const a = parkCall(fault.collection, update);
+			const b =
+				seam === "inventory"
+					? parkCall(h.inventoryDocs, onId(target, isClaimWrite))
+					: parkCall(h.products, update);
+			const rename = (storageForStore: typeof bound.storage, key: string) =>
+				makeProductCommerceHarness(bound.storage, { storageForStore }).store.updateCommerceFields(
+					{ productId: pid, sku: target },
+					idempotencyKey(key),
+					wm,
+				);
+			const loses = expect(
+				rename(withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, a.collection), "a"),
+			).rejects.toBeInstanceOf(InjectedCrashError);
+			try {
+				await a.arrived;
+				const name = seam === "inventory" ? INVENTORY_COLLECTION : PRODUCT_COMMERCE_COLLECTION;
+				const wins = expect(
+					rename(withCollection(bound.storage, name, b.collection), "b"),
+				).resolves.toMatchObject({ ok: true });
+				try {
+					await b.arrived;
+					a.release();
+					await loses;
+					expect(await claimOf(target)).toMatchObject({ live: true, ownerId: pid });
+					expect(await h.onHandOf(target)).toBe(0);
+				} finally {
+					b.release();
+					await wins;
+				}
+			} finally {
+				a.release();
+			}
+			expect(await h.onHandOf(target)).toBe(5);
+		},
+	);
+
+	test("product CAS contention exhausts its budget and releases the unused allocation", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("contended");
+		const wm = await seedStocked(h, pid, "contention-source", 4);
+		const to = sku("contention-target");
+		const key = idempotencyKey("contention rename");
+		const products = delegatingCollection(h.products, {
+			async compareAndSet() {
+				return { applied: false };
+			},
+		});
+		const writer = makeProductCommerceHarness(bound.storage, {
+			maxCasAttempts: 2,
+			storageForStore: withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, products),
+		}).store;
+		const input = { productId: pid, sku: to };
+		await expect(writer.updateCommerceFields(input, key, wm)).rejects.toMatchObject({
+			code: "STORAGE_CONTENTION",
+			attempts: 2,
+		});
+		expect(await claimOf(to)).toMatchObject({ live: false });
+		expect(await h.onHandOf(to)).toBeNull();
+		await expect(h.store.updateCommerceFields(input, key, wm)).resolves.toMatchObject({ ok: true });
+		expect(await h.onHandOf(to)).toBe(4);
+	});
+
+	test("a variant upsert can replay a committed resurrection after a lost answer", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("resurrected");
+		const variantKey = "size";
+		const to = sku("resurrected-sku");
+		const input = { productId: pid, variantKey };
+		const variant = await h.store.upsertVariant(input, idempotencyKey("declare"));
+		await expect(
+			h.store.updateVariantFields(
+				{ ...input, sku: to },
+				idempotencyKey("assign"),
+				variant.updatedAt.toISOString(),
+			),
+		).resolves.toMatchObject({ ok: true });
+		await h.seedStock(to, 4);
+		await h.store.deactivateVariant(
+			pid,
+			variantKey,
+			idempotencyKey("drop"),
+			"2026-07-11T00:00:00.000Z",
+		);
+		expect(await claimOf(to)).toMatchObject({ live: false });
+		const fault = failCall(h.products, onId(pid, isUpdateWrite), { mode: "after" });
+		const writer = makeProductCommerceHarness(bound.storage, {
+			storageForStore: withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, fault.collection),
+		}).store;
+		const resurrect = { ...input, contentUpdatedAt: "2026-07-12T00:00:00.000Z" };
+		const key = idempotencyKey("resurrect");
+		await expect(writer.upsertVariant(resurrect, key)).rejects.toBeInstanceOf(InjectedCrashError);
+		expect(await claimOf(to)).toMatchObject({ live: true, ownerId: pid, variantKey });
+		await expect(h.store.upsertVariant(resurrect, key)).resolves.toMatchObject({
+			sku: to,
+			orphanedAt: null,
+		});
+		expect(await h.onHandOf(to)).toBe(4);
+	});
+
+	test("a lost allocation answer is cleaned up and a concurrent seed is preserved", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("allocation");
+		const wm = await seedStocked(h, pid, "allocation-source", 8);
+		const target = sku("allocation-target");
+		const create = onId(target, isClaimWrite);
+		const fault = failCall(h.inventoryDocs, create, { mode: "after" });
+		const rename = (collection: typeof h.inventoryDocs, key: string) =>
+			makeProductCommerceHarness(bound.storage, {
+				storageForStore: withCollection(bound.storage, INVENTORY_COLLECTION, collection),
+			}).store.updateCommerceFields({ productId: pid, sku: target }, idempotencyKey(key), wm);
+		await expect(rename(fault.collection, "lost allocation")).rejects.toBeInstanceOf(
+			InjectedCrashError,
+		);
+		expect(await h.onHandOf(target)).toBeNull();
+		expect(await claimOf(target)).toMatchObject({ live: false });
+
+		const parked = parkCall(h.inventoryDocs, create);
+		const loses = expect(rename(parked.collection, "racing seed")).rejects.toMatchObject({
+			name: "SkuStockConflictError",
+		});
+		try {
+			await parked.arrived;
+			const stock = new EmdashInventoryStore({
+				storage: bound.storage,
+				clock: h.clock,
+				idGen: uuidIdGen,
+			});
+			await stock.seedOnHand(target, 0);
+		} finally {
+			parked.release();
+			await loses;
+		}
+		expect(await claimOf(target)).toMatchObject({ live: false });
+		expect(await h.onHandOf(target)).toBe(0);
+		expect(await h.onHandOf("allocation-source")).toBe(8);
+	});
 
 	test("crash after the product write, before any stock moves: the recorded carry completes the move exactly once", async () => {
 		const raw = bound.collection<InventoryDoc>(INVENTORY_COLLECTION);

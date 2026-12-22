@@ -51,17 +51,18 @@
  * apply on their own documents' revisions, and the residual goes with the
  * mechanism.
  */
-import { SkuHeldStockError, SkuStockConflictError, type Clock } from "@urumi.ai/otta-domain";
+import { SkuHeldStockError, type Clock } from "@urumi.ai/otta-domain";
 import { CAS_RETRY, casDone, withCasRetry, type CasRetryOptions } from "./cas-retry.js";
 import {
 	hasAppliedTransfer,
 	liveHoldCount,
 	newInventoryDoc,
 	normalizeInventoryDoc,
+	onHandAfterIncrease,
 	pushAppliedTransfer,
 	type InventoryDoc,
 } from "./inventory-documents.js";
-import type { StorageCollection } from "./storage-access.js";
+import type { StorageCollection, Versioned } from "./storage-access.js";
 
 /** Which end of a carry a ledger entry records. Mirrors the SQL adapter's wording. */
 export type SkuRenameDirection = "rename_out" | "rename_in";
@@ -131,6 +132,11 @@ export interface SkuStockTransferOptions {
 	retry?: CasRetryOptions;
 }
 
+type TransferPlan = {
+	qty: number;
+	target?: Versioned<InventoryDoc> | null;
+};
+
 export class SkuStockTransfer {
 	readonly #inventory: StorageCollection<InventoryDoc>;
 	readonly #ledger: StorageCollection<SkuRenameLedgerDoc>;
@@ -147,55 +153,27 @@ export class SkuStockTransfer {
 	/**
 	 * PHASE 1 — decide, without moving anything.
 	 *
-	 * Runs the two refusals in the port's order and claims the target, so that by the
-	 * time the caller commits its product write the carry can no longer be refused
-	 * for either reason it could have been refused for:
+	 * A live hold on the source throws before the target occupancy check. Returns
+	 * true when the target exists under this allocation and false for a stock conflict.
 	 *
-	 *  0. REFUSE while a live hold names the source (`SkuHeldStockError`). A read:
-	 *     atomicity for this one comes from the re-check inside {@link move}.
-	 *  1. CLAIM the target, create-if-absent. The claim IS the occupancy test, and
-	 *     holding it is what guarantees nobody can occupy the target between this
-	 *     phase and the move.
-	 *
-	 * A refusal writes nothing the caller can observe: the hold refusal fires before
-	 * the claim, and a lost claim is a write that never happened.
-	 *
-	 * **Three outcomes, because a lost claim has two different meanings.**
-	 *
-	 * - `"created"` — the target had no document and this call made one. The caller
-	 *   owns withdrawing it again if it never commits.
-	 * - `"adopted"` — a document is there and it is legitimately this owner's to use:
-	 *   either `targetIsOurs` (the caller already held the sku's claim before this
-	 *   call — an earlier attempt of this same rename, `seedOnHand`'s always-attempt
-	 *   document, or a peer attempt that has already finished), or the document was
-	 *   NOT there when the sku's claim was won and therefore cannot be somebody
-	 *   else's units.
-	 * - `"contended"` — the document appeared AFTER this owner won the sku's claim and
-	 *   the caller did not previously hold that claim. Two writers can produce that:
-	 *   a second call renaming the SAME product onto the SAME sku (legitimate — it
-	 *   must not be refused a conflict the operator never created), and `seedOnHand`
-	 *   slipping in between (a genuine occupancy the port refuses). The two are
-	 *   indistinguishable from the documents alone, so the caller RETRIES briefly and
-	 *   refuses if the situation does not resolve; see the store's
-	 *   `#prepareSku`.
-	 *
-	 * `occupiedAtClaim` is the fact that separates the ordinary refusal from the
-	 * contended one: the target already had a document when this owner won the sku's
-	 * claim, so those units belong to nobody living and "occupied is occupied"
-	 * applies at once.
+	 * The allocation id distinguishes a peer or retry of this claim from a seed
+	 * that won the create-if-absent race. Older claims used only `createsTarget`.
 	 */
 	async prepare(
 		fromSku: string,
 		toSku: string,
-		options: { targetIsOurs: boolean; occupiedAtClaim: boolean },
-	): Promise<"created" | "adopted" | "contended"> {
+		claim: { createsTarget?: boolean; allocationId?: string },
+	): Promise<boolean> {
 		await this.#refuseOnLiveHolds(fromSku);
-		if (options.occupiedAtClaim && !options.targetIsOurs) {
-			throw new SkuStockConflictError(fromSku, toSku);
-		}
-		const claimed = await this.#inventory.compareAndSet(toSku, null, newInventoryDoc(toSku, 0));
-		if (claimed.applied) return "created";
-		return options.targetIsOurs ? "adopted" : "contended";
+		if (claim.createsTarget !== true) return false;
+		const { allocationId } = claim;
+		const written = await this.#inventory.compareAndSet(toSku, null, {
+			...newInventoryDoc(toSku, 0),
+			...(allocationId === undefined ? {} : { renameAllocationId: allocationId }),
+		});
+		if (written.applied) return true;
+		const target = await this.#inventory.get(toSku);
+		return target !== null && target.renameAllocationId === allocationId;
 	}
 
 	/**
@@ -213,7 +191,8 @@ export class SkuStockTransfer {
 	 * One `compareAndSet` on the source sets `onHand → 0` and stamps
 	 * `transferOut: { token, toSku, qty }`; the target then adds `qty` iff its
 	 * `appliedTransfers` ring lacks the token; then the source clears the stamp. Each
-	 * step is a no-op once it has happened.
+	 * step is a no-op once it has happened. Returns false when the target lacks
+	 * room, retaining the source stamp until there is space for the whole carry.
 	 *
 	 * Throws `SkuHeldStockError` if a hold arrived between {@link prepare} and here.
 	 * The product write is already committed at that point, so the caller must NOT
@@ -221,20 +200,25 @@ export class SkuStockTransfer {
 	 * sweeper finish the move once the hold resolves. Stock is conserved throughout —
 	 * the units are still on the source.
 	 */
-	async move(fromSku: string, toSku: string, token: string, commandKey: string): Promise<void> {
-		if (fromSku === toSku) return;
-		const qty = await this.#stampSource(fromSku, toSku, token);
-		if (qty === 0) return;
-		const resultOnHand = await this.#applyToTarget(toSku, token, qty);
+	async move(fromSku: string, toSku: string, token: string, commandKey: string): Promise<boolean> {
+		if (fromSku === toSku) return true;
+		const plan = await this.#stampSource(fromSku, toSku, token);
+		if (plan === "done") return true;
+		if (plan === "blocked") return false;
+		const { qty, target } = plan;
+		const resultOnHand = await this.#applyToTarget(toSku, token, qty, target);
+		if (resultOnHand === null) return false;
 		await this.#clearSource(fromSku, token);
 		await this.#record(commandKey, token, fromSku, toSku, qty, resultOnHand);
+		return true;
 	}
 
 	/**
 	 * Finish whatever carry `inventory/{sku}` has stamped, if any — the replayer and
 	 * the sweeper's single entry point.
 	 *
-	 * Returns true when a stamp was found and completed. Idempotent: the target
+	 * Returns true when a stamp was found and completed. A target without room
+	 * leaves the stamp in place for a later pass. Idempotent: the target
 	 * add is guarded by its own `appliedTransfers` ring and the clear is guarded by
 	 * the token, so running this twice (or racing two runs) moves the units once.
 	 *
@@ -248,7 +232,8 @@ export class SkuStockTransfer {
 		const current = await this.#inventory.get(sku);
 		const stamped = current === null ? undefined : current.transferOut;
 		if (stamped === undefined) return false;
-		await this.#applyToTarget(stamped.toSku, stamped.token, stamped.qty);
+		const onHand = await this.#applyToTarget(stamped.toSku, stamped.token, stamped.qty);
+		if (onHand === null) return false;
 		await this.#clearSource(sku, stamped.token);
 		return true;
 	}
@@ -264,52 +249,68 @@ export class SkuStockTransfer {
 	/**
 	 * The one atomic write of the carry: `onHand → 0` plus the intent, guarded on
 	 * the source document's revision, with the live-hold refusal read from the same
-	 * document. Returns the quantity in flight (`0` when there is nothing to move).
+	 * document. Returns the quantity in flight or the reason no stamp is needed.
 	 *
 	 * A stamp already carrying THIS token is this same carry, retried or replayed:
 	 * its quantity is returned and nothing is written. A stamp carrying ANOTHER
 	 * token is an earlier carry that never finished — it is completed first, because
 	 * two intents cannot share one document, and then this attempt is re-run.
 	 */
-	#stampSource(fromSku: string, toSku: string, token: string): Promise<number> {
-		return withCasRetry(
+	#stampSource(
+		fromSku: string,
+		toSku: string,
+		token: string,
+	): Promise<TransferPlan | "done" | "blocked"> {
+		return withCasRetry<TransferPlan | "done" | "blocked">(
 			"skuTransferOut",
 			async () => {
 				const current = await this.#inventory.getVersioned(fromSku);
 				// No document ⇒ nothing to carry. The target keeps the empty document the
 				// claim just created, which is the row an always-attempt `seedOnHand`
 				// would have created a moment later anyway.
-				if (current === null) return casDone(0);
+				if (current === null) return casDone("done");
 				const doc = normalizeInventoryDoc(current.value);
 
 				const stamped = doc.transferOut;
-				if (stamped?.token === token) return casDone(stamped.qty);
+				if (stamped?.token === token) return casDone({ qty: stamped.qty });
 				if (stamped !== undefined) {
-					await this.completePending(fromSku);
-					return CAS_RETRY;
+					return (await this.completePending(fromSku)) ? CAS_RETRY : casDone("blocked");
 				}
 
 				const live = liveHoldCount(doc);
+				if (doc.onHand === 0 && live === 0) return casDone("done");
+				// The target's receipt also covers a retry after the source stamp was
+				// cleared. Pin the source first so a concurrent clear defeats our CAS.
+				// Reuse this target revision for the first attempt to credit it.
+				const target = await this.#inventory.getVersioned(toSku);
+				if (hasAppliedTransfer(target?.value.appliedTransfers, token)) return casDone("done");
 				if (live > 0) throw new SkuHeldStockError(fromSku, live);
-				if (doc.onHand === 0) return casDone(0);
 
 				const written = await this.#inventory.compareAndSet(fromSku, current.revision, {
 					...doc,
 					onHand: 0,
 					transferOut: { token, toSku, qty: doc.onHand },
 				});
-				return written.applied ? casDone(doc.onHand) : CAS_RETRY;
+				return written.applied ? casDone({ qty: doc.onHand, target }) : CAS_RETRY;
 			},
 			this.#retry,
 		);
 	}
 
-	/** Add the carried units to the target, exactly once. Returns its new count. */
-	#applyToTarget(toSku: string, token: string, qty: number): Promise<number> {
-		return withCasRetry(
+	/** Credit the target once. A full target leaves the whole carry in flight. */
+	#applyToTarget(
+		toSku: string,
+		token: string,
+		qty: number,
+		snapshot?: Versioned<InventoryDoc> | null,
+	): Promise<number | null> {
+		return withCasRetry<number | null>(
 			"skuTransferIn",
-			async () => {
-				const current = await this.#inventory.getVersioned(toSku);
+			async (attempt) => {
+				const current =
+					attempt === 1 && snapshot !== undefined
+						? snapshot
+						: await this.#inventory.getVersioned(toSku);
 				// The target is claimed before any stamp exists, so an absent document here
 				// can only mean it was removed out from under the carry. Create it holding
 				// the units rather than dropping them on the floor.
@@ -322,7 +323,8 @@ export class SkuStockTransfer {
 				}
 				const doc = normalizeInventoryDoc(current.value);
 				if (hasAppliedTransfer(doc.appliedTransfers, token)) return casDone(doc.onHand);
-				const onHand = doc.onHand + qty;
+				const onHand = onHandAfterIncrease(doc, qty);
+				if (onHand === null) return casDone(null);
 				const written = await this.#inventory.compareAndSet(toSku, current.revision, {
 					...doc,
 					onHand,
@@ -361,28 +363,32 @@ export class SkuStockTransfer {
 	 * nothing — so "a stock document is never deleted" is intact: what is withdrawn
 	 * is a claim, not a stock row. Anything else (units, holds, a ring, a stamp)
 	 * means somebody else has taken the document over, and it is left alone.
-	 * Best-effort: a failure here costs an empty document, never a wrong answer.
+	 * An unarchived settlement is also evidence that the SKU held stock.
+	 * The owner keeps the claim if this write fails so a later attempt can retry.
 	 */
-	async withdrawPristineClaim(toSku: string): Promise<void> {
-		try {
-			const current = await this.#inventory.getVersioned(toSku);
-			if (current === null) return;
-			const doc = normalizeInventoryDoc(current.value);
-			if (doc.onHand !== 0) return;
-			if (Object.keys(doc.holds).length > 0) return;
-			if (Object.keys(doc.pendingSettlements ?? {}).length > 0) return;
-			if (doc.appliedTransfers !== undefined || doc.appliedMovements !== undefined) return;
-			if (doc.transferOut !== undefined) return;
-			await this.#inventory.compareAndDelete(toSku, current.revision);
-		} catch {
-			// Deliberately swallowed, on BOTH paths that reach here. For a refused carry,
-			// the refusal the caller is about to see is the answer that matters and an empty
-			// inventory document is not a wrong one. For a claim TAKEOVER, the withdrawal is
-			// the residue-clearing half: losing it leaves the document exactly as it was, so
-			// the takeover still stands and the next attempt at that sku withdraws it then.
-			// Neither case may fail the operation it is attached to, and neither loses stock:
-			// this only ever removes a document holding nothing.
-		}
+	async withdrawPristineClaim(toSku: string, allocationId?: string): Promise<void> {
+		await withCasRetry<void>(
+			"withdrawSkuTarget",
+			async () => {
+				const current = await this.#inventory.getVersioned(toSku);
+				if (current === null) return casDone(undefined);
+				const doc = normalizeInventoryDoc(current.value);
+				if (
+					doc.renameAllocationId !== allocationId ||
+					doc.onHand !== 0 ||
+					Object.keys(doc.holds).length > 0 ||
+					Object.keys(doc.pendingSettlements ?? {}).length > 0 ||
+					doc.appliedTransfers !== undefined ||
+					doc.appliedMovements !== undefined ||
+					doc.transferOut !== undefined
+				) {
+					return casDone(undefined);
+				}
+				const removed = await this.#inventory.compareAndDelete(toSku, current.revision);
+				return removed.applied ? casDone(undefined) : CAS_RETRY;
+			},
+			this.#retry,
+		);
 	}
 
 	/**
