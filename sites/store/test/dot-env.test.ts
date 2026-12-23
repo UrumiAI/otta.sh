@@ -45,6 +45,14 @@ describe("parseDotEnv matches wrangler's dotenv (.dev.vars)", () => {
 		expect(parseDotEnv("A=abc#frag\nB=  x  ")).toEqual({ A: "abc", B: "x" });
 	});
 
+	test("a display name holding `#` must be quoted (docs/release-notes/0.3.0.md)", () => {
+		const KEY = "OTTA_EMAIL_FROM_NAME";
+		expect(parseDotEnv(`${KEY}=Shop #1`)).toEqual({ [KEY]: "Shop" });
+		expect(parseDotEnv(`${KEY}=Shop#1`)).toEqual({ [KEY]: "Shop" });
+		expect(parseDotEnv(`${KEY}="Shop #1"`)).toEqual({ [KEY]: "Shop #1" });
+		expect(parseDotEnv(`${KEY}='Shop #1'`)).toEqual({ [KEY]: "Shop #1" });
+	});
+
 	test("a leading `export ` is read, not skipped", () => {
 		expect(parseDotEnv("export OTTA_SETUP_TOKEN=abc\n  export  B=2")).toEqual({
 			OTTA_SETUP_TOKEN: "abc",
