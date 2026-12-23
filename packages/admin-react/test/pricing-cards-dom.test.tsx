@@ -336,7 +336,8 @@ test("seed-bound pricing editor validates and canonicalizes generated minor-unit
 						);
 					});
 					const node = <Editor value={{ price: 1 }} />;
-					trial = await mount(node);
+					trial = await mount(<></>);
+					await trial.rerender(node);
 					for (let i = 0; i < 4; i++) await trial.rerender(node);
 					const { container } = trial;
 					const price = input(container, "Price");
