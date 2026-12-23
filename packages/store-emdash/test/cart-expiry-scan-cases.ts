@@ -82,7 +82,10 @@ function peerOf(h: CartHarness, storage: StorageAccess): CartHarness {
 	return peer;
 }
 
-export function cartExpiryScanCases(bound: { readonly storage: StorageAccess }): void {
+export function cartExpiryScanCases(bound: {
+	readonly storage: StorageAccess;
+	readonly db: Parameters<typeof import("emdash/db").runMigrations>[0];
+}): void {
 	const carts = () => collectionOf<CartDoc>(bound.storage, CARTS_COLLECTION);
 	const inventory = () => collectionOf<InventoryDoc>(bound.storage, INVENTORY_COLLECTION);
 	const index = () =>
@@ -344,6 +347,109 @@ export function cartExpiryScanCases(bound: { readonly storage: StorageAccess }):
 			const scan: { position?: CartExpiryPosition } = { position: { cartId: last.id } };
 			expect(await tick(h, scan, { limit: 1, pageSize: 3 })).toMatchObject({ holds: [id], won: 1 });
 			expect(scan.position?.cartId).toBe(last.id);
+		});
+
+		it("recovers a displaced saved slot and seeks past its deleted page boundary", async () => {
+			const h = makeCartHarness(bound.storage);
+			for (let n = 0; n < 8; n++) await heldAdd(h, `SLOT-${n}`);
+			await bound.db
+				.updateTable("_plugin_storage")
+				.set({ created_at: h.clock.now().toISOString() })
+				.where("collection", "=", CARTS_COLLECTION)
+				.execute();
+			h.advance(PAST_TTL_MS);
+			const now = h.clock.now().toISOString();
+			const rows = await carts().query({ where: { holdExpiresAt: { lte: now } }, limit: 8 });
+			const older = rows.items.slice(0, 5);
+			for (const { id, data } of older) await carts().put(id, { ...data, holdExpiresAt: null });
+			const page = await carts().query({ where: { holdExpiresAt: { lte: now } }, limit: 2 });
+			const [saved, boundary] = page.items;
+			const later = rows.items[7]!;
+			expect(page.hasMore).toBe(true);
+			expect(page.cursor).toBeTypeOf("string");
+			await carts().delete(boundary!.id);
+			for (const { id, data } of older) await carts().put(id, data);
+			const savedId = (await keys().get(Object.keys(saved!.data.mutations)[0]!))!.reservationId;
+			const laterId = (await keys().get(Object.keys(later.data.mutations)[0]!))!.reservationId;
+			const forward = await carts().query({
+				where: { holdExpiresAt: { lte: now } },
+				cursor: page.cursor,
+				limit: 2,
+			});
+			expect(forward.items.map(({ id }) => id)).toEqual([later.id]);
+
+			// An existing suffix can be wider than this tick's newly requested pages.
+			const scan = {
+				position: {
+					cartId: saved!.id,
+					suffix: { ids: [saved!.id, boundary!.id], next: page.cursor },
+				} as CartExpiryPosition,
+			};
+			for (const expected of [savedId, laterId]) {
+				const result = await tick(h, scan, { limit: 2, pageSize: 1 });
+				expect(result.holds).toEqual([expected]);
+			}
+			expect(scan.position).toBeUndefined();
+			expect((await tick(h, scan, { pageSize: 1 })).won).toBe(1);
+		});
+
+		it.each(["input", "outgoing"] as const)(
+			"restarts a bounded scan after the host rejects an %s cursor",
+			async (path) => {
+				const h = makeCartHarness(bound.storage);
+				const live = await heldAdd(h, "INVALID-CURSOR");
+				const missing = "missing-saved-cart";
+				h.advance(PAST_TTL_MS);
+				const scan: { position?: CartExpiryPosition } = {
+					position:
+						path === "input"
+							? {
+									page: "invalid opaque cursor",
+									cartId: missing,
+									suffix: { ids: [missing], terminal: true },
+								}
+							: {
+									cartId: missing,
+									suffix: { ids: [missing], next: "invalid opaque cursor" },
+									direct: true,
+								},
+				};
+				const result = await tick(h, scan);
+				expect(result).toMatchObject({ won: 1, error: { name: "CartExpiryCursorError" } });
+				expect(await stockOf(live.stock)).toEqual(RETURNED);
+			},
+		);
+
+		it("an unreadable saved cart rotates independently of its eligible sibling", async () => {
+			const h = makeCartHarness(bound.storage);
+			const unreadable = await heldAdd(h, "UNREADABLE");
+			const live = await heldAdd(h, "LATER");
+			h.advance(PAST_TTL_MS);
+			const real = carts();
+			const fault = delegatingCollection(real, {
+				async get(id) {
+					if (id === unreadable.cartId) throw new Error("storage unavailable");
+					return real.get(id);
+				},
+			});
+			const scan: { position?: CartExpiryPosition } = {
+				position: {
+					cartId: unreadable.cartId,
+					direct: true,
+					suffix: { ids: [unreadable.cartId, live.cartId], terminal: true },
+				},
+			};
+			const result = await tick(h, scan, {
+				storage: withCollection(bound.storage, CARTS_COLLECTION, fault),
+			});
+			expect(result).toMatchObject({
+				won: 0,
+				error: { message: "could not read a saved cart expiry slot" },
+			});
+			expect(scan.position).toMatchObject({ cartId: live.cartId, direct: true });
+			expect(await tick(h, scan)).toMatchObject({ won: 1 });
+			expect(await stockOf(live.stock)).toEqual(RETURNED);
+			expect(await stockOf(unreadable.stock)).toEqual(HELD);
 		});
 
 		it("reads the page from its start when the saved cart is no longer due", async () => {

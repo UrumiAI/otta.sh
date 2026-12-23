@@ -55,6 +55,7 @@ import {
 	systemClock,
 	uuidIdGen,
 	type CartDoc,
+	type CartExpiryPosition,
 	type InventoryDoc,
 	type OrderDoc,
 	type ProductCommerceDoc,
@@ -96,7 +97,13 @@ import {
 	DEFAULT_BACKGROUND_WORK,
 	MIN_BACKGROUND_WORK,
 } from "../src/cron/background-work-setting.js";
-import { CRITICAL_LEGS, minimumQueryBudget } from "../src/cron/sweeps.js";
+import {
+	CRITICAL_LEGS,
+	INDEX_LAYOUT,
+	minimumQueryBudget,
+	STARVING_TICKS,
+} from "../src/cron/sweeps.js";
+import { LegBudget, SweepQueryCeilingError } from "../src/cron/tick-budget.js";
 import plugin from "../src/plugin.js";
 import type { PluginContext } from "../src/types.js";
 import { fakeCms, memoryKv, seededRandom } from "./cron-sweep-fixtures.js";
@@ -703,6 +710,431 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		};
 	}
 
+	const stateKey = "cron:sweep:cursor:state";
+
+	async function displacedFixture(config: {
+		queries?: number;
+		aged?: boolean;
+		waiting?: number;
+		secondCandidate?: boolean;
+		refused?: boolean;
+		ceiling?: "due" | "flip" | "second-pass";
+		throwFromA?: boolean;
+		slowSettings?: boolean;
+	}) {
+		const db = await makeSqliteStorage(commerceStorageLayout());
+		const now = new Date("2026-09-01T12:00:00Z");
+		const clock = new FixedClock(new Date(now.getTime() - HOUR_MS));
+		const inventory = new EmdashInventoryStore({ storage: db.storage, idGen: uuidIdGen, clock });
+		const carts = new EmdashCartStore({
+			storage: db.storage,
+			inventory,
+			idGen: new CountingIdGen("fair-cart"),
+			clock,
+		});
+		const docs = collectionOf<CartDoc>(db.storage, CARTS_COLLECTION);
+		const aliases = new Map<string, string>();
+		const keys = new Map<string, string>();
+		const addCart = async (alias: string) => {
+			const id = await carts.create(currency("USD"));
+			await db.db
+				.updateTable("_plugin_storage")
+				.set({ created_at: new Date(clock.now().getTime() + aliases.size * 1000).toISOString() })
+				.where("collection", "=", CARTS_COLLECTION)
+				.where("id", "=", id)
+				.execute();
+			aliases.set(id, alias);
+			return id;
+		};
+		const hold = async (cartId: string, key: string, line = false) => {
+			const sku = toSku(key);
+			await inventory.seedOnHand(sku, 1);
+			await carts.claimMutation({ cartId, key: idempotencyKey(key), kind: "add" });
+			const res = await inventory.reserve(sku, 1, idempotencyKey(key));
+			if (!res.ok) throw new Error(res.reason);
+			keys.set(res.reservationId, key);
+			if (line)
+				await carts.upsertLine({
+					cartId,
+					sku,
+					productId: null,
+					qty: 1,
+					reservationId: res.reservationId,
+					key: idempotencyKey(key),
+					expiresAt: clock.now().toISOString(),
+				});
+		};
+		const older = [];
+		for (let n = 0; n < (config.waiting === undefined ? 1 : 2); n++) {
+			const id = await addCart(`older-${n}`);
+			await hold(id, `older-${n}`, true);
+			const doc = (await docs.get(id))!;
+			older.push({ id, doc });
+			await docs.put(id, { ...doc, holdExpiresAt: null });
+		}
+		const w = config.waiting === undefined ? undefined : await addCart("waiting");
+		if (w !== undefined) {
+			for (let n = 0; n < (config.waiting ?? 0); n++) {
+				await carts.claimMutation({
+					cartId: w,
+					key: idempotencyKey(`wait-${String(n).padStart(2, "0")}`),
+					kind: "add",
+				});
+			}
+		}
+		const a = await addCart("A");
+		const b = await addCart("B");
+		await hold(a, "A1", w !== undefined);
+		if (config.secondCandidate === true) {
+			await hold(a, "A2");
+			if (config.queries === undefined) {
+				// Two pending claims use one probe each. Both fit before Free's attempt
+				// loop and neither needs a new expiry token.
+				const doc = (await docs.get(a))!;
+				const mutations = { ...doc.mutations };
+				for (const key of ["A1", "A2"]) {
+					mutations[key] = { ...mutations[key]!, expiring: { at: now.toISOString(), token: key } };
+				}
+				await docs.put(a, { ...doc, mutations });
+			}
+		}
+		await hold(b, "B1");
+		const tail = await addCart("tail");
+		await hold(tail, "tail");
+		const source = await docs.query({
+			where: { holdExpiresAt: { lte: now.toISOString() } },
+			limit: w === undefined ? 2 : 3,
+		});
+		expect(source.items.map(({ id }) => aliases.get(id))).toEqual(
+			w === undefined ? ["A", "B"] : ["waiting", "A", "B"],
+		);
+		expect(source.cursor).toBeTypeOf("string");
+		for (const { id, doc } of older) await docs.put(id, doc);
+
+		const kv = optionsKv(db.db);
+		const trace: string[] = [];
+		let ms = 0;
+		let settingsReads = 0;
+		kv.before = (method, key) => {
+			trace.push(`kv.${method} ${key}`);
+		};
+		if (config.queries !== undefined) await kv.set(BACKGROUND_WORK_KEY, config.queries);
+		const ids = source.items.map(({ id }) => id);
+		const initial: CartExpiryPosition = {
+			cartId: ids[0],
+			suffix: { ids, next: source.cursor },
+		};
+		const seed = async (position: CartExpiryPosition) => {
+			await kv.set(
+				stateKey,
+				JSON.stringify({
+					savedAt: now.toISOString(),
+					cartExpiryPosition: position,
+					indexLayout: INDEX_LAYOUT,
+					lastRun: Object.fromEntries(MAINTENANCE_LEGS.map((leg) => [leg, now.toISOString()])),
+					waits: config.aged === true ? { "expire-holds": STARVING_TICKS } : {},
+				}),
+			);
+		};
+		await seed(initial);
+		const wrapped: StorageAccess = {};
+		for (const [name, collection] of Object.entries(db.storage)) {
+			wrapped[name] = new Proxy(collection, {
+				get(target, property, receiver) {
+					const method: unknown = Reflect.get(target, property, receiver);
+					if (typeof method !== "function") return method;
+					return async (...args: unknown[]) => {
+						const label =
+							typeof args[0] === "string"
+								? (aliases.get(args[0]) ?? keys.get(args[0]) ?? args[0])
+								: "";
+						trace.push(`${name}.${String(property)}${label ? ` ${label}` : ""}`);
+						if (name === "settings" && ++settingsReads === 1 && config.slowSettings === true)
+							ms += 4400;
+						if (name === CARTS_COLLECTION && property === "query" && config.ceiling === "due") {
+							throw new SweepQueryCeilingError(29, "expire-holds");
+						}
+						if (name === CART_MUTATION_INDEX_COLLECTION && property === "get") {
+							if (config.refused === true && label === "A1") return null;
+							if (config.throwFromA === true && label === "A1")
+								throw new Error("cart lookup unavailable");
+							if (
+								(config.ceiling === "flip" && label === "A2") ||
+								(config.ceiling === "second-pass" && label === "tail")
+							) {
+								throw new SweepQueryCeilingError(95, "expire-holds");
+							}
+						}
+						return await (method as (...args: unknown[]) => Promise<unknown>).apply(target, args);
+					};
+				},
+			});
+		}
+		let n = 0;
+		const run = async () => {
+			trace.length = 0;
+			ms = 0;
+			const summary = await runCommerceSweeps({ ...context(wrapped), kv }, SWEEP_TASK_NAME, {
+				now: new Date(now.getTime() + n++ * MINUTE_MS),
+				emailSender: recordingSender([]),
+				tickClock: () => ms,
+			});
+			expect(summary.budget.queriesUsed).toBe(trace.length);
+			const end = JSON.parse((await kv.get<string>(stateKey)) ?? "{}") as {
+				cartExpiryPosition?: CartExpiryPosition;
+			};
+			const position = end.cartExpiryPosition;
+			report("displaced expiry", trace.slice(0, -1), {
+				budget: summary.budget,
+				direct: position?.direct,
+				cart: aliases.get(position?.cartId ?? ""),
+				entry: position?.claim ?? position?.line,
+				expiry: summary.legs.find((leg) => leg.leg === "expire-holds"),
+				ms,
+			});
+			return {
+				position,
+				trace: trace.slice(0, -1),
+				expiry: summary.legs.find((leg) => leg.leg === "expire-holds")!,
+			};
+		};
+		return { db, docs, inventory, run, seed, initial, a, b };
+	}
+
+	test.each([
+		{ aged: false, refused: false, dueCall: 8 },
+		{ aged: true, refused: true, dueCall: 4 },
+	])(
+		"Free saves displaced B when A takes the last reserve ($dueCall-call prefix)",
+		async ({ aged, refused, dueCall }) => {
+			const h = await displacedFixture({ aged, refused });
+			try {
+				const first = await h.run();
+				expect(first.trace.indexOf("carts.query") + 1).toBe(dueCall);
+				expect(first.trace.slice(dueCall, dueCall + 4)).toEqual([
+					"settings.get store",
+					"reservation_keys.get A1",
+					"reservation_index.get A1",
+					"inventory.get A1",
+				]);
+				expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+					"cart_mutation_index.get A1",
+				]);
+				expect(first.trace).not.toContain("carts.get B");
+				expect(first.expiry).toMatchObject({ count: refused ? 0 : 1, incomplete: true });
+				expect(first.position).toMatchObject({
+					cartId: h.b,
+					direct: true,
+					suffix: { ids: [h.b], next: h.initial.suffix?.next },
+				});
+				const second = await h.run();
+				expect(second.trace).toContain("carts.get B");
+				expect(second.trace).not.toContain("carts.query");
+				expect(second.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+					"cart_mutation_index.get B1",
+				]);
+				expect(await h.inventory.getOnHand(toSku("B1"))).toBe(1);
+				expect(await h.inventory.getOnHand(toSku("A1"))).toBe(refused ? 0 : 1);
+			} finally {
+				await h.db.close();
+			}
+		},
+	);
+
+	test("a second Free candidate in A wins the position ahead of missing B", async () => {
+		const h = await displacedFixture({ secondCandidate: true, aged: true });
+		try {
+			const first = await h.run();
+			expect(first.trace).not.toContain("carts.get B");
+			expect(first.position).toMatchObject({ cartId: h.a, claim: "A2", suffix: h.initial.suffix });
+			expect(first.position?.after).toBeUndefined();
+			expect(first.trace).toContain("reservation_keys.get A2");
+			expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+				"cart_mutation_index.get A1",
+			]);
+			expect(first.expiry.count).toBe(0); // a replay finished a token already minted
+			expect(await h.inventory.getOnHand(toSku("A1"))).toBe(1);
+			expect(await h.inventory.getOnHand(toSku("A2"))).toBe(0);
+		} finally {
+			await h.db.close();
+		}
+	});
+
+	test.each([28, 27])(
+		"the 100-call share keeps 17 calls before a rescued cart with %i waiting adds",
+		async (waiting) => {
+			const h = await displacedFixture({ waiting, queries: 100, aged: true });
+			try {
+				const first = await h.run();
+				const reads = first.trace.filter((call) => call === "carts.get B");
+				const start = first.trace.indexOf("carts.query");
+				expect(
+					first.trace
+						.slice(start + 1, start + 4 + waiting)
+						.filter((call) => call.startsWith("reservation_keys.get wait-")),
+				).toHaveLength(waiting);
+				const a = first.trace.indexOf("cart_mutation_index.get A1");
+				expect(a).toBeGreaterThan(start);
+				if (waiting === 28) expect(first.trace.indexOf("carts.get B")).toBeGreaterThan(a);
+				else expect(first.trace.indexOf("carts.get B")).toBeLessThan(a);
+				expect(reads).toHaveLength(waiting === 28 ? 1 : 2);
+				expect(first.expiry.count).toBeGreaterThanOrEqual(1);
+			} finally {
+				await h.db.close();
+			}
+		},
+	);
+
+	test("a learned gate that clamps the rescue hint cannot spend the reserved call", async () => {
+		const h = await displacedFixture({ waiting: 28, queries: 100, aged: true });
+		const gate = LegBudget.prototype.gate;
+		const clamped = vi.spyOn(LegBudget.prototype, "gate").mockImplementation(function (
+			this: LegBudget,
+			minMs?: number,
+			minCalls?: number,
+		) {
+			const start = gate.call(this, minMs, minCalls);
+			return (hint) => start(hint === 18 ? Math.min(hint, this.remainingQueries()) : hint);
+		});
+		try {
+			const first = await h.run();
+			expect(first.trace.indexOf("carts.get B")).toBeGreaterThan(
+				first.trace.indexOf("cart_mutation_index.get A1"),
+			);
+			expect(first.expiry.count).toBe(3);
+		} finally {
+			clamped.mockRestore();
+			await h.db.close();
+		}
+	});
+
+	test("an ordinary throw retains the first untried entry on the same source page", async () => {
+		const h = await displacedFixture({
+			throwFromA: true,
+			secondCandidate: true,
+			queries: 100,
+			aged: true,
+		});
+		try {
+			const first = await h.run();
+			expect(first.expiry).toMatchObject({ ok: false, count: 0, error: "cart lookup unavailable" });
+			expect(first.position).toMatchObject({ cartId: h.a, claim: "A2" });
+			expect(first.position?.after).toBeUndefined();
+			expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+				"cart_mutation_index.get A1",
+			]);
+		} finally {
+			await h.db.close();
+		}
+	});
+
+	test("a ceiling refusal in pass two reports progress from both passes", async () => {
+		const h = await displacedFixture({
+			waiting: 28,
+			queries: 100,
+			aged: true,
+			ceiling: "second-pass",
+		});
+		try {
+			const first = await h.run();
+			expect(first.expiry).toMatchObject({ ok: true, count: 2, incomplete: true });
+			expect(first.position).toMatchObject({ claim: "tail" });
+			expect(first.position?.after).toBeUndefined();
+			expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+				"cart_mutation_index.get A1",
+				"cart_mutation_index.get B1",
+				"cart_mutation_index.get tail",
+			]);
+		} finally {
+			await h.db.close();
+		}
+	});
+
+	test.each(["duplicate", "oversized", "legacy"] as const)(
+		"a %s suffix safely uses the legacy entry",
+		async (kind) => {
+			const h = await displacedFixture({});
+			try {
+				const extra: Pick<CartExpiryPosition, "suffix" | "direct"> =
+					kind === "duplicate"
+						? { suffix: { ids: [h.a, h.a], terminal: true }, direct: true }
+						: kind === "oversized"
+							? {
+									suffix: {
+										ids: [h.a, ...Array.from({ length: 20 }, (_, n) => `${n}${"界".repeat(400)}`)],
+										terminal: true,
+									},
+									direct: true,
+								}
+							: {};
+				await h.seed({ cartId: h.a, claim: "A1", ...extra });
+				const first = await h.run();
+				expect(first.trace).not.toContain("carts.get A");
+				expect(first.trace).toContain("cart_mutation_index.get A1");
+				expect(first.expiry).toMatchObject({ ok: true, count: 1 });
+			} finally {
+				await h.db.close();
+			}
+		},
+	);
+
+	test("a ceiling refusal at the cart due hook retains the saved position", async () => {
+		const h = await displacedFixture({ ceiling: "due", aged: true });
+		try {
+			const first = await h.run();
+			expect(first.expiry).toMatchObject({ count: 0, queries: 1, incomplete: true });
+			expect(first.position).toEqual(h.initial);
+			expect(first.trace.filter((call) => call === "carts.query")).toHaveLength(1);
+			expect(first.trace.some((call) => call.startsWith("cart_mutation_index.get"))).toBe(false);
+		} finally {
+			await h.db.close();
+		}
+	});
+
+	test("a cart flip interrupted by the ceiling keeps its position and earlier successes", async () => {
+		const h = await displacedFixture({
+			ceiling: "flip",
+			secondCandidate: true,
+			queries: 100,
+			aged: true,
+		});
+		try {
+			const first = await h.run();
+			expect(first.expiry).toMatchObject({ count: 1, incomplete: true });
+			expect(first.position).toMatchObject({ cartId: h.a, claim: "A2" });
+			expect(first.position?.after).toBeUndefined();
+			expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+				"cart_mutation_index.get A1",
+				"cart_mutation_index.get A2",
+			]);
+		} finally {
+			await h.db.close();
+		}
+	});
+
+	test("zero-candidate pass one can retry a direct slot in the default 100-call pass two", async () => {
+		const h = await displacedFixture({ queries: 100, aged: true, slowSettings: true });
+		try {
+			for (const { id, data } of (await h.docs.query({ limit: 100 })).items) {
+				if (id === h.a) await h.docs.delete(id);
+				else await h.docs.put(id, { ...data, holdExpiresAt: null });
+			}
+			const first = await h.run();
+			expect(first.expiry).toMatchObject({ count: 0, incomplete: true });
+			expect(first.trace.filter((call) => call.startsWith("carts."))).toEqual([
+				"carts.query",
+				"carts.get A",
+			]);
+			expect(first.position).toMatchObject({
+				cartId: h.b,
+				direct: true,
+				suffix: { ids: [h.b], next: h.initial.suffix?.next },
+			});
+		} finally {
+			await h.db.close();
+		}
+	});
+
 	test.each([4, 15])(
 		"a cart with %i expired holds drains across ticks",
 		async (size) => {
@@ -912,7 +1344,7 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 				const summary = await h.tickSummary(ctx);
 				trace.push({
 					queries: summary.budget.queriesUsed,
-					expiry: outcome(summary, "expire-holds").count,
+					expiry: summary.legs.find((leg) => leg.leg === "expire-holds")!.count,
 					maintenance: [
 						outcome(summary, "product-orphans").count,
 						outcome(summary, "product-reconcile").count,

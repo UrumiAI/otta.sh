@@ -519,20 +519,22 @@ contributes its `claimedAt`, which is always in the past. A cart can therefore b
 listed and yield nothing, which costs a read and changes no answer. `listExpired`
 pages, because the host clamps `limit` at 100.
 
-**The cron's listing is a bounded walk that resumes.** It asks before each page
-and each entry whether the tick can afford it, and saves where it stopped (page,
-cart, line or claim) in the sweep's existing KV state. The next tick continues
-there, and the walk wraps to the first page after the last. It reuses the page the
-due check read. Every page is the same size, however little of the batch is left:
-a leg can list twice in one tick, and a shorter second page could miss the saved
-cart. If that cart has left the page (it is no longer due, or older carts became
-due ahead of it), the walk reads that page again from its start. A hold reached
-too late in a tick to expire is where the next tick starts. An entry whose lookup
-or expiry fails is stepped past and seen again on the next lap, so it cannot keep
-the ones behind it waiting. The place is trusted for five minutes after the state
-was last saved: if saves fail for longer than that, the walk starts from the first
-page, because a place nothing can move would hide every hold before it. Unbounded
-callers always start at the first page.
+**The cron's listing is a bounded walk that resumes.** The existing cadence state
+holds a cart and entry, the unvisited IDs from its source page and that page's
+outgoing host cursor or end marker. A listing can reuse its own due check's page.
+Both passes use the tick's page size. If recently due carts displaced a saved ID,
+the listing can point-read that cart once, within the time and call gates and with
+room for a hold already collected. If the lookup has to wait, the next eligible
+listing can start with that cart lookup. An absent or ineligible cart leaves its
+saved successors reachable. The scan continues from the original outgoing boundary
+after the saved slots, then wraps at the end. Newly due work behind the position
+gets its turn on wrap.
+
+The first untried hold keeps its turn when a batch stops or throws. If the tick's
+query ceiling interrupts a flip, that hold keeps its place for guarded replay.
+An ordinary failed lookup or flip is retried on a later lap. A saved position is
+trusted for five minutes after the cadence state was last saved. Unbounded callers
+start at the first page.
 
 **An add waiting for its debit is never taken for dead.** The reservation index is
 written before the stock debit, so a claim with no reserve key or no index has taken

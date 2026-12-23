@@ -1771,7 +1771,11 @@ ticks. Five deferrals in a row of the same leg log a warning.
 retry of it may still take that stock. `expire-holds` looks at such adds again and again: it reads
 them, writes nothing to their carts, and saves in the cadence state where it stopped, so the next
 tick carries on from there and the holds behind them get their turn. A cart with an add like that is
-never pruned.
+never pruned. The saved position includes the remaining cart IDs from one page.
+If older carts becoming due push a saved cart off that page, a budgeted point read
+can continue from its saved entry. Work behind the current position gets its
+turn when the scan wraps. Free can attempt one hold per admitted tick, so
+sustained arrivals can lengthen the wait.
 
 **The sweep's bookmarks.** Each scan's place, the daily counts and the cadence stamps are kept
 between ticks in the plugin's `ctx.kv` (EmDash's `options` table), one key each, under

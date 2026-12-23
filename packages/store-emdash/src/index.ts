@@ -76,6 +76,7 @@ export {
 	UNMETERED_COLLECTION,
 } from "./well-formed-storage.js";
 export {
+	CartExpiryCursorError,
 	EmdashCartStore,
 	type CartExpiryPosition,
 	type EmdashCartStoreOptions,

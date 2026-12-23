@@ -157,6 +157,29 @@ export interface CartExpiryPosition {
 	readonly line?: string;
 	readonly claim?: string;
 	readonly after?: true;
+	/** Unvisited IDs from the source page, with its original outgoing boundary. */
+	readonly suffix?: {
+		readonly ids: readonly string[];
+		readonly next?: string;
+		readonly terminal?: true;
+	};
+	readonly direct?: true;
+}
+
+/** A host continuation that cannot be used. Do not include opaque host tokens. */
+export class CartExpiryCursorError extends Error {
+	override readonly name = "CartExpiryCursorError";
+}
+
+interface CartExpiryScan {
+	position?: CartExpiryPosition;
+	pageSize?: number;
+	afterCandidate?: Map<string, CartExpiryPosition>;
+	incomplete?: true;
+	clearedCursor?: true;
+	error?: unknown;
+	isRefusal?: (err: unknown) => boolean;
+	canReadMore?: (candidates: number) => boolean;
 }
 
 type CartExpiryEntry = Pick<CartExpiryPosition, "line" | "claim" | "after">;
@@ -606,64 +629,161 @@ export class EmdashCartStore implements CartStore {
 
 	// -- expiry ----------------------------------------------------------------
 
+	/** The due hook and the walker use the same host query and continuation checks. */
+	async readExpiryPage(now: string, limit: number, cursor?: string): Promise<QueryResult<CartDoc>> {
+		try {
+			const result = await this.#carts.query({
+				where: { holdExpiresAt: { lte: now } },
+				limit,
+				cursor,
+			});
+			if (
+				result.hasMore
+					? typeof result.cursor !== "string" ||
+						result.cursor.length === 0 ||
+						result.cursor.length > 4096 ||
+						result.cursor === cursor ||
+						result.items.length === 0
+					: result.cursor !== undefined
+			) {
+				throw new CartExpiryCursorError("inconsistent cart expiry page continuation");
+			}
+			return result;
+		} catch (err) {
+			if (err instanceof Error && err.name === "InvalidCursorError") {
+				throw new CartExpiryCursorError("host rejected the cart expiry cursor");
+			}
+			throw err;
+		}
+	}
+
 	async listExpired(
 		now: string,
 		cutoff: string,
 		options: ExpiryListOptions = {},
 		firstPage?: QueryResult<CartDoc>,
-		scan?: {
-			position?: CartExpiryPosition;
-			/** Carts to a page. A position names a cart ON a page, so keep it across listings. */
-			pageSize?: number;
-			afterCandidate?: Map<string, CartExpiryPosition>;
-			error?: unknown;
-		},
+		scan?: CartExpiryScan,
 	): Promise<ExpiredHold[]> {
-		// Both expiry arms share the indexed deadline. Recheck each arm on the
-		// fetched cart, including checked-out carts that can still own raced adds.
 		assertSweepLimit(options.limit);
 		const limit = options.limit ?? Infinity;
 		const found = new Set<string>();
-		const start = scan?.position;
+		let start = scan?.position;
 		let cursor = start?.page;
-		if (scan !== undefined) delete scan.position;
-		for (let page = 0; page < MAX_EXPIRY_PAGES; page++) {
-			if (page > 0 && options.shouldContinue?.(1, found.size) === false) {
-				if (scan !== undefined) scan.position = { page: cursor };
-				break;
+		let rescued = false;
+		let restarted = scan?.clearedCursor === true;
+		const readInputs = new Set<string>();
+		const canRead = () =>
+			scan?.canReadMore !== undefined
+				? scan.canReadMore(found.size)
+				: options.shouldContinue?.(1, found.size) !== false;
+		const setPosition = (position: CartExpiryPosition | undefined) => {
+			if (scan !== undefined) scan.position = position;
+		};
+		const incomplete = () => {
+			if (scan !== undefined) scan.incomplete = true;
+		};
+
+		walk: for (let page = 0; page < MAX_EXPIRY_PAGES; page++) {
+			setPosition(start ?? (cursor === undefined ? undefined : { page: cursor }));
+			let result: QueryResult<CartDoc> | undefined;
+			if (start?.direct !== true) {
+				if (page > 0 && !canRead()) {
+					incomplete();
+					break;
+				}
+				try {
+					if (cursor !== undefined) readInputs.add(cursor);
+					result =
+						(page === 0 ? firstPage : undefined) ??
+						(await this.readExpiryPage(
+							now,
+							Math.min(EXPIRY_PAGE_SIZE, scan?.pageSize ?? limit),
+							cursor,
+						));
+					if (result.cursor !== undefined && readInputs.has(result.cursor)) {
+						throw new CartExpiryCursorError("repeated cart expiry page continuation");
+					}
+				} catch (err) {
+					if (scan === undefined || !(err instanceof CartExpiryCursorError)) throw err;
+					scan.error = err;
+					for (const [id, position] of scan.afterCandidate ?? []) {
+						if (position.page === cursor || position.suffix?.next === cursor) {
+							scan.afterCandidate?.delete(id);
+						}
+					}
+					setPosition(undefined);
+					if (restarted || found.size > 0) {
+						incomplete();
+						break;
+					}
+					restarted = true;
+					readInputs.clear();
+					start = undefined;
+					cursor = undefined;
+					continue;
+				}
 			}
-			const result =
-				(page === 0 ? firstPage : undefined) ??
-				(await this.#carts.query({
-					where: { holdExpiresAt: { lte: now } },
-					limit: Math.min(EXPIRY_PAGE_SIZE, scan?.pageSize ?? limit),
-					cursor,
-				}));
-			// A cart can leave the due set between ticks. If the bookmarked cart is
-			// gone from this page, re-read the page from its start.
-			const offset = page === 0 ? result.items.findIndex(({ id }) => id === start?.cartId) : 0;
-			for (const { id, data } of result.items.slice(Math.max(0, offset))) {
+
+			const rows = result?.items ?? [];
+			const offset = rows.findIndex(({ id }) => id === start?.cartId);
+			const suffix = start?.suffix ?? {
+				ids: rows.slice(Math.max(0, offset)).map(({ id }) => id),
+				next: result?.cursor,
+				terminal: result?.hasMore === true ? undefined : (true as const),
+			};
+			const byId = new Map(rows.map(({ id, data }) => [id, data]));
+			for (const [i, id] of suffix.ids.entries()) {
+				const resumeEntry =
+					id === start?.cartId
+						? { line: start.line, claim: start.claim, after: start.after }
+						: undefined;
+				let direct = start?.direct === true && i === 0;
+				const slot = {
+					page: cursor,
+					cartId: id,
+					suffix: { ...suffix, ids: suffix.ids.slice(i) },
+				};
+				const at = (entry?: CartExpiryEntry): CartExpiryPosition => ({
+					...slot,
+					...entry,
+					direct: direct ? true : undefined,
+				});
+				let data = byId.get(id);
+				if (data === undefined) {
+					const firstRead = direct;
+					direct = true;
+					setPosition(at(resumeEntry));
+					if (rescued || (!firstRead && !canRead())) {
+						incomplete();
+						break walk;
+					}
+					rescued = true;
+					try {
+						data = (await this.#carts.get(id)) ?? undefined;
+					} catch (err) {
+						if (scan?.isRefusal?.(err) === true) throw err;
+						if (scan !== undefined)
+							scan.error = new Error("could not read a saved cart expiry slot");
+						continue;
+					}
+				}
+				if (data === undefined) continue;
+				setPosition(at(resumeEntry));
+				const doc = normalizeCartDoc(data);
+				if (doc.holdExpiresAt === null || doc.holdExpiresAt > now) continue;
 				const dead: DeadCandidates = { reservations: new Set(), claims: new Set() };
 				const progress: CartExpiryProgress | undefined =
 					scan === undefined
 						? undefined
 						: {
-								entry:
-									page === 0 && id === start?.cartId
-										? { line: start.line, claim: start.claim, after: start.after }
-										: undefined,
+								entry: resumeEntry,
 								candidate: (reservationId, entry) =>
-									scan.afterCandidate?.set(reservationId, {
-										page: cursor,
-										cartId: id,
-										...entry,
-										after: true,
-									}),
+									scan.afterCandidate?.set(reservationId, at({ ...entry, after: true })),
 							};
 				let scanned: boolean;
 				try {
 					scanned = await this.#collectExpired(
-						normalizeCartDoc(data),
+						doc,
 						now,
 						cutoff,
 						found,
@@ -677,26 +797,38 @@ export class EmdashCartStore implements CartStore {
 					}
 				} catch (err) {
 					if (scan === undefined) throw err;
-					// Retry this entry on the next rotation. Even a persistent error in
-					// one lookup must leave later entries reachable.
-					scan.position = { page: cursor, cartId: id, ...progress?.entry, after: true };
+					const entry = progress?.entry;
+					if (scan.isRefusal?.(err) === true) {
+						setPosition(at(entry));
+						throw err;
+					}
+					// An actual lookup failure rotates past this entry for the current lap.
+					setPosition(
+						at(
+							entry === undefined
+								? undefined
+								: {
+										...entry,
+										after: entry.line !== undefined || entry.claim !== undefined ? true : undefined,
+									},
+						),
+					);
 					if (found.size === 0) throw err;
 					scan.error = err;
-					return [...found].map((reservationId) => ({ reservationId }));
+					incomplete();
+					break walk;
 				}
-
 				if (!scanned) {
-					if (scan !== undefined) {
-						scan.position = { page: cursor, cartId: id, ...progress?.entry };
-					}
-					return [...found].map((reservationId) => ({ reservationId }));
+					setPosition(at(progress?.entry));
+					incomplete();
+					break walk;
 				}
 			}
-			if (!result.hasMore || result.cursor === undefined) break;
-			cursor = result.cursor;
-			if (page + 1 === MAX_EXPIRY_PAGES && scan !== undefined) {
-				scan.position = { page: cursor };
-			}
+			start = undefined;
+			cursor = suffix.next;
+			setPosition(cursor === undefined ? undefined : { page: cursor });
+			if (cursor === undefined) break;
+			if (page + 1 === MAX_EXPIRY_PAGES) incomplete();
 		}
 		return [...found].map((reservationId) => ({ reservationId }));
 	}
@@ -908,7 +1040,10 @@ export class EmdashCartStore implements CartStore {
 			if (!canReturn()) return false;
 			found.add(id);
 			progress?.candidate(id, { line: key });
-			if (found.size >= limit) return false;
+			if (found.size >= limit) {
+				if (progress?.entry !== undefined) progress.entry = { ...progress.entry, after: true };
+				return false;
+			}
 		}
 		const startClaim = start?.claim;
 		const claims = Object.keys(doc.mutations);
@@ -959,7 +1094,10 @@ export class EmdashCartStore implements CartStore {
 			if (!canReturn()) return false;
 			found.add(id);
 			progress?.candidate(id, { claim: key });
-			if (found.size >= limit) return false;
+			if (found.size >= limit) {
+				if (progress?.entry !== undefined) progress.entry = { ...progress.entry, after: true };
+				return false;
+			}
 		}
 		return true;
 	}
