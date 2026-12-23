@@ -169,28 +169,71 @@ PY
 
 #### 2. Find the cart or order behind each one
 
-**First, look for leads.** Put the reservations in this query, each in single quotes with commas between.
-It only reads, but it reads every cart and order once for each reservation, so ask about a few at a time
-in a large store.
+**Query 1 checks the hold and looks for leads.** For a cutover attempt, run this lookup with the
+store closed for every reservation in the current `held.txt`. In both lookups, put each reservation in single quotes,
+with commas between them. Ask about a few at a time in a large store. The queries only read, but they
+scan carts or orders for each reservation.
 
 ```bash
 npx wrangler d1 execute <your-database-name> --remote --command \
-  "WITH held AS (SELECT id, json_extract(data, '$.idempotencyKey') AS request, json_extract(data, '$.sku') AS sku FROM _plugin_storage WHERE plugin_id = 'otta' AND collection = 'reservation_index' AND id IN ('<reservation>', '<reservation>')) SELECT held.id AS reservation, found.collection, found.id, json_extract(found.data, '$.state') AS state, (SELECT json_extract(hold.value, '$.orderId') FROM _plugin_storage AS stock, json_each(stock.data, '$.holds') AS hold WHERE stock.plugin_id = 'otta' AND stock.collection = 'inventory' AND stock.id = held.sku AND json_extract(hold.value, '$.reservationId') = held.id) AS hold_order FROM held LEFT JOIN _plugin_storage AS found ON found.plugin_id = 'otta' AND ((found.collection IN ('orders', 'carts') AND instr(found.data, held.id) > 0) OR (found.collection = 'carts' AND EXISTS (SELECT 1 FROM json_each(found.data, '$.mutations') AS step WHERE step.key = held.request AND json_extract(step.value, '$.completed') = 0 AND json_extract(step.value, '$.abandoned') IS NULL))) ORDER BY held.id"
+  "WITH held AS (
+    SELECT id AS reservation, json_extract(data, '$.sku') AS sku,
+      json_extract(data, '$.idempotencyKey') AS request_key,
+      json_extract(data, '$.terminalState') AS terminal_state
+    FROM _plugin_storage
+    WHERE plugin_id = 'otta' AND collection = 'reservation_index'
+      AND id IN ('<reservation>', '<reservation>')
+  ), matched_holds AS (
+    SELECT held.reservation, count(*) AS hold_count,
+      CASE WHEN count(*) = 1 THEN max(hold.key) END AS hold_request_key,
+      CASE WHEN count(*) = 1 THEN max(json_extract(hold.value, '$.qty')) END AS held_quantity,
+      CASE WHEN count(*) = 1 THEN max(json_extract(hold.value, '$.orderId')) END AS hold_order
+    FROM held
+    JOIN _plugin_storage AS stock ON stock.plugin_id = 'otta' AND stock.collection = 'inventory'
+      AND stock.id = held.sku
+    JOIN json_each(stock.data, '$.holds') AS hold
+      ON json_extract(hold.value, '$.reservationId') = held.reservation
+    GROUP BY held.reservation
+  )
+  SELECT held.reservation, held.sku, held.request_key, held.terminal_state,
+    coalesce(matched_holds.hold_count, 0) AS hold_count,
+    matched_holds.hold_request_key, matched_holds.held_quantity, matched_holds.hold_order,
+    found.collection, found.id, json_extract(found.data, '$.state') AS state
+  FROM held LEFT JOIN matched_holds ON matched_holds.reservation = held.reservation
+  LEFT JOIN _plugin_storage AS found ON found.plugin_id = 'otta'
+    AND ((found.collection IN ('orders', 'carts') AND instr(found.data, held.reservation) > 0)
+      OR (found.collection = 'carts' AND EXISTS (
+        SELECT 1 FROM json_each(found.data, '$.mutations') AS step
+        WHERE step.key = held.request_key AND json_extract(step.value, '$.completed') = 0
+          AND json_extract(step.value, '$.abandoned') IS NULL)))
+  ORDER BY held.reservation"
 ```
 
-Every reservation you asked about must come back, with an empty `collection` when no cart or order
-mentions it. `hold_order` is the order that the hold itself names. **A match is only a place to look.** The
-query finds the text anywhere in a cart or order, so it never shows who owns the units.
+Before using either decision table, match every requested reservation to its line in `held.txt`.
+Check the reservation, full `sku`, full `request_key` and `held_quantity` against the list.
+Require `hold_count` of 1 and `hold_request_key` equal to the full request key on that line.
+For `terminal_hold_residue`, `terminal_state` must equal the listed state. For the other held
+codes, it must be null. Check `terminal_state` here, since `state` describes the cart or order.
 
-| Code and state | What the query finds | What it means |
+A reservation can have several lead rows for one hold. The reservation, index and hold fields must
+agree across all those rows. Account for every lead. With no lead, expect one row with null
+`collection`. Stop on an error, a missing or unexpected reservation, a missing quantity, a
+missing or duplicate hold, any mismatch with the list, or evidence you cannot resolve.
+
+`hold_order` is the order that the hold itself names. **A match is only a place to look.** The query
+finds the reservation text anywhere in a cart or order, or an unfinished cart mutation with its
+request key.
+
+| Code and state after matching Query 1 to the list | What the query finds | What it means |
 | --- | --- | --- |
-| `terminal_hold_residue`, `committed` | Anything, or nothing | Not known yet. Run the next query. |
-| Any other | An order, or a `hold_order` | Not explained. The order may own these units. |
-| Any other | A cart | Not explained. The cart may own these units, and the match does not show that expiry will return them. |
-| Any other | Nothing, and no `hold_order` | **Perhaps stranded.** Check it against the shelf. |
+| `terminal_hold_residue`, `committed` | Anything, or nothing | Run Query 2 to prove who owns the units. |
+| Any other | An order, or a `hold_order` | Unexplained. The order may own these units. |
+| Any other | A cart | Unexplained. The cart may own these units, and the match does not show that expiry will return them. |
+| Any other | Null `collection` and null `hold_order` | **Perhaps stranded.** Check it against the shelf and get the stock owner's acceptance. |
 
-**Then check every `committed` line.** This query also only reads. It looks for the one order item that owns
-the reservation:
+**Query 2 proves Sold for committed residues.** Use exactly the IDs on lines in the current
+`held.txt` with both code `terminal_hold_residue` and state `committed`. If there are none, skip
+this lookup. It looks for the one order item that owns each committed reservation.
 
 ```bash
 npx wrangler d1 execute <your-database-name> --remote --command \
@@ -216,9 +259,9 @@ npx wrangler d1 execute <your-database-name> --remote --command \
       ON json_extract(item.value, '$.reservationId') = named.reservation
   )
   SELECT held.reservation, held.sku, held.qty, items.id AS order_id,
-    json_extract(items.data, '$.state') AS state,
+    json_extract(items.data, '$.state') AS state, held.settled AS terminal_state,
     CASE
-      WHEN held.settled IS NOT 'committed' THEN 'not proven: not committed'
+      WHEN held.settled IS NOT 'committed' THEN 'not applicable: not committed'
       WHEN held.qty IS NULL THEN 'not proven: hold not found'
       WHEN (SELECT count(*) FROM named WHERE named.reservation = held.reservation) <> 1 THEN 'not proven: no order, or several'
       WHEN (SELECT count(*) FROM items AS every WHERE every.reservation = held.reservation) <> 1 THEN 'not proven: no item, or several'
@@ -236,15 +279,26 @@ npx wrangler d1 execute <your-database-name> --remote --command \
   ORDER BY held.reservation"
 ```
 
+Require exactly one result per requested reservation. If you pasted a mixed batch, set a surplus
+row aside only if it is the sole result for a noncommitted reservation on the current list, its
+result is `not applicable: not committed`, and its reservation, `terminal_state`, full SKU and
+quantity agree with that line and its reconciled Query 1 evidence. Compare SQL NULL with an absent
+state in the list. Use Query 1 and the shelf procedure for that line. This extra result says only
+that the ID is outside Query 2's scope.
+
 | `result` | What it means |
 | --- | --- |
-| `sold`, with the SKU and quantity on its line in `held.txt` | **Sold.** The count is right: only a leftover note says "held". These units are not missing, so never count them as stranded. |
-| `not proven`, for any reason | Not explained. It is not stranded either, even if no order was found. |
-| An error, or no row for that reservation | Not explained. |
+| `sold` for a requested committed residue, with the reservation, terminal state, full SKU and quantity on its reconciled line in `held.txt` | **Sold.** The hold is a leftover record of units already sold. Deduct these units from the held quantity in the shelf calculation. |
+| `not applicable: not committed` for a requested committed residue | Unexplained. Stop. |
+| `not proven`, for any reason | Unexplained. Stop even if no order was found. |
 
-`sold` means that one order, and no other, has this reservation, on one physical item with the full SKU and
-quantity. The hold names that order too, the order was paid, and no cancellation or refund is on it. Even a
-partial refund needs a person to look: ask for help.
+Stop on an error, a missing requested row, multiple results for any reservation, any unexpected ID
+or result (including `sold` for a noncommitted line), a missing quantity, or any mismatch with the
+reconciled list.
+
+`sold` means that one order, and no other, has this reservation, on one physical item with the full
+SKU and quantity. The hold names that order and the order is in a paid state, with no cancellation
+and no refunds except voided ones. Even a partial refund needs a person to look: ask for help.
 
 For units that may be stranded, compare the SKU with the shelf. This reads the store's numbers, also
 while the store is closed:
@@ -262,17 +316,20 @@ Write down what you found beside each line, and keep it with `held.txt`.
 
 #### 3. Decide on a new attempt
 
-If any reservation is not explained, stay on the version you have. Ask for help with the codes and
-counts, or try again later: its cart or order may have finished by then.
+If a reservation is unexplained, stop and ask for help with the codes and counts, or try again
+later. An order or cart may have changed in the meantime. Before reopening, follow
+[Stop before the switch](../../UPGRADING.md#stop-before-the-switch).
 
-Otherwise close the store again and make a complete new attempt: new folder, new copies, new report,
-new list. If the list has any lines, go on only if **all** of these hold:
+For a retry, close the store and make a complete new attempt: new folder, new copies, new report
+and complete new list. Follow the [report decision](#decide). If the new list has any lines, go on
+only if **all** of these hold:
 
-1. You ran both queries again for the **new** list, with the store closed. An order or a cart can have
-   taken a reservation since.
-2. Every line is sold, or perhaps stranded with a shelf count that agrees with this attempt's numbers. Your
-   earlier notes help only with a line that is the same in both lists, from the reservation to the
-   request key. This shows the lines that are not:
+1. With the store closed, you ran Query 1 again for **every reservation in the new list** and
+   reconciled every result with that list. You ran Query 2 only for its `terminal_hold_residue`
+   lines with state `committed`, and skipped it if there were none.
+2. Every line is Sold or perhaps stranded, with fresh shelf counts that agree with this attempt's
+   numbers for SKUs with perhaps stranded units. Earlier notes help only if all six fields on the
+   line match, and you still run the fresh checks. This shows which lines changed:
 
    ```bash
    diff ../otta-check/attempt-1/held.txt ../otta-check/attempt-2/held.txt
@@ -282,7 +339,11 @@ new list. If the list has any lines, go on only if **all** of these hold:
 3. Whoever answers for the stock accepts that the stranded units stay off sale after the switch, for
    as long as there is no repair.
 
-If one line fails, or you are not sure, stop again.
+If one line fails or you are unsure, stop again. Reopen the old version only if
+[Stop before the switch](../../UPGRADING.md#stop-before-the-switch) allows it. Check deployments
+and previews to establish that the new version never ran on the database, and check the report for
+codes that only the new version writes. A clean report, an error or uncertain history cannot
+authorize reopening.
 
 **Never add the units back by hand.** If the original request is ever sent again, it can return them
 too, and the store would then sell units it does not have.
@@ -352,10 +413,14 @@ order, cart and customer since. Keep the store closed while you decide.
   interrupted work, holds stranded the way older releases strand them, and damaged records.
 - [Copy tests](../../packages/store-emdash/test/inventory-snapshot.test.ts): paging, writes during
   the copy, failed queries and a search table, with a stand-in for Wrangler.
-- The commands on this page for held units and for a second attempt have no automated test. They were
-  run by hand on local D1 databases with both Wrangler versions, on holds that the release before this
-  one had left behind. The two queries that look for owners were also run there on made-up records, such as
-  a reservation that appears only in a title.
+- [Guide query tests](../../packages/store-emdash/test/inventory-cutover-guide.test.ts) run the
+  three Wrangler lookups from this page on synthetic SQLite records. They cover mixed batches,
+  drift between the list and the live index, missing or duplicate evidence, false owner leads,
+  refunds and the held quantity used for the shelf check. The queries were also checked against
+  synthetic local D1 records.
+- Earlier rehearsals with holds left by the previous release used Wrangler 4.110.0 for the first
+  attempt and after-switch steps, and 4.131.1 for the full sequence. A separate check matched both
+  earlier owner queries against SQLite on both Wrangler versions.
 - [Rename tests](../../packages/store-emdash/test/interrupted-rename-recovery-cases.ts): a rename
   stopped after every storage call, and its recovery stopped after every call too. See also the
   [carry](../../packages/store-emdash/test/sku-rename-ledger.dialects.test.ts) and
@@ -363,6 +428,7 @@ order, cart and customer since. Keep the store closed while you decide.
 
 ```bash
 env -u PG_CONNECTION_STRING pnpm exec vitest run --project store-emdash \
+  packages/store-emdash/test/inventory-cutover-guide.test.ts \
   packages/store-emdash/test/inventory-cutover-report.test.ts \
   packages/store-emdash/test/inventory-snapshot.test.ts
 ```
