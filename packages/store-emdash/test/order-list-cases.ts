@@ -113,6 +113,9 @@ function seed(
 	});
 }
 
+/** A heal's `mayContinue` that allows this many pointers. */
+const allow = (pointers: number) => () => pointers-- > 0;
+
 /**
  * Register the document-model list cases against a bound `StorageAccess`.
  *
@@ -375,7 +378,11 @@ export function orderListCases(storage: () => StorageAccess): void {
 		if (doc === null) throw new Error("the order document must exist");
 
 		// The sweeper's call: no key, no replay — just the order document it already read.
-		expect(await h.store.healOrderSkuIndex(doc)).toEqual({ written: 1, conflicts: [] });
+		expect(await h.store.healOrderSkuIndex(doc)).toEqual({
+			written: 1,
+			conflicts: [],
+			resumeAt: null,
+		});
 		// The same write shape the checkout writes, and the untouched pointer untouched.
 		expect(await skuIndex().get(lost)).toEqual({
 			sku: "sku-sw",
@@ -387,7 +394,11 @@ export function orderListCases(storage: () => StorageAccess): void {
 		expect(page.orders.map((o) => o.id)).toEqual(["ord-sweep"]);
 
 		// Create-if-absent: a second heal finds both pointers present and writes nothing.
-		expect(await h.store.healOrderSkuIndex(doc)).toEqual({ written: 0, conflicts: [] });
+		expect(await h.store.healOrderSkuIndex(doc)).toEqual({
+			written: 0,
+			conflicts: [],
+			resumeAt: null,
+		});
 	});
 
 	test("healOrderSkuIndex never clobbers a pointer held by another order, and heals past it", async () => {
@@ -412,6 +423,7 @@ export function orderListCases(storage: () => StorageAccess): void {
 		expect(await h.store.healOrderSkuIndex(doc)).toEqual({
 			written: 1,
 			conflicts: [{ pointerId: held, foundOrderId: "ord-other" }],
+			resumeAt: null,
 		});
 		expect(await skuIndex().get(held)).toEqual(foreign);
 		expect(await skuIndex().get(gone)).toEqual({
@@ -419,6 +431,36 @@ export function orderListCases(storage: () => StorageAccess): void {
 			orderId: "ord-own",
 			createdAt: "2026-07-10T00:00:00.000Z",
 		});
+	});
+
+	test("healOrderSkuIndex heals an order in parts, each going on where the last stopped (#798)", async () => {
+		const h = makeOrderHarness(storage());
+		// Two lines of one sku: a place counts DISTINCT skus, not lines.
+		await lined(h.store, { id: "ord-part", skus: ["SKU-P1", "SKU-P1", "SKU-P2", "SKU-P3"] });
+		const ids = ["sku-p1", "sku-p2", "sku-p3"].map((sku) => orderSkuIndexId(sku, "ord-part"));
+		for (const id of ids) expect(await skuIndex().delete(id)).toBe(true);
+		const doc = await orders().get("ord-part");
+		if (doc === null) throw new Error("the order document must exist");
+		const present = async () =>
+			(await Promise.all(ids.map((id) => skuIndex().get(id)))).map((pointer) => pointer !== null);
+
+		expect(await h.store.healOrderSkuIndex(doc, { mayContinue: allow(0) })).toEqual({
+			written: 0,
+			conflicts: [],
+			resumeAt: 0,
+		});
+		expect(await h.store.healOrderSkuIndex(doc, { mayContinue: allow(2) })).toEqual({
+			written: 2,
+			conflicts: [],
+			resumeAt: 2,
+		});
+		expect(await present()).toEqual([true, true, false]);
+		expect(await h.store.healOrderSkuIndex(doc, { from: 2, mayContinue: allow(1) })).toEqual({
+			written: 1,
+			conflicts: [],
+			resumeAt: null,
+		});
+		expect(await present()).toEqual([true, true, true]);
 	});
 
 	test("the outbox locator finds an entry by id, and a settle on a drained entry is a no-op", async () => {

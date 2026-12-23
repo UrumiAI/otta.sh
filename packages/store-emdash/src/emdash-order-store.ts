@@ -388,6 +388,10 @@ export interface HoldAdoptionResult extends HoldCompletionResult {
 	releasedFor: OrderState | null;
 }
 
+/** The most storage calls healing one by-sku pointer makes: the create and, when it is
+ *  refused, the read-back of the incumbent. */
+export const SKU_POINTER_HEAL_CALLS = 2;
+
 /**
  * The outcome of {@link EmdashOrderStore.healOrderSkuIndex}: how many pointers this call
  * wrote, and every pointer it found held by a DIFFERENT order (left untouched).
@@ -397,6 +401,9 @@ export interface OrderSkuIndexHealResult {
 	written: number;
 	/** `order_sku_index` ids whose incumbent names another order (loud anomalies). */
 	conflicts: { pointerId: string; foundOrderId: string }[];
+	/** Where to go on (`from`) when the caller's allowance ran out part-way through the
+	 *  order's skus; null when every one was reached. */
+	resumeAt: number | null;
 }
 
 /** What one guarded flip reports back: whether it won, and the resulting document. */
@@ -1207,12 +1214,20 @@ export class EmdashOrderStore implements OrderStore {
 	 * caller decides what an anomaly costs (the sweeper flags the order for
 	 * reconciliation). It takes the document the caller already read rather than an id,
 	 * so a heal costs no extra order read.
+	 *
+	 * One pointer is at most {@link SKU_POINTER_HEAL_CALLS} calls, so a caller can size an
+	 * order before starting it. One it cannot afford whole it can heal in parts (#798):
+	 * `mayContinue` is asked before each pointer, and `resumeAt` is the `from` to go on
+	 * at. That position is stable, because an order's lines are frozen.
 	 */
 	async healOrderSkuIndex(
 		doc: Pick<OrderDoc, "orderId" | "createdAt" | "items">,
+		part: { readonly from?: number; readonly mayContinue?: () => boolean } = {},
 	): Promise<OrderSkuIndexHealResult> {
-		const result: OrderSkuIndexHealResult = { written: 0, conflicts: [] };
-		for (const sku of orderSkuKeys(doc)) {
+		const result: OrderSkuIndexHealResult = { written: 0, conflicts: [], resumeAt: null };
+		const from = part.from ?? 0;
+		for (const [i, sku] of orderSkuKeys(doc).slice(from).entries()) {
+			if (part.mayContinue?.() === false) return { ...result, resumeAt: from + i };
 			const pointer = await this.#writeSkuPointer(doc, sku);
 			if (pointer.applied) result.written++;
 			else if (pointer.foundOrderId !== null) {
