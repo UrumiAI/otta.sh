@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, test } from "vitest";
+import type { CartMutationRecord } from "../src/cart-documents.js";
 
 const GUIDE = readFileSync(
 	new URL("../../../docs/store-emdash/inventory-cutover.md", import.meta.url),
@@ -235,22 +236,79 @@ test("a similar full SKU, a different hold key and a different quantity are visi
 	]);
 });
 
+const incompleteAdd: CartMutationRecord = {
+	kind: "add",
+	lineId: null,
+	resultingQty: null,
+	completed: false,
+	claimedAt: "2026-12-01T12:00:00.000Z",
+};
+
+function putMutationCart(key: string, mutation: object, withReservationText = false) {
+	const payload = JSON.stringify({
+		state: "active",
+		lines: {},
+		mutations: { [key]: mutation },
+		note: withReservationText ? UNOWNED : undefined,
+	});
+	expect(key).not.toContain(UNOWNED);
+	if (withReservationText) {
+		expect(payload).toContain(UNOWNED);
+	} else {
+		expect(payload).not.toContain(UNOWNED);
+	}
+	put("carts", "mutation-cart", payload);
+}
+
+const mutationCart = { collection: "carts", id: "mutation-cart", state: "active" };
+
+test("finds an incomplete cart mutation with explicit abandoned false by its full request key", () => {
+	index(UNOWNED);
+	stock({ [request(UNOWNED)]: hold(UNOWNED) });
+	putMutationCart(request(UNOWNED), { ...incompleteAdd, abandoned: false });
+
+	expect(query(LEADS_SQL, UNOWNED)).toEqual([lead(UNOWNED, null, mutationCart)]);
+});
+
+test.each([
+	{ name: "missing flag", fields: {}, found: true },
+	{ name: "JSON null flag", fields: { abandoned: null }, found: true },
+	{ name: "boolean true", fields: { abandoned: true }, found: false },
+	// Valid JSON values outside the stored type conservatively surface possible leads.
+	{ name: "numeric one", fields: { abandoned: 1 }, found: true },
+	{ name: "string true", fields: { abandoned: "true" }, found: true },
+	{ name: "completed without flag", fields: { completed: true }, found: false },
+	{ name: "completed with false", fields: { completed: true, abandoned: false }, found: false },
+	{ name: "different full key", fields: { abandoned: false }, keySuffix: "x", found: false },
+	{
+		name: "boolean true with independent text",
+		fields: { abandoned: true },
+		text: true,
+		found: true,
+	},
+])("looks up a cart mutation with $name", ({ fields, keySuffix = "", text, found }) => {
+	index(UNOWNED);
+	stock({ [request(UNOWNED)]: hold(UNOWNED) });
+	putMutationCart(request(UNOWNED) + keySuffix, { ...incompleteAdd, ...fields }, text);
+
+	expect(query(LEADS_SQL, UNOWNED)).toEqual([lead(UNOWNED, null, found ? mutationCart : {})]);
+});
+
 test("multiple lead rows still describe one hold, including a cart with the full mutation key", () => {
 	index(UNOWNED);
 	stock({ [request(UNOWNED)]: hold(UNOWNED) });
 	put("carts", "first-cart", { state: "active", title: UNOWNED });
-	put("carts", "mutation-cart", {
-		mutations: { [request(UNOWNED)]: { completed: false } },
-	});
+	putMutationCart(request(UNOWNED), { ...incompleteAdd, abandoned: false });
 	put("orders", "possible-order", { title: UNOWNED });
-	expect(query(LEADS_SQL, UNOWNED)).toEqual(
+	const rows = query(LEADS_SQL, UNOWNED);
+	expect(rows).toEqual(
 		expect.arrayContaining([
 			lead(UNOWNED, null, { collection: "carts", id: "first-cart", state: "active" }),
-			lead(UNOWNED, null, { collection: "carts", id: "mutation-cart" }),
+			lead(UNOWNED, null, mutationCart),
 			lead(UNOWNED, null, { collection: "orders", id: "possible-order" }),
 		]),
 	);
-	expect(query(LEADS_SQL, UNOWNED)).toHaveLength(3);
+	expect(rows).toHaveLength(3);
 });
 
 test("two matching holds are ambiguous even without any lead rows", () => {

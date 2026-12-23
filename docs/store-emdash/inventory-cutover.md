@@ -115,7 +115,7 @@ not show the opposite, because the new version clears them as it finishes.
 | Code | What happened |
 | --- | --- |
 | `hold_without_deadline` | An add took stock and never reached its cart line. |
-| `hold_long_expired` | A cart hold is more than 24 hours past its deadline, so expiry is not finding it. |
+| `hold_long_expired` | The hold’s recorded deadline is more than 24 hours before the time used by the report. |
 | `pending_reserve_with_hold` | An add took stock and did not record its answer. |
 | `reserve_failure_with_hold` | An add was refused, but its stock was taken. |
 | `terminal_hold_residue` | A finished reservation still has its hold. `"state": "committed"` says the units were sold: check that below. Otherwise they were never given back. |
@@ -205,7 +205,7 @@ npx wrangler d1 execute <your-database-name> --remote --command \
       OR (found.collection = 'carts' AND EXISTS (
         SELECT 1 FROM json_each(found.data, '$.mutations') AS step
         WHERE step.key = held.request_key AND json_extract(step.value, '$.completed') = 0
-          AND json_extract(step.value, '$.abandoned') IS NULL)))
+          AND json_type(step.value, '$.abandoned') IS NOT 'true')))
   ORDER BY held.reservation"
 ```
 
