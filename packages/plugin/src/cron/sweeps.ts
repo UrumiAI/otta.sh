@@ -1881,7 +1881,7 @@ export async function runCommerceSweeps(
 					clearedCursor: clearedCartCursor,
 					canReadMore: (candidates) => {
 						const calls = 1 + (candidates > 0 ? unit : 0);
-						// Extra page and rescue reads must leave the full flip reserve,
+						// Fresh page and point reads must leave the full reserve once a flip is queued,
 						// even if the learned gate clamps its estimate to its starting room.
 						if (calls > Math.min(legBudget.remainingQueries(), budget.headroom())) {
 							legBudget.stopped = true;
@@ -1925,7 +1925,20 @@ export async function runCommerceSweeps(
 					);
 					return batchOutcome(result, undefined, scan.incomplete === true || legBudget.stopped);
 				} finally {
-					const pending = interruptedFlip ?? untried.values().next().value;
+					const rejected = scan.rejectedPage;
+					const usable = (position: CartExpiryPosition) =>
+						rejected === undefined ||
+						(position.page !== rejected.input && position.suffix?.next !== rejected.input);
+					let pending = interruptedFlip ?? [...untried.values()].find(usable);
+					if (interruptedFlip?.suffix !== undefined && !usable(interruptedFlip)) {
+						// Replay the interrupted entry and its remaining IDs, then wrap.
+						pending = {
+							...interruptedFlip,
+							page: undefined,
+							direct: true,
+							suffix: { ids: interruptedFlip.suffix.ids, terminal: true },
+						};
+					}
 					resumeCartExpiry(
 						pending === undefined ? scan.position : { ...pending, after: undefined },
 					);

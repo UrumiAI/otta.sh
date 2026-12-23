@@ -177,6 +177,7 @@ interface CartExpiryScan {
 	afterCandidate?: Map<string, CartExpiryPosition>;
 	incomplete?: true;
 	clearedCursor?: true;
+	rejectedPage?: { readonly input: string | undefined };
 	error?: unknown;
 	isRefusal?: (err: unknown) => boolean;
 	canReadMore?: (candidates: number) => boolean;
@@ -687,14 +688,15 @@ export class EmdashCartStore implements CartStore {
 			setPosition(start ?? (cursor === undefined ? undefined : { page: cursor }));
 			let result: QueryResult<CartDoc> | undefined;
 			if (start?.direct !== true) {
-				if (page > 0 && !canRead()) {
+				const prepaid = page === 0 ? firstPage : undefined;
+				if (prepaid === undefined && (scan?.canReadMore !== undefined || page > 0) && !canRead()) {
 					incomplete();
 					break;
 				}
 				try {
 					if (cursor !== undefined) readInputs.add(cursor);
 					result =
-						(page === 0 ? firstPage : undefined) ??
+						prepaid ??
 						(await this.readExpiryPage(
 							now,
 							Math.min(EXPIRY_PAGE_SIZE, scan?.pageSize ?? limit),
@@ -706,13 +708,9 @@ export class EmdashCartStore implements CartStore {
 				} catch (err) {
 					if (scan === undefined || !(err instanceof CartExpiryCursorError)) throw err;
 					scan.error = err;
-					for (const [id, position] of scan.afterCandidate ?? []) {
-						if (position.page === cursor || position.suffix?.next === cursor) {
-							scan.afterCandidate?.delete(id);
-						}
-					}
 					setPosition(undefined);
 					if (restarted || found.size > 0) {
+						scan.rejectedPage = { input: cursor };
 						incomplete();
 						break;
 					}
@@ -750,10 +748,9 @@ export class EmdashCartStore implements CartStore {
 				});
 				let data = byId.get(id);
 				if (data === undefined) {
-					const firstRead = direct;
 					direct = true;
 					setPosition(at(resumeEntry));
-					if (rescued || (!firstRead && !canRead())) {
+					if (rescued || !canRead()) {
 						incomplete();
 						break walk;
 					}

@@ -522,9 +522,10 @@ pages, because the host clamps `limit` at 100.
 **The cron's listing is a bounded walk that resumes.** The existing cadence state
 holds a cart and entry, the unvisited IDs from its source page and that page's
 outgoing host cursor or end marker. A listing can reuse its own due check's page.
-Both passes use the tick's page size. If recently due carts displaced a saved ID,
-the listing can point-read that cart once, within the time and call gates and with
-room for a hold already collected. If the lookup has to wait, the next eligible
+Both passes use the tick's page size. After reading settings, the listing checks
+the current time and call budgets before each fresh page query or point read. If
+recently due carts displaced a saved ID, the listing can point-read that cart
+once, with room for a hold already collected. If the lookup has to wait, the next eligible
 listing can start with that cart lookup. An absent or ineligible cart leaves its
 saved successors reachable. The scan continues from the original outgoing boundary
 after the saved slots, then wraps at the end. Newly due work behind the position
@@ -532,7 +533,9 @@ gets its turn on wrap.
 
 The first untried hold keeps its turn when a batch stops or throws. If the tick's
 query ceiling interrupts a flip, that hold keeps its place for guarded replay.
-An ordinary failed lookup or flip is retried on a later lap. A saved position is
+If the host rejects its outgoing cursor, replay starts with the same entry and
+remaining saved IDs, then wraps to the first page. An ordinary failed lookup or
+flip is retried on a later lap. A saved position is
 trusted for five minutes after the cadence state was last saved. Unbounded callers
 start at the first page.
 

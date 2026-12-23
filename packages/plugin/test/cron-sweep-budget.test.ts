@@ -103,7 +103,7 @@ import {
 	minimumQueryBudget,
 	STARVING_TICKS,
 } from "../src/cron/sweeps.js";
-import { LegBudget, SweepQueryCeilingError } from "../src/cron/tick-budget.js";
+import { LegBudget, SweepQueryCeilingError, TickBudget } from "../src/cron/tick-budget.js";
 import plugin from "../src/plugin.js";
 import type { PluginContext } from "../src/types.js";
 import { fakeCms, memoryKv, seededRandom } from "./cron-sweep-fixtures.js";
@@ -721,6 +721,12 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		ceiling?: "due" | "flip" | "second-pass";
 		throwFromA?: boolean;
 		slowSettings?: boolean;
+		slowSettingsRead?: number;
+		knownDue?: boolean;
+		rejectOutgoing?: boolean;
+		rejectSecondBoundary?: boolean;
+		interruptAfterRejection?: "first-call" | "after-token";
+		flipErrorAfterRejection?: boolean;
 	}) {
 		const db = await makeSqliteStorage(commerceStorageLayout());
 		const now = new Date("2026-09-01T12:00:00Z");
@@ -800,7 +806,16 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		}
 		await hold(b, "B1");
 		const tail = await addCart("tail");
-		await hold(tail, "tail");
+		if (config.rejectSecondBoundary === true) {
+			for (const id of [
+				tail,
+				await addCart("later-1"),
+				await addCart("later-2"),
+				await addCart("later-3"),
+			]) {
+				await docs.put(id, { ...(await docs.get(id))!, holdExpiresAt: clock.now().toISOString() });
+			}
+		} else await hold(tail, "tail");
 		const source = await docs.query({
 			where: { holdExpiresAt: { lte: now.toISOString() } },
 			limit: w === undefined ? 2 : 3,
@@ -809,12 +824,45 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			w === undefined ? ["A", "B"] : ["waiting", "A", "B"],
 		);
 		expect(source.cursor).toBeTypeOf("string");
+		const afterA =
+			config.rejectSecondBoundary === true
+				? (await carts.readExpiryPage(now.toISOString(), 1)).cursor
+				: undefined;
+		const rejected =
+			config.rejectSecondBoundary === true
+				? (await carts.readExpiryPage(now.toISOString(), 4, afterA)).cursor
+				: source.cursor;
+		if (config.rejectSecondBoundary === true) {
+			expect(afterA).toBeTypeOf("string");
+			expect(rejected).toBeTypeOf("string");
+		}
 		for (const { id, doc } of older) await docs.put(id, doc);
 
 		const kv = optionsKv(db.db);
 		const trace: string[] = [];
 		let ms = 0;
 		let settingsReads = 0;
+		let rejectedCount = 0;
+		let refuseNextCall = false;
+		let refusedCall = false;
+		const countQuery = TickBudget.prototype.countQuery;
+		// Exhaust the real counter at the chosen call, before the host sees it.
+		const counter =
+			config.interruptAfterRejection === undefined
+				? undefined
+				: vi
+						.spyOn(TickBudget.prototype, "countQuery")
+						.mockImplementation(function (this: TickBudget) {
+							if (!refuseNextCall) return countQuery.call(this);
+							refuseNextCall = false;
+							refusedCall = true;
+							const ceiling = vi.spyOn(this, "ceiling").mockReturnValue(this.queriesUsed());
+							try {
+								countQuery.call(this);
+							} finally {
+								ceiling.mockRestore();
+							}
+						});
 		kv.before = (method, key) => {
 			trace.push(`kv.${method} ${key}`);
 		};
@@ -832,6 +880,7 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 					cartExpiryPosition: position,
 					indexLayout: INDEX_LAYOUT,
 					lastRun: Object.fromEntries(MAINTENANCE_LEGS.map((leg) => [leg, now.toISOString()])),
+					deferrals: config.knownDue === true ? { "expire-holds": 1 } : {},
 					waits: config.aged === true ? { "expire-holds": STARVING_TICKS } : {},
 				}),
 			);
@@ -849,14 +898,32 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 								? (aliases.get(args[0]) ?? keys.get(args[0]) ?? args[0])
 								: "";
 						trace.push(`${name}.${String(property)}${label ? ` ${label}` : ""}`);
-						if (name === "settings" && ++settingsReads === 1 && config.slowSettings === true)
-							ms += 4400;
+						if (name === "settings") {
+							settingsReads++;
+							if (settingsReads === 1 && config.slowSettings === true) ms += 4400;
+							if (settingsReads === config.slowSettingsRead) ms += 9600;
+						}
+						if (
+							name === CARTS_COLLECTION &&
+							property === "query" &&
+							config.rejectOutgoing === true &&
+							(args[0] as { cursor?: string }).cursor === rejected
+						) {
+							rejectedCount++;
+							if (config.interruptAfterRejection === "first-call") refuseNextCall = true;
+							throw Object.assign(new Error("test cursor rejection"), {
+								name: "InvalidCursorError",
+							});
+						}
 						if (name === CARTS_COLLECTION && property === "query" && config.ceiling === "due") {
 							throw new SweepQueryCeilingError(29, "expire-holds");
 						}
 						if (name === CART_MUTATION_INDEX_COLLECTION && property === "get") {
 							if (config.refused === true && label === "A1") return null;
-							if (config.throwFromA === true && label === "A1")
+							if (
+								(config.throwFromA === true && label === "A1") ||
+								(rejectedCount > 0 && config.flipErrorAfterRejection === true && label === "A1")
+							)
 								throw new Error("cart lookup unavailable");
 							if (
 								(config.ceiling === "flip" && label === "A2") ||
@@ -865,7 +932,21 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 								throw new SweepQueryCeilingError(95, "expire-holds");
 							}
 						}
-						return await (method as (...args: unknown[]) => Promise<unknown>).apply(target, args);
+						const result = await (method as (...args: unknown[]) => Promise<unknown>).apply(
+							target,
+							args,
+						);
+						if (
+							rejectedCount === 1 &&
+							!refusedCall &&
+							config.interruptAfterRejection === "after-token" &&
+							name === CARTS_COLLECTION &&
+							property === "compareAndSet" &&
+							label === "A" &&
+							(args[2] as CartDoc).mutations.A1?.expiring !== undefined
+						)
+							refuseNextCall = true;
+						return result;
 					};
 				},
 			});
@@ -896,9 +977,14 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 				position,
 				trace: trace.slice(0, -1),
 				expiry: summary.legs.find((leg) => leg.leg === "expire-holds")!,
+				rejectedCount,
 			};
 		};
-		return { db, docs, inventory, run, seed, initial, a, b };
+		const close = async () => {
+			counter?.mockRestore();
+			await db.close();
+		};
+		return { db, docs, inventory, run, seed, initial, a, b, tail, afterA, close };
 	}
 
 	test.each([
@@ -1132,6 +1218,167 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			});
 		} finally {
 			await h.db.close();
+		}
+	});
+
+	test.each([undefined, 100])(
+		"slow settings prevent a direct first read at budget %s",
+		async (queries) => {
+			const h = await displacedFixture({ queries, slowSettingsRead: 1 });
+			try {
+				await h.docs.delete(h.a);
+				const position = { ...h.initial, claim: "A1", direct: true as const };
+				await h.seed(position);
+				const first = await h.run();
+				expect(first.trace).toContain("settings.get store");
+				expect(first.trace.filter((call) => call.startsWith("carts."))).toEqual([]);
+				expect(first.expiry).toMatchObject({ count: 0, queries: 1, incomplete: true });
+				expect(first.position).toEqual(position);
+				const healthy = await h.run();
+				expect(healthy.trace.find((call) => call.startsWith("carts."))).toBe("carts.get A");
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	test("slow settings prevent a fresh first page when expiry is already due", async () => {
+		const h = await displacedFixture({ queries: 100, knownDue: true, slowSettingsRead: 1 });
+		try {
+			const first = await h.run();
+			expect(first.trace).toContain("settings.get store");
+			expect(first.trace).not.toContain("carts.query");
+			expect(first.expiry).toMatchObject({ count: 0, queries: 1, incomplete: true });
+			expect(first.position).toEqual(h.initial);
+			const healthy = await h.run();
+			expect(healthy.trace.find((call) => call.startsWith("carts."))).toBe("carts.query");
+			expect(await h.inventory.getOnHand(toSku("A1"))).toBe(1);
+		} finally {
+			await h.close();
+		}
+	});
+
+	test("slow settings in pass two preserve the first pass's outgoing page", async () => {
+		const h = await displacedFixture({
+			queries: 100,
+			waiting: 28,
+			aged: true,
+			slowSettingsRead: 2,
+		});
+		try {
+			const next = h.initial.suffix!.next!;
+			await h.seed({ ...h.initial, suffix: { ids: h.initial.suffix!.ids.slice(0, 2), next } });
+			const first = await h.run();
+			expect(first.trace.filter((call) => call === "settings.get store")).toHaveLength(2);
+			expect(first.trace.filter((call) => call === "carts.query")).toHaveLength(1);
+			expect(first.expiry).toMatchObject({ count: 1, incomplete: true });
+			expect(first.position).toEqual({ page: next });
+			const healthy = await h.run();
+			expect(healthy.trace).toContain("cart_mutation_index.get tail");
+			expect(await h.inventory.getOnHand(toSku("tail"))).toBe(1);
+		} finally {
+			await h.close();
+		}
+	});
+
+	test.each(["first-call", "after-token"] as const)(
+		"a rejected outgoing cursor keeps an inclusive replay at a ceiling %s",
+		async (interruptAfterRejection) => {
+			const h = await displacedFixture({
+				queries: 100,
+				secondCandidate: true,
+				rejectOutgoing: true,
+				interruptAfterRejection,
+			});
+			try {
+				await h.seed({
+					cartId: h.a,
+					direct: true,
+					suffix: { ids: [h.a], next: h.initial.suffix!.next! },
+				});
+				const first = await h.run();
+				expect(first.rejectedCount).toBe(1);
+				expect(first.expiry).toMatchObject({ ok: true, count: 0, incomplete: true });
+				expect(Boolean((await h.docs.get(h.a))?.mutations.A1?.expiring)).toBe(
+					interruptAfterRejection === "after-token",
+				);
+				expect(await h.inventory.getOnHand(toSku("A1"))).toBe(0);
+				expect(await h.inventory.getOnHand(toSku("A2"))).toBe(0);
+				expect(first.position).toEqual({
+					cartId: h.a,
+					claim: "A1",
+					direct: true,
+					suffix: { ids: [h.a], terminal: true },
+				});
+				const healthy = await h.run();
+				expect(healthy.rejectedCount).toBe(1);
+				expect(healthy.trace.find((call) => call.startsWith("carts."))).toBe("carts.get A");
+				expect(
+					healthy.trace.filter((call) => call.startsWith("cart_mutation_index.get")).slice(0, 2),
+				).toEqual(["cart_mutation_index.get A1", "cart_mutation_index.get A2"]);
+				expect((await h.docs.get(h.a))?.mutations.A1?.abandoned).toBe(true);
+				expect(await h.inventory.getOnHand(toSku("A1"))).toBe(1);
+				expect((await h.run()).rejectedCount).toBe(1);
+				expect(await h.inventory.getOnHand(toSku("A1"))).toBe(1);
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	test("an ordinary flip error after cursor rejection resets when no candidate can resume", async () => {
+		const h = await displacedFixture({
+			queries: 100,
+			rejectOutgoing: true,
+			flipErrorAfterRejection: true,
+			secondCandidate: true,
+		});
+		try {
+			await h.seed({
+				cartId: h.a,
+				direct: true,
+				suffix: { ids: [h.a], next: h.initial.suffix!.next! },
+			});
+			const first = await h.run();
+			expect(first.rejectedCount).toBe(1);
+			expect(first.expiry).toMatchObject({ ok: false, count: 0, error: "cart lookup unavailable" });
+			expect(first.position).toBeUndefined();
+			const healthy = await h.run();
+			expect(healthy.trace.find((call) => call.startsWith("cart_mutation_index.get "))).toBe(
+				"cart_mutation_index.get older-0",
+			);
+		} finally {
+			await h.close();
+		}
+	});
+
+	test("cursor rejection leaves the earlier untried candidate's valid continuation intact", async () => {
+		const h = await displacedFixture({
+			queries: 100,
+			secondCandidate: true,
+			rejectOutgoing: true,
+			rejectSecondBoundary: true,
+			flipErrorAfterRejection: true,
+		});
+		try {
+			const suffix = { ids: [h.a], next: h.afterA };
+			await h.seed({ cartId: h.a, direct: true, suffix });
+			const first = await h.run();
+			expect(first.rejectedCount).toBe(1);
+			expect(first.expiry).toMatchObject({ ok: false, count: 0, error: "cart lookup unavailable" });
+			expect(first.trace).toContain("reservation_keys.get B1");
+			expect(first.trace.filter((call) => call.startsWith("cart_mutation_index.get"))).toEqual([
+				"cart_mutation_index.get A1",
+			]);
+			expect(first.position).toEqual({ cartId: h.a, direct: true, claim: "A2", suffix });
+			expect(await h.inventory.getOnHand(toSku("B1"))).toBe(0);
+			const healthy = await h.run();
+			expect(healthy.trace.find((call) => call.startsWith("cart_mutation_index.get"))).toBe(
+				"cart_mutation_index.get A2",
+			);
+			expect(await h.inventory.getOnHand(toSku("A2"))).toBe(1);
+		} finally {
+			await h.close();
 		}
 	});
 
