@@ -1495,7 +1495,12 @@ is only used to find the place — every row before the place is behind the curs
 does not find it, the place is found from the instant's first row. That write is the leg's last and
 optional: made only while the tick still has a call for it, never refused at the ceiling (a refusal
 reported the leg stopped at the query ceiling; orders of three skus, which spend a leg's whole
-allowance, hit it every few ticks). The forward cursor keeps its form, so a release before #651 and #787's own read it exactly as before. Both legs also read no
+allowance, hit it every few ticks). The forward cursor keeps its form, so a release before #651 and #787's own read it exactly as before.
+`order-sku-index` heals an order in parts when its distinct skus (up to two calls each) do not fit the
+calls the leg has left (#798): it checks before each pointer, stops with the cursor before that order,
+and keeps its place among the order's skus in the cadence state, which every tick reads and keeps a
+call back to write. Before, an order of four or more skus ran into the ceiling part-way and started
+again from its first sku on the next tick. Both legs also read no
 more pages than they can walk that tick; before, a run of a few hundred rows at one millisecond took
 the leg's calls in page reads alone. If another writer removes the place's own row, one read tells
 whether it is gone, and the rows from where the read started are judged again (a guarded no-op): at
