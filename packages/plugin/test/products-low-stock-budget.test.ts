@@ -374,6 +374,105 @@ describe("the Low stock only filter resolves its stock once per request (#600)",
 		await check("getMany");
 	});
 
+	test("reports exact catalog totals on every page across seeded low-stock filters", async () => {
+		const fixtureSeed = 801226;
+		const base = { search: "match", deleted: false };
+		let state = fixtureSeed;
+		const sample = (max: number): number => {
+			state = (state * 16807) % 2147483647;
+			return state % max;
+		};
+		const matching = (stock: readonly (number | undefined)[]) =>
+			stock.map((onHand, index) => ({ id: `${base.search}-${String(index)}`, onHand }));
+		const datasets = [
+			{
+				threshold: 0,
+				rows: [
+					...matching([0, 0, 0, 0, 0, 1, undefined]),
+					{ id: "other-zero", onHand: 0 },
+					{ id: "match-archived", onHand: 0, deleted: true },
+				],
+			},
+			{ threshold: 4, rows: matching([4, 2, 4, 1, 5]) },
+			{ threshold: 2, rows: [...matching([3, undefined]), { id: "other-low", onHand: 1 }] },
+			...Array.from({ length: 3 }, () => {
+				const threshold = 1 + sample(8);
+				const low = Array.from({ length: 1 + sample(6) }, () => sample(threshold + 1));
+				return {
+					threshold,
+					rows: [
+						...matching([...low, threshold + 1, undefined]),
+						{ id: "other-low", onHand: threshold },
+					],
+				};
+			}),
+		] satisfies { threshold: number; rows: Omit<Seed, "sku" | "createdAt">[] }[];
+
+		const db = await makeSqliteStorage(commerceStorageLayout());
+		try {
+			const { client } = countedClient(db.storage);
+			for (const [index, { threshold, rows }] of datasets.entries()) {
+				await db.reset();
+				// Distinct timestamps scramble the seeded insertion order.
+				const fixtures: Seed[] = rows.map((row, position) => ({
+					...row,
+					sku: `SKU-${row.id}`,
+					createdAt: at(10 * sample(1000) + position),
+				}));
+				await seed(db.storage, fixtures);
+
+				const lowStock = { ...base, lowStockThreshold: threshold };
+				const walks: { filter: ProductsListFilter; limit: number }[] = [
+					{ filter: lowStock, limit: 2 },
+					{ filter: lowStock, limit: 3 },
+				];
+				if (index === 0) walks.push({ filter: base, limit: 2 });
+
+				for (const { filter, limit } of walks) {
+					const cutoff = filter.lowStockThreshold;
+					const expected = fixtures
+						.filter(
+							(row) =>
+								row.deleted !== true &&
+								row.id.includes(base.search) &&
+								(cutoff === undefined || (row.onHand !== undefined && row.onHand <= cutoff)),
+						)
+						.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
+						.map((row) => row.id);
+					const context = `seed=${String(fixtureSeed)} set=${String(index)} threshold=${String(cutoff)} filter=${JSON.stringify(filter)} limit=${String(limit)}`;
+					const seenCursors = new Set<string>();
+					const ids: string[] = [];
+					let cursor: string | undefined;
+					for (let step = 1; ; step++) {
+						const pageContext = `${context} step=${String(step)}`;
+						expect(step, `${pageContext}: page-call cap`).toBeLessThanOrEqual(5);
+						const page = await client.listProducts(filter, { cursor, limit });
+						expect(page.cursorRejected, `${pageContext}: rejected cursor`).toBeUndefined();
+						if (page.nextCursor !== null) {
+							expect(seenCursors.has(page.nextCursor), `${pageContext}: repeated cursor`).toBe(
+								false,
+							);
+							seenCursors.add(page.nextCursor);
+						}
+						// Continue after a total mismatch to check the remaining cursor pages.
+						expect.soft(page.total, `${pageContext}: exact total`).toBe(expected.length);
+						const pageIds = page.products.map((product) => product.productId);
+						ids.push(...pageIds);
+						expect(new Set(ids).size, `${pageContext}: duplicate IDs`).toBe(ids.length);
+						expect(pageIds, `${pageContext}: exact page IDs`).toEqual(
+							expected.slice((step - 1) * limit, step * limit),
+						);
+						if (page.nextCursor === null) break;
+						cursor = page.nextCursor;
+					}
+					expect(ids, `${context}: complete ID walk`).toEqual(expected);
+				}
+			}
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("the stock is never reused past the call that read it", async () => {
 		const storage = await freshStorage();
 		await seed(storage, [
