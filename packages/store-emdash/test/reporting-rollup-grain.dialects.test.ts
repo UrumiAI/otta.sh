@@ -18,6 +18,7 @@
  * to the millisecond, inside a day, and across a year.
  */
 import type { DateRange, TopProduct } from "@urumi.ai/otta-domain";
+import { PluginStorageRepository } from "emdash";
 import { describe, expect, test } from "vitest";
 import {
 	collectionOf,
@@ -27,6 +28,7 @@ import {
 	REPORTING_MONTHLY_FORMAT,
 	REPORTING_DAILY_COLLECTION,
 	REPORTING_MONTHLY_COLLECTION,
+	reportingTransitionClaimId,
 	REVENUE_STATES,
 	type OrderDoc,
 	type ReportingAppliedDoc,
@@ -34,7 +36,7 @@ import {
 	type ReportingMonthlyDoc,
 	type StorageAccess,
 } from "../src/index.js";
-import { describeEachDialect } from "./describe-each-dialect.js";
+import { describeEachDialect, type DialectStorage } from "./describe-each-dialect.js";
 import { REPORTING_LAYOUT } from "./reporting-collections.js";
 import { makeReportingHarness, type ReportingHarness } from "./reporting-harness.js";
 
@@ -256,8 +258,81 @@ function countingOrders(storage: StorageAccess): { storage: StorageAccess; scans
 	return { storage: { ...storage, [ORDERS_COLLECTION]: counted }, scans: () => scans };
 }
 
+async function seedPaidOrder(h: ReportingHarness, id: string, claimId: string) {
+	await h.seedOrder({
+		id,
+		state: "paid",
+		currency: "USD",
+		createdAt: "2026-05-12T09:00:00.000Z",
+		totalCents: 2000,
+	});
+	expect(await h.orders.get(id)).toMatchObject({ orderId: id });
+	expect(await h.applied.get(claimId)).toMatchObject({ orderId: id, appliedAt: h.now() });
+}
+
 describeEachDialect("EmdashReportingStore month grain and product lines (#572)", (ctx) => {
 	const bound = ctx.useStorage(REPORTING_LAYOUT);
+
+	/** Commit the PostgreSQL fixture before the upgrade or contested rebuild begins. */
+	async function setupFixture(
+		pooled: ReportingHarness,
+		setup: (h: ReportingHarness) => Promise<unknown>,
+	): Promise<void> {
+		if (ctx.dialect === "sqlite") {
+			await setup(pooled);
+			return;
+		}
+
+		await bound.db.transaction().execute(async (db: DialectStorage["db"]) => {
+			const storage: StorageAccess = {};
+			for (const [name, config] of Object.entries(REPORTING_LAYOUT)) {
+				const indexes = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
+				storage[name] = new PluginStorageRepository(db, "otta", name, indexes);
+			}
+			await setup(makeReportingHarness(storage, { clock: pooled.clock }));
+		});
+	}
+
+	if (ctx.dialect === "postgres") {
+		test("fixture setup publishes its order and stamped claim only on commit", async () => {
+			const pooled = makeReportingHarness(bound.storage);
+			const id = "fixture-commit";
+			const claimId = reportingTransitionClaimId(id, null, "paid");
+
+			await setupFixture(pooled, async (h) => {
+				await seedPaidOrder(h, id, claimId);
+				expect([await pooled.orders.get(id), await pooled.applied.get(claimId)]).toEqual([
+					null,
+					null,
+				]);
+			});
+
+			expect(await pooled.orders.get(id)).toMatchObject({ orderId: id });
+			expect(await pooled.applied.get(claimId)).toMatchObject({
+				orderId: id,
+				appliedAt: pooled.now(),
+			});
+		});
+
+		test("fixture setup rolls back its order and stamped claim on failure", async () => {
+			const pooled = makeReportingHarness(bound.storage);
+			const id = "fixture-rollback";
+			const claimId = reportingTransitionClaimId(id, null, "paid");
+			const error = new Error("fixture setup aborted");
+
+			await expect(
+				setupFixture(pooled, async (h) => {
+					await seedPaidOrder(h, id, claimId);
+					throw error;
+				}),
+			).rejects.toBe(error);
+
+			expect([await pooled.orders.get(id), await pooled.applied.get(claimId)]).toEqual([
+				null,
+				null,
+			]);
+		});
+	}
 
 	const monthly = () =>
 		collectionOf<ReportingMonthlyDoc>(bound.storage, REPORTING_MONTHLY_COLLECTION);
@@ -362,7 +437,7 @@ describeEachDialect("EmdashReportingStore month grain and product lines (#572)",
 
 	test("once built, a year's top products scan no orders, and a store just upgraded scans them as it always did", async () => {
 		const seeded = makeReportingHarness(bound.storage);
-		await seed(seeded);
+		await setupFixture(seeded, seed);
 		const counting = countingOrders(bound.storage);
 		const h = makeReportingHarness(bound.storage, {
 			clock: seeded.clock,
@@ -403,7 +478,7 @@ describeEachDialect("EmdashReportingStore month grain and product lines (#572)",
 
 	test("a rebuild whose days move under it does not commit as clean", async () => {
 		const h = makeReportingHarness(bound.storage);
-		await seed(h);
+		await setupFixture(h, seed);
 		await settle(h);
 		await h.transitionOrder(
 			"o40",
