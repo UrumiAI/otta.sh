@@ -16,9 +16,9 @@
  * 3. **A partial `adoptMany` across three SKUs.** Cross-SKU work is N writes, not an
  *    atom; the adoption intent on the order document is what makes the partial set
  *    completable, and the per-SKU write is idempotent by reservation id.
- * 4. **A partial commit, completed by the SINGULAR `commit` per id.** `commitMany`
- *    skips an already-`committed` id (ADR-0019 §2), so re-running the batch is NOT
- *    the completion — the per-id call is.
+ * 4. **A partial commit, completed from the order's own intent.** A batch replay
+ *    repairs a prune an earlier attempt left torn (ADR-0019 §2), then crashes itself;
+ *    the completion commits what is left, per id, and closes the intent.
  * 5. **The transition is one write.** Parked, the flip, the audit event and the
  *    outbox entry are ALL absent; released, all three are present. That is the
  *    atomicity statement the SQL adapter got from a transaction, and parking the

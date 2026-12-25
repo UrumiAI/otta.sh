@@ -63,12 +63,13 @@
  *
  * THE TWO HAZARDS, both named because both are easy to re-introduce:
  *
- *  1. `commitMany` SKIPS a reservation id already terminal in `reservation_index`,
- *     so a partial commit can never be healed by replaying the batch. The
- *     hold-intent leg therefore drives the ORDER STORE's per-id completers
+ *  1. An inventory batch method knows nothing of the ORDER. `commitMany` finishes a
+ *     torn settle, but it neither checks that the order still owns its holds nor
+ *     closes the intent that says work is owed. The hold-intent leg therefore drives
+ *     the ORDER STORE's completers
  *     (`completeHoldAdoption`/`completeHoldCommit`/`completeHoldRelease`), which
- *     walk the order's own recorded intent one reservation at a time. Nothing here
- *     may reach for a batch method.
+ *     work from the order's own recorded intent and state. Nothing here may reach
+ *     for an inventory batch method.
  *
  *  2. Those completers read a NON-VERSIONED `get`. Between that read and their
  *     per-id writes the order can legitimately move on — an order that expired
@@ -3880,10 +3881,9 @@ async function healOrderSkuIndex(
  * completes. A tick that runs out of budget leaves the remainder still matching,
  * and the next tick starts with them.
  *
- * HAZARD 1 lives here and is respected by construction: the completers below walk
- * the order's own intent and drive per-id calls. `commitMany` skips ids already
- * terminal in `reservation_index`, so replaying a batch over a partly-committed set
- * would silently complete nothing and stamp the intent done.
+ * HAZARD 1 lives here and is respected by construction: the completers below work
+ * from the order's own intent, check its state, and stamp the intent once its ids
+ * are settled. An inventory batch called from here would do neither of the last two.
  *
  * HAZARD 2 is handled below the calls: their guard reads a non-versioned `get`, so
  * a `lost` id is re-judged against the order's CURRENT state before it counts as an
