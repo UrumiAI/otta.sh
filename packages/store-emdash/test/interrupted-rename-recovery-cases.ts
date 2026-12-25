@@ -25,6 +25,7 @@ import {
 	nthCall,
 	onId,
 	parkCall,
+	pausingStorage,
 	settleOne,
 	stoppingStorage,
 	withCollection,
@@ -197,6 +198,52 @@ export function interruptedRenameRecoveryCases(
 					if (!swept.stopped) break;
 				}
 			},
+		);
+	});
+
+	// Hundreds of renames again, so D1 leaves these to the Node dialects.
+	describe.runIf(recoveryStops === "every")("two calls finishing one rename", () => {
+		const finishers = {
+			command: (rename: Rename) => rename.run,
+			// Without the pass over leftover stamps that follows it, which would hide one.
+			sweep: (rename: Rename) => (storage: StorageAccess) =>
+				makeProductCommerceHarness(bound.storage, {
+					storageForStore: storage,
+				}).store.completeRecordedRenames(rename.id),
+		};
+
+		it.each(["command", "sweep"] as const)(
+			"one %s paused at any call, while a sweep dies at any call",
+			async (slow) => {
+				for (let pause = 0, finished = false; !finished; pause++) {
+					for (let stop = 0; ; stop++) {
+						const rename = await stocked();
+						const { h, id, from } = rename;
+						const label = `paused after ${String(pause)}, the other stopped after ${String(stop)}`;
+						// The rename commits, then dies before it moves anything.
+						const dies = failCall(h.inventoryDocs, onId(from, isUpdateWrite), { mode: "instead" });
+						await expect(
+							rename.run(withCollection(bound.storage, INVENTORY_COLLECTION, dies.collection)),
+						).rejects.toBeInstanceOf(InjectedCrashError);
+
+						const pausing = pausingStorage(bound.storage, pause);
+						const first = finishers[slow](rename)(pausing.storage).then(() => true);
+						finished = await Promise.race([first, pausing.paused.then(() => false)]);
+						const second = await stopAfter(stop, sweep(rename));
+						pausing.resume();
+						await first;
+
+						await expectConserved(rename, label);
+						const source = await h.inventoryDocs.get(from);
+						const recorded = (await h.products.get(id))?.pendingRenames;
+						// The sweep finds a stamp only through the product's record.
+						if (recorded === undefined) expect(source?.transferOut, label).toBeUndefined();
+						await expectRenamed(rename, label);
+						if (!second.stopped) break;
+					}
+				}
+			},
+			60_000,
 		);
 	});
 

@@ -1186,6 +1186,23 @@ exactly as it is for every other document write in this package.
   itself, and only at the revision the claim had before that; a rename back renews the
   claim before it commits, so the stale release misses. The first check costs one product
   read per stocked rename.
+- **A receipt is not proof that the source is clear.** Two calls can finish one carry. The
+  one that finds the target's receipt may have read the source before the other stamped it,
+  and the other may have died before clearing that stamp. Answering "done" from the old
+  read would drop the product's record, and the sweep finds a stamp only through that
+  record. So the source is read once more: a stamp with this token is finished like any
+  other, and once the receipt exists the token can never be stamped again.
+- **KNOWN GAP: two finishers and a source that was at 0.** One call reads the source at 0,
+  has nothing to move, and drops the record and releases the claim without writing to the
+  source row. If the source is restocked after that read, a second call can read those units
+  and the still-standing record, and nothing then defeats its stamp:
+  - If it stalls and another product takes the sku before it wakes, that product's units move
+    to the renamed one's target.
+  - If it dies after stamping, the stamp is left with no record. Its units are on neither
+    sku until a later rename away from the source finishes it, and the stock report names it
+    `stamp_without_rename_record`.
+
+  Units are conserved in both. Each needs a restock of the old sku while two calls overlap.
 - **Whose empty target row it is.** A rename's claim carries an `allocationId`, and the
   inventory row it creates carries the same value as `renameAllocationId`. A target row
   with that id belongs to this rename: a retry, or a second call renaming the SAME product

@@ -434,6 +434,39 @@ export function failCall<T>(
 	};
 }
 
+/** Run `before` ahead of every call on every collection. If it rejects, the call is not made. */
+function interceptStorage(
+	storage: StorageAccess,
+	before: (call: { method: StorageMethodName; id: string }) => Promise<void>,
+): StorageAccess {
+	const next = async <R>(
+		method: StorageMethodName,
+		id: string,
+		run: () => Promise<R>,
+	): Promise<R> => {
+		await before({ method, id });
+		return run();
+	};
+	return Object.fromEntries(
+		Object.entries(storage).map(([name, raw]) => [
+			name,
+			{
+				get: (id) => next("get", id, () => raw.get(id)),
+				put: (id, data) => next("put", id, () => raw.put(id, data)),
+				delete: (id) => next("delete", id, () => raw.delete(id)),
+				query: (options) => next("query", "", () => raw.query(options)),
+				count: (where) => next("count", "", () => raw.count(where)),
+				updateIf: (id, args) => next("updateIf", id, () => raw.updateIf(id, args)),
+				getVersioned: (id) => next("getVersioned", id, () => raw.getVersioned(id)),
+				compareAndSet: (id, revision, data) =>
+					next("compareAndSet", id, () => raw.compareAndSet(id, revision, data)),
+				compareAndDelete: (id, revision) =>
+					next("compareAndDelete", id, () => raw.compareAndDelete(id, revision)),
+			} satisfies StorageCollection,
+		]),
+	);
+}
+
 /** A whole `StorageAccess` that dies after a set number of calls, and its tally. */
 export interface StoppingStorage {
 	readonly storage: StorageAccess;
@@ -454,31 +487,49 @@ export function stoppingStorage(
 	limit = Number.POSITIVE_INFINITY,
 ): StoppingStorage {
 	let used = 0;
-	const next = <R>(method: StorageMethodName, id: string, run: () => Promise<R>): Promise<R> => {
-		if (used >= limit) return Promise.reject(new InjectedCrashError({ method, id }));
-		used++;
-		return run();
-	};
 	return {
-		storage: Object.fromEntries(
-			Object.entries(storage).map(([name, raw]) => [
-				name,
-				{
-					get: (id) => next("get", id, () => raw.get(id)),
-					put: (id, data) => next("put", id, () => raw.put(id, data)),
-					delete: (id) => next("delete", id, () => raw.delete(id)),
-					query: (options) => next("query", "", () => raw.query(options)),
-					count: (where) => next("count", "", () => raw.count(where)),
-					updateIf: (id, args) => next("updateIf", id, () => raw.updateIf(id, args)),
-					getVersioned: (id) => next("getVersioned", id, () => raw.getVersioned(id)),
-					compareAndSet: (id, revision, data) =>
-						next("compareAndSet", id, () => raw.compareAndSet(id, revision, data)),
-					compareAndDelete: (id, revision) =>
-						next("compareAndDelete", id, () => raw.compareAndDelete(id, revision)),
-				} satisfies StorageCollection,
-			]),
-		),
+		storage: interceptStorage(storage, async (call) => {
+			if (used >= limit) throw new InjectedCrashError(call);
+			used++;
+		}),
 		calls: () => used,
+	};
+}
+
+/** A whole `StorageAccess` that waits after a set number of calls. */
+export interface PausingStorage {
+	readonly storage: StorageAccess;
+	/** Resolves once the caller is waiting. Never does if it needs no more calls. */
+	readonly paused: Promise<void>;
+	/** Let it go on, for real and without waiting again. */
+	resume(): void;
+}
+
+/**
+ * Perform the first `after` storage calls, then hold the next one until `resume`.
+ *
+ * The counterpart of {@link stoppingStorage} for a caller that is slow, not dead: what
+ * it has read is out of date by the time it goes on. Walking `after` over a sequence
+ * tries every read it could be holding.
+ */
+export function pausingStorage(storage: StorageAccess, after: number): PausingStorage {
+	let used = 0;
+	let announce: (() => void) | undefined;
+	let release: (() => void) | undefined;
+	const paused = new Promise<void>((resolve) => {
+		announce = resolve;
+	});
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return {
+		storage: interceptStorage(storage, async () => {
+			if (used++ !== after) return;
+			announce?.();
+			await gate;
+		}),
+		paused,
+		resume: () => release?.(),
 	};
 }
 

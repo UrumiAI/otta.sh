@@ -206,7 +206,13 @@ export class SkuStockTransfer {
 	 * renamed BACK onto the source, and the units there are then not this carry's to
 	 * take. It is asked AFTER the source is read, and the stamp is pinned to that read:
 	 * while the record stands, the source's existing row makes a rename back refuse as
-	 * occupied, so an answer of "yes" cannot go stale before the stamp lands.
+	 * occupied.
+	 *
+	 * That covers a rename back, not every later owner. "Yes" goes stale if the record is
+	 * dropped without a write to the source, which happens when another finisher read the
+	 * source at 0 and so had nothing to stamp. If the source was restocked after that read
+	 * and before this one, and another product then takes the freed sku while this caller
+	 * is stalled, the stamp still lands and moves units that are now that product's.
 	 */
 	async move(
 		{ fromSku, toSku, token, commandKey }: PendingRenameDoc,
@@ -296,7 +302,14 @@ export class SkuStockTransfer {
 				// cleared. Pin the source first so a concurrent clear defeats our CAS.
 				// Reuse this target revision for the first attempt to credit it.
 				const target = await this.#inventory.getVersioned(toSku);
-				if (hasAppliedTransfer(target?.value.appliedTransfers, token)) return casDone("done");
+				if (hasAppliedTransfer(target?.value.appliedTransfers, token)) {
+					// The source was read before the receipt, so somebody else may have stamped
+					// it in between and died before clearing it. "Done" lets the caller drop the
+					// record, and nothing finds a stamp without one. One more read settles it:
+					// once the receipt exists, this token can never be stamped again.
+					const latest = await this.#inventory.get(fromSku);
+					return latest?.transferOut?.token === token ? CAS_RETRY : casDone("done");
+				}
 				if (live > 0) throw new SkuHeldStockError(fromSku, live);
 
 				const written = await this.#inventory.compareAndSet(fromSku, current.revision, {

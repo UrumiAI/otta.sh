@@ -56,6 +56,7 @@ import {
 	isClaimWrite,
 	isUpdateWrite,
 	isVersionedRead,
+	nthCall,
 	onId,
 	parkCall,
 	parkRead,
@@ -313,6 +314,43 @@ describeEachDialect("sku-rename crash seams", (ctx) => {
 		expect(await claimOf(target)).toMatchObject({ live: false });
 		expect(await h.onHandOf(target)).toBe(0);
 		expect(await h.onHandOf("allocation-source")).toBe(8);
+	});
+
+	test("a finisher that read the source before the stamp still sees it cleared", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("overlapped");
+		const [from, to] = [sku("OVERLAP-FROM"), sku("OVERLAP-TO")];
+		const on = (collection: typeof h.inventoryDocs) =>
+			makeProductCommerceHarness(bound.storage, {
+				storageForStore: withCollection(bound.storage, INVENTORY_COLLECTION, collection),
+			}).store;
+		const watermark = await seedStocked(h, pid, from, 7);
+		const rename = (store: typeof h.store) =>
+			store.updateCommerceFields({ productId: pid, sku: to }, idempotencyKey("rename"), watermark);
+		// The rename commits, then dies before it moves anything.
+		const dies = failCall(h.inventoryDocs, onId(from, isUpdateWrite), { mode: "instead" });
+		await expect(rename(on(dies.collection))).rejects.toBeInstanceOf(InjectedCrashError);
+
+		// The same request again: it has read the source unstamped, and waits to read the target.
+		const look = parkRead(h.inventoryDocs, onId(to, isVersionedRead));
+		const slow = rename(on(look.collection));
+		await look.arrived;
+		// The sweep stamps the source and credits the target, then dies clearing the stamp.
+		const clear = failCall(h.inventoryDocs, nthCall(2, onId(from, isUpdateWrite)), {
+			mode: "instead",
+		});
+		await expect(on(clear.collection).completeRecordedRenames(pid)).rejects.toBeInstanceOf(
+			InjectedCrashError,
+		);
+		expect(await stamp(from)).toMatchObject({ toSku: to, qty: 7 });
+
+		look.release();
+		await expect(slow).resolves.toMatchObject({ ok: true });
+		expect(await recorded(pid)).toEqual({});
+		// Nothing finds a stamp once its record is gone, so none may be left.
+		expect(await stamp(from)).toBeUndefined();
+		expect([await h.onHandOf(from), await h.onHandOf(to)]).toEqual([0, 7]);
+		expect(await claimOf(from)).toMatchObject({ live: false });
 	});
 
 	test("a stalled rename does not free a SKU the product has since moved back to", async () => {
