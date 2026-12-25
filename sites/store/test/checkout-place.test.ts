@@ -44,6 +44,7 @@ import {
 	type CheckoutStash,
 } from "../src/lib/checkout-cookie.js";
 import { PAY_FALLBACK_LABEL, payButtonLabel } from "../src/lib/totals.js";
+import { readCartId } from "../src/lib/cart-cookie.js";
 import { POST as NEW_CART_POST } from "../src/pages/checkout/new-cart.js";
 import { POST as PLACE_POST } from "../src/pages/checkout/place.js";
 import { onRequest } from "../src/middleware.js";
@@ -249,7 +250,7 @@ describe("6a — CSRF: the middleware refuses a cross-site POST before the endpo
 });
 
 describe("6a — /checkout/new-cart clears BOTH cookies", () => {
-	test("the same-origin POST deletes otta_cart AND otta_checkout, then 303s to /products", async () => {
+	test("the same-origin POST drops the cart AND deletes otta_checkout, then 303s to /products", async () => {
 		const { handler } = makeHandler();
 		const { context, cookieOps } = makeContext({}, handler, { url: "/checkout/new-cart" });
 
@@ -260,7 +261,7 @@ describe("6a — /checkout/new-cart clears BOTH cookies", () => {
 		// BOTH — the narrower "clears the cart cookie" reading strands a spent
 		// client secret in the browser for the rest of the hold TTL.
 		const deleted = cookieOps.filter((op) => op.op === "delete").map((op) => op.name);
-		expect(deleted).toContain("otta_cart");
+		expect(readCartId(context.cookies)).toBeUndefined();
 		expect(deleted).toContain(CHECKOUT_COOKIE_NAME);
 	});
 
@@ -281,14 +282,12 @@ describe("6a — /checkout/new-cart clears BOTH cookies", () => {
 
 	test("nothing to cancel (no order, or it was paid) still clears the cart", async () => {
 		const { handler } = makeHandler(PLACED, { ok: true, cancelled: false });
-		const { context, cookieOps } = makeContext({}, handler, { url: "/checkout/new-cart" });
+		const { context } = makeContext({}, handler, { url: "/checkout/new-cart" });
 
 		const response = await NEW_CART_POST(context);
 
 		expect(response.headers.get("location")).toBe("/products");
-		expect(cookieOps.filter((op) => op.op === "delete").map((op) => op.name)).toContain(
-			"otta_cart",
-		);
+		expect(readCartId(context.cookies)).toBeUndefined();
 	});
 
 	test("no cart cookie: nothing to cancel, no dispatch, and the stash still goes", async () => {

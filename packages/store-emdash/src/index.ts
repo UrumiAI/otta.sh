@@ -81,6 +81,7 @@ export {
 	type EmdashOrderStoreOptions,
 	type HoldAdoptionResult,
 	type HoldCompletionResult,
+	SKU_POINTER_HEAL_CALLS,
 	type OrderSkuIndexHealResult,
 } from "./emdash-order-store.js";
 export {

@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import { parse } from "yaml";
 
 const workflowPath = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -24,6 +25,34 @@ function templateRef(workflow: string): string | undefined {
 	return value?.[1];
 }
 
+/** The `with.ref` of every step, in any job, that checks out the template repository. */
+function templateCheckoutRefs(workflow: string): unknown[] {
+	type Step = { uses?: string; with?: Record<string, unknown> };
+	const { jobs } = parse(workflow) as { jobs: Record<string, { steps?: Step[] }> };
+	return Object.values(jobs)
+		.flatMap((job) => job.steps ?? [])
+		.filter(
+			(step) =>
+				step.uses?.startsWith("actions/checkout@") &&
+				step.with?.repository === "UrumiAI/otta-store-template",
+		)
+		.map((step) => step.with?.ref);
+}
+
+/** A workflow whose second checkout step has these `with:` lines. */
+function workflowWith(...inputs: string[]): string {
+	return [
+		"jobs:",
+		"  a:",
+		"    steps:",
+		"      - uses: actions/checkout@v4",
+		"      - uses: actions/checkout@v4",
+		"        with:",
+		...inputs.map((input) => `          ${input}`),
+		"      - run: echo",
+	].join("\n");
+}
+
 describe("pack-build.yml TEMPLATE_REF (#699)", () => {
 	test("is `main`: a pin is for one PR and must be reverted before merging", () => {
 		expect(
@@ -33,9 +62,9 @@ describe("pack-build.yml TEMPLATE_REF (#699)", () => {
 	});
 
 	test("the template checkout takes its ref from TEMPLATE_REF, so a pin cannot bypass the guard", () => {
-		const workflow = readFileSync(workflowPath, "utf8");
-		const checkout = /repository: UrumiAI\/otta-store-template\n[ \t]+ref: (.*)\n/.exec(workflow);
-		expect(checkout?.[1]?.trim()).toBe("${{ env.TEMPLATE_REF }}");
+		expect(templateCheckoutRefs(readFileSync(workflowPath, "utf8"))).toEqual([
+			"${{ env.TEMPLATE_REF }}",
+		]);
 	});
 
 	test("TEMPLATE_REF is set only once, so a job- or step-level env cannot pin it past the check", () => {
@@ -49,5 +78,22 @@ describe("pack-build.yml TEMPLATE_REF (#699)", () => {
 		expect(templateRef("env:\n# c\n  TEMPLATE_REF: abc\n")).toBe("abc");
 		expect(templateRef('env:\n  TEMPLATE_REF: "main" # why\n')).toBe("main");
 		expect(templateRef("jobs:\n  a:\n    env:\n      TEMPLATE_REF: abc\n")).toBeUndefined();
+	});
+
+	test("the checkout is read by structure: key order, quotes and comments do not matter (#764)", () => {
+		const ref = "ref: ${{ env.TEMPLATE_REF }}";
+		const repository = "repository: UrumiAI/otta-store-template";
+		expect(templateCheckoutRefs(workflowWith(repository, ref))).toEqual([
+			"${{ env.TEMPLATE_REF }}",
+		]);
+		expect(
+			templateCheckoutRefs(
+				workflowWith(ref, "path: t", "# why", 'repository: "UrumiAI/otta-store-template"'),
+			),
+		).toEqual(["${{ env.TEMPLATE_REF }}"]);
+		// Still fails closed: a pinned or missing ref, or no template checkout at all.
+		expect(templateCheckoutRefs(workflowWith("ref: 0123abc", repository))).toEqual(["0123abc"]);
+		expect(templateCheckoutRefs(workflowWith(repository))).toEqual([undefined]);
+		expect(templateCheckoutRefs(workflowWith("path: t"))).toEqual([]);
 	});
 });

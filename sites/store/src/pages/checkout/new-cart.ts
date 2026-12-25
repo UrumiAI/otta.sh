@@ -31,13 +31,13 @@
  * belongs in its own PR.
  */
 import {
-	CART_COOKIE_NAME,
 	STOREFRONT_ORDER_ABANDON_ROUTE,
 	type OrderAbandonRouteResult,
 } from "@urumi.ai/otta-plugin";
 import type { APIRoute } from "astro";
 import { getPublicPluginApiRouteHandler } from "emdash/plugin-utils";
-import { clearCartCookie, seeOther, withoutReferrer } from "../../lib/cart-actions.js";
+import { currentCartId, seeOther, withoutReferrer } from "../../lib/cart-actions.js";
+import { dropCartCookie } from "../../lib/cart-cookie.js";
 import { CART_ERROR_ID } from "../../lib/error-notice.js";
 import { clearCheckoutCookie } from "../../lib/checkout-cookie.js";
 import { clearCheckoutDraft } from "../../lib/checkout-draft.js";
@@ -46,8 +46,8 @@ import { dispatchOttaRoute } from "../../lib/otta-api.js";
 export const POST: APIRoute = async (context) => {
 	// CSRF: src/middleware.ts has already refused a cross-site POST (ADR-0006),
 	// so a forged form cannot bin someone's cart or cancel its order.
-	const cartId = context.cookies.get(CART_COOKIE_NAME)?.value;
-	if (cartId !== undefined && cartId.length > 0) {
+	const cartId = currentCartId(context);
+	if (cartId !== undefined) {
 		const abandoned = await dispatchOttaRoute<OrderAbandonRouteResult>(
 			getPublicPluginApiRouteHandler(context.locals),
 			STOREFRONT_ORDER_ABANDON_ROUTE,
@@ -63,9 +63,10 @@ export const POST: APIRoute = async (context) => {
 		if (!settled) {
 			return withoutReferrer(seeOther(context, "/cart", "NEW_CART_NOT_CLEARED", CART_ERROR_ID));
 		}
+		// The cart just settled, and only it: another tab may have started a new one.
+		dropCartCookie(context.cookies, cartId);
 	}
 
-	clearCartCookie(context);
 	clearCheckoutCookie(context.cookies);
 	clearCheckoutDraft(context.cookies);
 

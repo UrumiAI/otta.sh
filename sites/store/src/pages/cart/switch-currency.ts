@@ -18,8 +18,8 @@ import { STOREFRONT_CART_CREATE_ROUTE, type CartCreateRouteResult } from "@urumi
 import type { APIRoute } from "astro";
 import { applyCartCookie } from "../../lib/cart-cookie.js";
 import {
-	clearCartCookieIfBad,
 	currentCartId,
+	dropCartCookieIfBad,
 	failureToken,
 	routeDispatcher,
 	seeOther,
@@ -49,6 +49,6 @@ export const POST: APIRoute = async (context) => {
 	// Already in the store currency (or the operator switched back): nothing to
 	// replace, and the cart is fine — the page simply shows it.
 	if (token === "CART_CURRENCY_CURRENT") return seeOther(context, "/cart");
-	clearCartCookieIfBad(context, token);
+	dropCartCookieIfBad(context, cartId, token);
 	return seeOther(context, "/cart", token, CART_ERROR_ID);
 };

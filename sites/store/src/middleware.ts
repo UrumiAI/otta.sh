@@ -93,9 +93,10 @@
  * keeps EmDash's baseline.
  */
 import type { APIContext, MiddlewareNext } from "astro";
-import { CART_COOKIE_NAME, SESSION_COOKIE_NAME } from "@urumi.ai/otta-plugin";
+import { SESSION_COOKIE_NAME } from "@urumi.ai/otta-plugin";
 import { defineMiddleware } from "astro:middleware";
 import { env } from "virtual:emdash/env";
+import { readCartId } from "./lib/cart-cookie.js";
 import { attachBucketFrom, guardAttachDownload } from "./lib/download-attach-guard.js";
 import { UPLOAD_MIN_ROLE } from "./lib/download-upload.js";
 import { isPrivateDownloadMediaRequest } from "./lib/media-deny.js";
@@ -220,7 +221,7 @@ async function handle(context: APIContext, next: MiddlewareNext): Promise<Respon
 	// A shopper with a cart or a session, on a theme whose chrome draws it. Every
 	// such GET, not only pages (an endpoint or a redirect too): the HTML check
 	// below is what decides the header.
-	const hasCart = (cookies.get(CART_COOKIE_NAME)?.value ?? "").length > 0;
+	const hasCart = readCartId(cookies) !== undefined;
 	const hasSession = (cookies.get(SESSION_COOKIE_NAME)?.value ?? "").length > 0;
 	if (!hasCart && !hasSession) return proceed();
 	// Constant for Tempered today (it sets shopperState); kept as a guard.

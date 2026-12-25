@@ -7,11 +7,13 @@
  * reading made every scan due at once, handed a capped leg a fresh daily allowance,
  * and let the next save erase what was stored.
  */
-import { currency } from "@urumi.ai/otta-domain";
+import { currency, sku as toSku } from "@urumi.ai/otta-domain";
 import {
 	CARTS_COLLECTION,
 	collectionOf,
 	ORDER_SKU_INDEX_COLLECTION,
+	ORDERS_COLLECTION,
+	type OrderDoc,
 	orderSkuIndexId,
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
@@ -368,6 +370,113 @@ describe("a bookmark cannot be saved", () => {
 		expect(lines.filter((line) => /another tick/i.test(line) && /state/.test(line))).toHaveLength(
 			1,
 		);
+	});
+});
+
+describe("an order healed in parts keeps its place in the cadence state (#798)", () => {
+	/** Several Free ticks' worth: a tick heals about three pointers. */
+	const SKUS = 20;
+	let pointerIds: string[];
+
+	interface Part {
+		readonly orderId: string;
+		readonly from: number;
+	}
+	const place = async (): Promise<Part> => {
+		const { skuIndexPart } = await stored<{ skuIndexPart?: Part }>("state");
+		if (skuIndexPart === undefined) throw new Error("no place among the order's skus is stored");
+		return skuIndexPart;
+	};
+	const pointersMissing = async (): Promise<string[]> => {
+		const pointers = collectionOf(storage, ORDER_SKU_INDEX_COLLECTION);
+		const missing: string[] = [];
+		for (const id of pointerIds) if ((await pointers.get(id)) === null) missing.push(id);
+		return missing;
+	};
+	/** Free ticks from minute `from` until the leg reports itself complete. */
+	const finish = async (from: number): Promise<void> => {
+		for (let minute = from; minute < from + SKUS; minute++) {
+			const outcome = leg(await tick(minute, FREE), "order-sku-index");
+			expect(outcome.ok, outcome.error).toBe(true);
+			if (outcome.deferred !== true && outcome.incomplete !== true) return;
+		}
+		throw new Error("the order was never healed whole");
+	};
+
+	beforeEach(async () => {
+		const placed = await placeOrder(storage, "parts", at(1440), at(-10));
+		const orders = collectionOf<OrderDoc>(storage, ORDERS_COLLECTION);
+		const doc = await orders.get(placed.id);
+		const line = doc?.items[0];
+		if (doc === null || line === undefined) throw new Error(`no order ${placed.id}`);
+		const skus = Array.from({ length: SKUS }, (_, n) =>
+			n === 0 ? placed.sku : `${placed.sku}-${String(n)}`,
+		);
+		await orders.put(placed.id, {
+			...doc,
+			items: skus.map((sku) => ({ ...line, sku: toSku(sku) })),
+		});
+		pointerIds = skus.map((sku) => orderSkuIndexId(sku.toLowerCase(), placed.id));
+		await collectionOf(storage, ORDER_SKU_INDEX_COLLECTION).delete(pointerIds[0]!);
+		await onlyDue("order-sku-index");
+	});
+
+	test("a late tick does not put an older place back over the one newer ticks reached", async () => {
+		await tick(0, FREE);
+		const start = await place();
+		let newest: Part | undefined;
+		kv.before = async (method, key) => {
+			if (!SAVES.includes(method) || key !== `${BOOKMARK_PREFIX}state`) return;
+			// This tick has healed its part and is about to save it. Two whole ticks pass.
+			kv.before = undefined;
+			await tick(2, FREE);
+			const once = await place();
+			await tick(3, FREE);
+			newest = await place();
+			expect(once.from).toBeGreaterThan(start.from);
+			expect(newest.from).toBeGreaterThan(once.from);
+		};
+		await tick(1, FREE);
+		expect(newest, "the late tick never saved the state").toBeDefined();
+		expect(await place()).toEqual(newest);
+		expect(lines.filter((line) => /not saved \(state\): another tick/.test(line))).toHaveLength(1);
+
+		await finish(4);
+		expect(await pointersMissing()).toEqual([]);
+	});
+
+	test("while the state cannot be read the order waits, then goes on from its stored place", async () => {
+		await tick(0, FREE);
+		const start = await place();
+		const missing = await pointersMissing();
+		expect(missing).toHaveLength(SKUS - start.from);
+		fail("before", READS, "state");
+		for (const minute of [1, 2]) {
+			expect(leg(await tick(minute, FREE), "order-sku-index")).toMatchObject({ deferred: true });
+		}
+		expect(await place()).toEqual(start);
+		expect(await pointersMissing()).toEqual(missing);
+
+		recover();
+		// Every pointer it writes now is one that was missing: none is checked again.
+		const { count } = leg(await tick(3, FREE), "order-sku-index");
+		expect(count).toBeGreaterThan(0);
+		expect(await place()).toEqual({ orderId: start.orderId, from: start.from + count });
+		await finish(4);
+		expect(await pointersMissing()).toEqual([]);
+	});
+
+	test("a place that could not be saved costs a repeat of that part, not the order", async () => {
+		await tick(0, FREE);
+		const start = await place();
+		fail("before", SAVES, "state");
+		expect(leg(await tick(1, FREE), "order-sku-index").count).toBeGreaterThan(0);
+		expect(await place()).toEqual(start);
+
+		recover();
+		await finish(2);
+		expect((await place()).from).toBe(SKUS);
+		expect(await pointersMissing()).toEqual([]);
 	});
 });
 

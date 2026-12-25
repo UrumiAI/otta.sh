@@ -44,8 +44,6 @@
  * the order ledger + totals right.
  */
 import {
-	CART_COOKIE_NAME,
-	CART_COOKIE_PATH,
 	STOREFRONT_CHECKOUT_SUMMARY_ROUTE,
 	type CheckoutSummaryRouteResult,
 } from "@urumi.ai/otta-plugin";
@@ -55,6 +53,7 @@ import { env } from "virtual:emdash/env";
 import RegionPicker from "../../components/RegionPicker.astro";
 import Storefront from "../../layouts/Storefront.astro";
 import { checkoutEmailNote, signedInEmail } from "../../lib/account.js";
+import { dropCartCookie, readCartId } from "../../lib/cart-cookie.js";
 import { keepPrivate } from "../../lib/no-store.js";
 import { checkoutDropsCartCookie, checkoutEntryRedirect } from "../../lib/checkout-redirect.js";
 import { resumeHref } from "../../lib/checkout-resume.js";
@@ -107,7 +106,7 @@ keepPrivate(Astro);
    preloads. `same-origin`, not `no-referrer` — see the meta's comment. */
 Astro.response.headers.set("Referrer-Policy", "same-origin");
 
-const cartId = Astro.cookies.get(CART_COOKIE_NAME)?.value;
+const cartId = readCartId(Astro.cookies);
 const error = Astro.url.searchParams.get("error");
 /** Trimmed, case kept. A code over the plugin's cap is refused HERE (as not
  *  found) and never dispatched. */
@@ -119,7 +118,7 @@ const destinationRead = readDestinationParams(Astro.url);
 const method = destinationRead.methodDropped ? undefined : readMethodParam(Astro.url);
 
 const result =
-	cartId !== undefined && cartId.length > 0
+	cartId !== undefined
 		? await dispatchOttaRoute<CheckoutSummaryRouteResult>(
 				getPublicPluginApiRouteHandler(Astro.locals),
 				STOREFRONT_CHECKOUT_SUMMARY_ROUTE,
@@ -136,8 +135,9 @@ const result =
 			)
 		: null;
 
-/* A cookie naming no cart is dropped on the way to /cart (#610). */
-if (checkoutDropsCartCookie(result)) Astro.cookies.delete(CART_COOKIE_NAME, { path: CART_COOKIE_PATH });
+/* A cookie naming no cart is dropped on the way to /cart (#610) — that cart only,
+   never one another tab has set since (#626). */
+if (cartId !== undefined && checkoutDropsCartCookie(result)) dropCartCookie(Astro.cookies, cartId);
 
 /* A BUSY summary (already retried once) deliberately takes the same 303 to
    /cart?error=BUSY as every other non-renderable state, NOT a 503 here: /checkout

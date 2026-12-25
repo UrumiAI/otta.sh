@@ -29,6 +29,8 @@ describe("applyCartCookie", () => {
 			set(name, value, options) {
 				calls.push({ name, value, options: { ...options } });
 			},
+			get: () => undefined,
+			delete: () => {},
 		};
 
 		applyCartCookie(jar, descriptor);

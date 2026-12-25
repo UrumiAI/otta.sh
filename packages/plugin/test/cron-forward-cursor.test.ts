@@ -486,6 +486,59 @@ describe("order-sku-index over an instant far larger than one Free tick reads (#
 		expect(await missing(pointerIds)).toEqual([]);
 	}, 600_000);
 
+	/** Orders in a many-sku run: many times what one Free tick heals. */
+	const MANY_SKU_ORDERS = 60;
+	const MANY_SKU_WITHIN = 400;
+
+	// Forty: more than a whole Free tick could heal, so it is only ever done in parts.
+	for (const [skuCount, size, apart] of [
+		[4, MANY_SKU_ORDERS, false],
+		[8, MANY_SKU_ORDERS, false],
+		[40, 4, false],
+		[40, 4, true],
+	] as const) {
+		test(`orders of ${String(skuCount)} skus each ${apart ? "at instants of their own" : "at one instant"}: the leg finishes, never stopped at the ceiling (#798)`, async () => {
+			const stops: string[] = [];
+			vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+				const line = String(args[0]);
+				if (line.includes("order-sku-index stopped at the tick's query ceiling")) stops.push(line);
+			});
+			const orders = collectionOf<OrderDoc>(storage, ORDERS_COLLECTION);
+			const pointerIds: string[] = [];
+			for (let i = 0; i < size; i++) {
+				const at = new Date(BURST_AT.getTime() + (apart ? i * 1000 : 0));
+				const tag = `many-${String(i).padStart(3, "0")}`;
+				const placed = await placeOrder(storage, tag, new Date(NOW.getTime() + DAY_MS), at);
+				const doc = await orders.get(placed.id);
+				const line = doc?.items[0];
+				if (doc === null || line === undefined) throw new Error(`no order ${placed.id}`);
+				const skus = Array.from({ length: skuCount }, (_, n) =>
+					n === 0 ? placed.sku : `${placed.sku}-${String(n)}`,
+				);
+				await orders.put(placed.id, {
+					...doc,
+					items: skus.map((sku) => ({ ...line, sku: toSku(sku) })),
+				});
+				await collectionOf(storage, ORDER_SKU_INDEX_COLLECTION).delete(
+					orderSkuIndexId(placed.sku.toLowerCase(), placed.id),
+				);
+				pointerIds.push(...skus.map((sku) => orderSkuIndexId(sku.toLowerCase(), placed.id)));
+			}
+			const { ticks, relapses, trail } = await ticksToFinish(
+				"order-sku-index",
+				"kv",
+				MANY_SKU_WITHIN,
+			);
+			expect(stops, trail).toEqual([]);
+			expect(
+				ticks,
+				`not finished inside ${String(MANY_SKU_WITHIN)} Free ticks\n${trail}`,
+			).not.toBeNull();
+			expect(relapses, `ran incomplete again after finishing\n${trail}`).toEqual([]);
+			expect(await missing(pointerIds)).toEqual([]);
+		}, 600_000);
+	}
+
 	test("a place found as the last row a tick reads is not read to again from the start next tick (#794 review)", async () => {
 		// From a cursor an older release stored (no page cursor), the place is found by
 		// reading the instant's pages from its first row. When it is the last row of the
