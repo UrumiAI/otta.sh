@@ -13,9 +13,11 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 
 PLUGIN = "otta"
 COLLECTIONS = (
@@ -149,13 +151,18 @@ def local_summary(db):
 
 
 def copy(wrangler, path):
+    if os.path.lexists(path):
+        raise FileExistsError
     before = summary(wrangler.query(SUMMARY))
     if not before:
         raise Failed("the database has no Otta stock documents; check the database name")
-    # Private to this user, and never over an existing file.
-    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    # The copy gets its name only once it is checked, so a run that is killed cannot leave
+    # a file that looks finished. mkstemp makes it private to this user.
+    handle, name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".partial", dir=path.parent)
+    os.close(handle)
+    partial = Path(name)
     try:
-        with closing(sqlite3.connect(path)) as db:
+        with closing(sqlite3.connect(partial)) as db:
             db.execute("PRAGMA journal_mode = MEMORY")  # Leave no file beside the copy.
             with db:
                 db.execute(SCHEMA)
@@ -167,8 +174,11 @@ def copy(wrangler, path):
             raise Changed("documents changed while they were being copied")
         if copied != before:
             raise Failed("the copy does not match the database")
+        # Never over an existing file: take the name first, then fill it.
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.replace(partial, path)
     except BaseException:
-        path.unlink()
+        partial.unlink(missing_ok=True)
         raise
     return copied
 
@@ -207,7 +217,16 @@ def report_command(output, rows, size):
     return shlex.join(command)
 
 
+def stop(number, _frame):
+    raise Failed(f"stopped by signal {number}")
+
+
 def main():
+    # Clean up when the terminal closes or the process is ended, unless told to ignore it.
+    for name in ("SIGHUP", "SIGTERM"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+            signal.signal(number, stop)
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", maxsplit=1)[0])
     parser.add_argument("database", help="the D1 database name in the Wrangler configuration")
     parser.add_argument("output", type=Path, help="the SQLite file to create")
@@ -236,7 +255,7 @@ def main():
     except FileExistsError:
         print(f"FAILED: {args.output} already exists; choose another name", file=sys.stderr)
         return 2
-    except (Failed, OSError, sqlite3.Error) as failure:
+    except Exception as failure:  # Exit 1 would read as CHANGED.
         print(f"FAILED: {failure}", file=sys.stderr)
         return 2
     rows = sum(numbers[0] for numbers in copied.values())

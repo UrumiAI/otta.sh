@@ -685,6 +685,32 @@ test.each([
 	},
 );
 
+test("accepts a rename whose units were partly sold before its retry wrote the ledger", async () => {
+	const h = makeProductCommerceHarness(db.storage);
+	const pid = productId("sold-midway");
+	const [from, to] = [sku("sold-from"), sku("sold-to")];
+	const row = await h.store.upsert({ productId: pid, sku: from }, idempotencyKey("create"));
+	await h.seedStock(from, 5);
+	const rename = (storage: StorageAccess) =>
+		makeProductCommerceHarness(db.storage, { storageForStore: storage }).store.updateCommerceFields(
+			{ productId: pid, sku: to },
+			idempotencyKey("rename"),
+			row.updatedAt.toISOString(),
+		);
+	// The target has its units; the write that clears the source's stamp dies.
+	const clear = failCall(h.inventoryDocs, nthCall(2, onId(from, isUpdateWrite)), {
+		mode: "instead",
+	});
+	await expect(
+		rename(withCollection(db.storage, INVENTORY_COLLECTION, clear.collection)),
+	).rejects.toBeInstanceOf(InjectedCrashError);
+	const inventory = store();
+	await inventory.commit(await reserve(inventory, to, "sale", 1));
+	await expect(rename(db.storage)).resolves.toMatchObject({ ok: true });
+	expect(await h.onHandOf(to)).toBe(4);
+	report(await snapshot(), 0);
+});
+
 test("asks for no allocation review when a claim stopped before it allocated anything", async () => {
 	const h = makeProductCommerceHarness(db.storage);
 	const id = productId("product");

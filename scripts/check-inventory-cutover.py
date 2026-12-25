@@ -88,7 +88,7 @@ def read_snapshot(path, plugin, max_rows, max_bytes, out):
         db.set_progress_handler(lambda: time.monotonic() >= out.deadline, 1000)
         # Require the actual storage table. A similarly named view can hide rows.
         if db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_plugin_storage'"
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_plugin_storage'"
         ).fetchone() is None:
             raise ValueError("missing EmDash _plugin_storage table")
         fields = {row[1]: row[5] for row in db.execute("PRAGMA table_info('_plugin_storage')")}
@@ -227,9 +227,9 @@ def valid_rename_ledger(ident, row):
         and text(row.get("createdAt")) and units(row.get("qty"), 1)
         and units(row.get("resultOnHand")) and (
             (endpoints.startswith(f"{sku}->") and row["resultOnHand"] == 0)
-            if direction == "rename_out" else (
-                endpoints.endswith(f"->{sku}") and row["resultOnHand"] >= row["qty"]
-            )
+            # A retry records the target's count as it finds it. Some of the units it
+            # brought may have been sold by then, so the count can be below qty.
+            if direction == "rename_out" else endpoints.endswith(f"->{sku}")
         )
     )
 
@@ -675,6 +675,9 @@ def main():
         inspect(rows, args.now, findings)
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(json.dumps({"status": "inconclusive", "error": str(exc)}))
+        return 2
+    except Exception as exc:  # Exit 1 would read as a finished report.
+        print(json.dumps({"status": "inconclusive", "error": f"unexpected {type(exc).__name__}"}))
         return 2
     print(json.dumps({
         "status": "review" if findings.counts else "no_findings",

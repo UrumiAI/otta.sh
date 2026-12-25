@@ -13,8 +13,8 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { idempotencyKey } from "@urumi.ai/otta-domain";
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
@@ -45,7 +45,7 @@ const REPORT = scriptAt("check-inventory-cutover.py");
 
 /** Answers like `wrangler d1 execute --json`, and can write or fail before the Nth call. */
 const STAND_IN = `
-import json, os, sqlite3, sys
+import json, os, sqlite3, sys, time
 args = sys.argv[1:]
 with open(os.environ["LOG"], "a+") as log:
     log.write(json.dumps(args) + "\\n")
@@ -56,6 +56,9 @@ db.row_factory = sqlite3.Row
 if os.environ.get("AT") == str(call):
     if "WRITE" in os.environ:
         db.execute(os.environ["WRITE"])
+    if "SIGNAL" in os.environ:
+        os.kill(os.getppid(), int(os.environ["SIGNAL"]))
+        time.sleep(10)
     if "ANSWER" in os.environ:
         print(os.environ["ANSWER"])
         raise SystemExit(int(os.environ["STATUS"]))
@@ -319,6 +322,7 @@ test.each([
 	["an unsuccessful query", answer({ success: false }), "0", "successful query"],
 	["a query that wrote", answer({ meta: { rows_written: 1 } }), "0", "reported as a write"],
 	["a page cut short", answer({}), "0", "does not match"],
+	["a row that is not an object", answer({ results: [1] }), "0", "FAILED: "],
 	[
 		"a document that is not text",
 		answer({ results: [{ id: "A", data: [1], revision: "a" }] }),
@@ -333,6 +337,32 @@ test.each([
 	expect(run.stderr).toContain(message);
 	expect(existsSync(run.output)).toBe(false);
 });
+
+/** Files this run left beside the name it was given. */
+const besides = (run: Run) =>
+	readdirSync(directory).filter((name) => name.startsWith(`${basename(run.output)}.`));
+
+// Every document is in the local file by the last call, which compares the totals again.
+test.each(["SIGTERM", "SIGHUP", "SIGKILL"] as const)(
+	"leaves nothing that passes for a copy when %s stops it before the last check",
+	async (signal) => {
+		await insert("inventory", "A", "{}");
+		const from = await source();
+		const last = copy(from).calls.length;
+		const run = copy(from, { AT: String(last), SIGNAL: String(constants.signals[signal]) });
+		expect(run.calls).toHaveLength(last);
+		expect(run.stdout).toBe("");
+		expect(existsSync(run.output)).toBe(false);
+		if (signal === "SIGKILL") {
+			// Nothing can clean up after this one, so what is left must not look finished.
+			expect(besides(run)).toEqual([expect.stringMatching(/\.partial$/)]);
+			return;
+		}
+		expect(run.status).toBe(2);
+		expect(run.stderr).toContain("FAILED: stopped by");
+		expect(besides(run)).toEqual([]);
+	},
+);
 
 test("refuses an empty store, a missing Wrangler and a file that is already there", async () => {
 	const empty = copy(await source());
