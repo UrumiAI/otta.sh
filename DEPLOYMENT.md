@@ -1908,7 +1908,13 @@ allowance left for it, and on Paid the 600 preset leaves 400 of the 1000.
   own work in the same event (its executor, scheduled publishing, cleanup, heartbeat) about 20
   of the 50. Watch the `cron sweep used N of 30 queries` lines: a store whose ticks are
   routinely full, with `deferred to the next tick` naming the same legs minute after minute, or
-  with expiry lag growing after a sale, needs Workers Paid — not a higher Free number.
+  with expiry lag growing after a sale, needs Workers Paid — not a higher Free number. A hold
+  release starts only when the tick has room for the dearest one, 22 calls with the reads that
+  find it, so it is not cut off part-way. That is all an idle Free tick has left: in simulation
+  20 expired holds take 26 ticks to release, two more than before the cart scan kept its place.
+- **Never set 31, 32 or 33.** Above 30, four calls are kept back to record provider calls, so
+  these leave the legs less than 30 does. In the same simulation the 20 holds take about 80
+  ticks. 34 is back to 26.
 - **On Workers Paid, choose 600.** That clears tens of expiries and emails a tick and leaves 400
   of D1's 1000 per-invocation queries for the host. Anything up to 900 is accepted, for a store
   that measured its host share; past that the 9.5 s time budget, not the query count, ends a
@@ -1945,7 +1951,9 @@ when it did work or has more left, nothing when idle, and one `console.error` on
 an optimization — a coupling that spans two aggregates is made idempotently completable
 rather than transactional, so **a missing sweeper is a correctness bug**. Do not relax the
 site's cron: the task is due every minute, so a slower trigger directly lengthens how long an
-expired hold keeps stock off sale and how long a queued email waits.
+expired hold keeps stock off sale and how long a queued email waits. With five minutes or more
+between ticks the cart scan also loses its saved place every time and starts from the first page,
+so expired holds behind a long run of interrupted adds may never get their turn.
 
 **Scaling.** Commerce truth is one document per aggregate in the site's D1 database, written
 by compare-and-set; every command carries an idempotency key the store enforces once-only,
