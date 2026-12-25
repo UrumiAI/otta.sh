@@ -252,6 +252,8 @@ def tax_steps(state, classes, omit):
             yield writer_step("crashes", (5, 0, 0, None))
         if phase == 0 and not state.rates[cls]:
             yield writer_step("pins class", (1, state.revisions[cls], 0, None))
+        # No check covers this zone guard. Without it, registering would recreate a
+        # deleted zone, and recreation is excluded above.
         elif phase == 1 and state.zone:
             yield writer_step("pins zone", (2, revision, state.zone, state.marker))
         elif phase == 2:
@@ -353,11 +355,12 @@ def claim_handoff(omit_fence):
 schedules, dual_owner = claim_handoff(omit_fence=False)
 if dual_owner is not None:
     raise AssertionError(f"{PROPOSED} guarded rate-id takeover: " + " → ".join(dual_owner))
-print(f"checked {PROPOSED} guarded rate-id takeover: {schedules} schedules, no old embed after takeover")
+print(f"checked {PROPOSED} guarded rate-id takeover: {schedules} schedules, no old rate under a new owner")
 _, dual_owner = claim_handoff(omit_fence=True)
 if dual_owner is None:
     raise AssertionError("negative control failed to expose unfenced rate-id takeover")
-print(f"counterexample {PROPOSED} rate-id takeover without its fence: " + " → ".join(dual_owner))
+print(f"counterexample {PROPOSED} rate-id takeover without its fence: "
+      + " → ".join(step for step in dual_owner if step != "fence"))
 
 
 # PROPOSED rate-id settlement: promote only the claim revision this create wrote.
@@ -505,10 +508,12 @@ prove(f"{PROPOSED} settlement starts without a decision", And(0 <= opening, open
       settlement_valid(initial))
 # A write lands only on the revision it read. That is an assumption about storage:
 # dropping this guard from a step below would not make that step's proof fail. The
-# proof about opposing cart requests, further down, does use it.
+# proofs about opposing cart requests and adoption, further down, do use it.
 live_revision = pinned == s.revision
 normal_terminal = Or(requested == COMMITTED, requested == RELEASED)
 decided_cart = remove_hold(s, requested, marker=requested, decisions=s.decisions + 1)
+can_adopt = And(live_revision, s.hold == CART, s.key == OK)
+adopted_cart = sku_write(s, hold=ADOPTED, adopted=True)
 settlement_steps = [
     # Key and index CAS are first-writer-wins. If a refusal wins while a reserve
     # writer is parked after reading the key, a temporary cart hold can still
@@ -519,8 +524,7 @@ settlement_steps = [
      sku_write(s, hold=CART, free=s.free - qty, units=qty)),
     ("settlement reserve success", And(s.key == CLAIMED, s.hold == CART), replace(s, key=OK)),
     ("settlement reserve refusal", s.key == CLAIMED, replace(s, key=REJECTED)),
-    ("settlement adopt", And(live_revision, s.hold == CART, s.key == OK),
-     sku_write(s, hold=ADOPTED, adopted=True)),
+    ("settlement adopt", can_adopt, adopted_cart),
     # Adjusting only a cart hold is policy. An adopted hold would conserve units too.
     ("settlement adjust", And(live_revision, s.hold == CART,
                               qty > 0, qty <= s.free + s.units),
@@ -547,8 +551,18 @@ settlement_steps = [
      remove_hold(s, s.index)),
     ("settlement crash or refused CAS", True, s),
 ]
+# The invariant alone would accept a commit whose units went back to free stock. So
+# check the units too: only these two steps settle a successful hold, and the winner
+# decides whether its units are sold or returned. No other step may change the sold count.
+settled_by = {"settlement cart CAS": requested, "settlement prune index winner": s.index}
 for name, guard, successor in settlement_steps:
-    prove(f"{PROPOSED} {name}", And(settlement_valid(s), guard), settlement_valid(successor))
+    if name in settled_by:
+        committed = settled_by[name] == COMMITTED
+        moved = And(successor.sold == s.sold + If(committed, s.units, 0),
+                    successor.free == s.free + If(committed, 0, s.units))
+    else:
+        moved = successor.sold == s.sold
+    prove(f"{PROPOSED} {name}", And(settlement_valid(s), guard), And(settlement_valid(successor), moved))
 
 
 def counterexample(name, scenario, property_holds):
@@ -560,12 +574,12 @@ def counterexample(name, scenario, property_holds):
     print("counterexample", name)
 
 
-# Expiry lists a reservation only while its index is undecided. Returning refused
-# units before recording the refusal keeps them findable if the writer stops between
-# the two. This covers one writer's own rollback. If a second caller adds its hold
-# after the refusal is fully recorded and then stops, expiry misses those units. A
-# retry of the same reserve may return them, but the cart refuses that retry after
-# checkout. settlement_valid permits this state.
+# Expiry lists a reservation only while its index is undecided, apart from one whose
+# expiry was already claimed. Returning refused units before recording the refusal
+# keeps them findable if the writer stops between the two. This covers one writer's own
+# rollback. If a second caller adds its hold after the refusal is fully recorded and
+# then stops, expiry misses those units. A retry of the same reserve may return them,
+# but the cart refuses that retry after checkout. settlement_valid permits this state.
 def findable(s):
     return Or(s.hold == NONE, s.index == UNDECIDED)
 
@@ -609,8 +623,8 @@ prove(f"{PROPOSED} settlement opposing cart requests cannot both win the same SK
       ))
 
 
-# Concrete crash and stale deliveries. These states come from the transitions
-# above rather than from the invariants being tested.
+# Concrete crash and stale deliveries. These states are built by hand from the same
+# helpers as the steps above, not taken from settlement_steps.
 start = Settlement(0, NONE, CLAIMED, UNDECIDED, UNDECIDED, 3, 0, 0, 0, 0, False)
 reserved = sku_write(start, hold=CART, free=2, units=1)
 cart = replace(reserved, key=OK)
@@ -628,7 +642,9 @@ counterexample(f"{PROPOSED} settlement without archive before compaction, commit
                And(opening == 3, settlement_valid(paid)), settlement_valid(unwitnessed))
 adopted = sku_write(cart, hold=ADOPTED, adopted=True)
 blind_release = remove_hold(adopted, RELEASED, marker=RELEASED, decisions=1)
-prove(f"{PROPOSED} settlement adoption invalidates old cart release CAS", True, adopted.revision != cart.revision)
+# A cart release that read the hold before adoption still has the old revision pinned.
+prove(f"{PROPOSED} settlement adoption invalidates old cart release CAS",
+      And(settlement_valid(s), can_adopt), adopted_cart.revision != pinned)
 counterexample(f"{PROPOSED} settlement without SKU revision check, stale cart release destroys adopted hold",
                And(opening == 3, settlement_valid(adopted)), settlement_valid(blind_release))
 
