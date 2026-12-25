@@ -98,6 +98,7 @@ import {
 	MIN_BACKGROUND_WORK,
 } from "../src/cron/background-work-setting.js";
 import {
+	batchesFor,
 	CRITICAL_LEGS,
 	INDEX_LAYOUT,
 	minimumQueryBudget,
@@ -806,13 +807,13 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		}
 		await hold(b, "B1");
 		const tail = await addCart("tail");
+		// The page this budget's tick asks for. B, the tail and the later carts fill one
+		// after A, with a cart to spare.
+		const pageSize = batchesFor(config.queries ?? DEFAULT_BACKGROUND_WORK).expiry + 1;
 		if (config.rejectSecondBoundary === true) {
-			for (const id of [
-				tail,
-				await addCart("later-1"),
-				await addCart("later-2"),
-				await addCart("later-3"),
-			]) {
+			const later = [tail];
+			while (later.length < pageSize) later.push(await addCart(`later-${later.length}`));
+			for (const id of later) {
 				await docs.put(id, { ...(await docs.get(id))!, holdExpiresAt: clock.now().toISOString() });
 			}
 		} else await hold(tail, "tail");
@@ -830,7 +831,7 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 				: undefined;
 		const rejected =
 			config.rejectSecondBoundary === true
-				? (await carts.readExpiryPage(now.toISOString(), 4, afterA)).cursor
+				? (await carts.readExpiryPage(now.toISOString(), pageSize, afterA)).cursor
 				: source.cursor;
 		if (config.rejectSecondBoundary === true) {
 			expect(afterA).toBeTypeOf("string");
@@ -1355,9 +1356,29 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		}
 	});
 
-	test("cursor rejection leaves the earlier untried candidate's valid continuation intact", async () => {
+	test("the next page waits when the holds already found need the calls left", async () => {
 		const h = await displacedFixture({
 			queries: 100,
+			secondCandidate: true,
+			rejectSecondBoundary: true,
+		});
+		try {
+			await h.seed({ cartId: h.a, direct: true, suffix: { ids: [h.a], next: h.afterA } });
+			const first = await h.run();
+			const listed = first.trace.slice(0, first.trace.indexOf("cart_mutation_index.get A1"));
+			// A1, A2 and B1 are found in one page read. A second would leave too few calls for them.
+			expect(listed).toContain("reservation_keys.get B1");
+			expect(listed.filter((call) => call === "carts.query")).toHaveLength(1);
+			expect(first.expiry.count).toBe(3);
+		} finally {
+			await h.close();
+		}
+	});
+
+	test("cursor rejection leaves the earlier untried candidate's valid continuation intact", async () => {
+		const h = await displacedFixture({
+			// Room to read a second page with three holds found.
+			queries: 140,
 			secondCandidate: true,
 			rejectOutgoing: true,
 			rejectSecondBoundary: true,
@@ -1413,6 +1434,61 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		},
 		120_000,
 	);
+
+	// The floors are what a tick released before the listing also read each hold's SKU.
+	// Listing more holds than the tick has time to release costs releases.
+	test.each([
+		{ delay: 40, floor: 13 },
+		{ delay: 60, floor: 7 },
+		{ delay: 80, floor: 4 },
+	])(
+		"a paid tick releases what it lists when each storage call takes $delay ms",
+		async ({ delay, floor }) => {
+			const time = new SimulatedClock();
+			const h = await fixture("healthy", (base) => slowStorage(base, time, delay), 600);
+			try {
+				for (let n = 0; n < 45; n++) {
+					const id = await h.carts.create(currency("USD"));
+					const sku = `PLAIN-${n}`;
+					await h.inventory.seedOnHand(toSku(sku), 1);
+					await h.carts.claimMutation({ cartId: id, key: idempotencyKey(sku), kind: "add" });
+					await h.attach(sku, sku, await h.reserve(sku, sku), id);
+				}
+				const released: number[] = [];
+				for (let n = 0; n < 3; n++) {
+					time.reset();
+					const summary = await h.tickSummary("fresh", time.read);
+					expect(time.elapsed()).toBeLessThanOrEqual(SWEEP_TICK_BUDGET_MS);
+					released.push(outcome(summary, "expire-holds").count);
+				}
+				// The first tick also runs the maintenance scans.
+				expect(Math.min(...released.slice(1))).toBeGreaterThanOrEqual(floor);
+			} finally {
+				await h.db.close();
+			}
+		},
+	);
+
+	test("a paid tick releases every hold it found ahead of a long run of waiting adds", async () => {
+		const h = await fixture("healthy", undefined, 600);
+		try {
+			for (let n = 0; n < 12; n++) {
+				const id = await h.carts.create(currency("USD"));
+				const sku = `AHEAD-${n}`;
+				await h.inventory.seedOnHand(toSku(sku), 1);
+				await h.carts.claimMutation({ cartId: id, key: idempotencyKey(sku), kind: "add" });
+				await h.attach(sku, sku, await h.reserve(sku, sku), id);
+			}
+			const waiting = await h.carts.create(currency("USD"));
+			for (let n = 0; n < 400; n++) {
+				const key = idempotencyKey(`waiting-${n}`);
+				await h.carts.claimMutation({ cartId: waiting, key, kind: "add" });
+			}
+			expect(await h.tick()).toMatchObject({ count: 12, incomplete: true });
+		} finally {
+			await h.db.close();
+		}
+	});
 
 	test("a run of displaced carts does not hold a paid tick to one cart", async () => {
 		const h = await fixture("healthy", undefined, 600);

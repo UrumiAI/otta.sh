@@ -1880,9 +1880,10 @@ export async function runCommerceSweeps(
 					isRefusal: isSweepQueryCeilingError,
 					clearedCursor: clearedCartCursor,
 					canReadMore: (candidates) => {
-						const calls = 1 + (candidates > 0 ? unit : 0);
-						// Fresh page and point reads must leave the full reserve once a flip is queued,
-						// even if the learned gate clamps its estimate to its starting room.
+						// Room is kept to flip every hold already found: a listing that spends it only
+						// finds the same holds again next tick. Checked here as well because the
+						// learned gate clamps its estimate to its starting room.
+						const calls = 1 + candidates * unit;
 						if (calls > Math.min(legBudget.remainingQueries(), budget.headroom())) {
 							legBudget.stopped = true;
 							return false;
@@ -1920,7 +1921,7 @@ export async function runCommerceSweeps(
 								}
 							},
 							shouldContinueListing: (calls = 1, candidates = 0) =>
-								canList(calls + (candidates > 0 ? unit : 0)),
+								canList(calls + candidates * unit),
 						},
 					);
 					return batchOutcome(result, undefined, scan.incomplete === true || legBudget.stopped);
