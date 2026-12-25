@@ -524,8 +524,9 @@ holds a cart and entry, the unvisited IDs from its source page and that page's
 outgoing host cursor or end marker. A listing can reuse its own due check's page.
 Both passes use the tick's page size. After reading settings, the listing checks
 the current time and call budgets before each fresh page query or point read. If
-recently due carts displaced a saved ID, the listing can point-read that cart
-once, with room for a hold already collected. If the lookup has to wait, the next eligible
+recently due carts displaced a saved ID, the listing can point-read that cart, and
+the displaced ones after it, while each read still leaves room for a hold already
+collected. If a lookup has to wait, the next eligible
 listing can start with that cart lookup. An absent or ineligible cart leaves its
 saved successors reachable. The scan continues from the original outgoing boundary
 after the saved slots, then wraps at the end. Newly due work behind the position

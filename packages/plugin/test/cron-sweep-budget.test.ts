@@ -1206,16 +1206,19 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 				else await h.docs.put(id, { ...data, holdExpiresAt: null });
 			}
 			const first = await h.run();
-			expect(first.expiry).toMatchObject({ count: 0, incomplete: true });
-			expect(first.trace.filter((call) => call.startsWith("carts."))).toEqual([
+			expect(first.expiry).toMatchObject({ count: 0 });
+			// The slow settings read leaves pass one no time for A. Pass two reads it, then B.
+			expect(
+				first.trace.filter((call) => call.startsWith("carts.") || call.startsWith("settings.")),
+			).toEqual([
 				"carts.query",
+				"settings.get store",
+				"settings.get store",
 				"carts.get A",
+				"carts.get B",
+				"carts.query",
 			]);
-			expect(first.position).toMatchObject({
-				cartId: h.b,
-				direct: true,
-				suffix: { ids: [h.b], next: h.initial.suffix?.next },
-			});
+			expect(first.position).toBeUndefined();
 		} finally {
 			await h.db.close();
 		}
@@ -1410,6 +1413,34 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		},
 		120_000,
 	);
+
+	test("a run of displaced carts does not hold a paid tick to one cart", async () => {
+		const h = await fixture("healthy", undefined, 600);
+		try {
+			const ids: string[] = [];
+			for (let n = 0; n < 6; n++) {
+				const id = await h.carts.create(currency("USD"));
+				ids.push(id);
+				for (const line of ["a", "b"]) {
+					const sku = `DISPLACED-${n}-${line}`;
+					const key = `displaced-${n}-${line}`;
+					await h.inventory.seedOnHand(toSku(sku), 1);
+					await h.carts.claimMutation({ cartId: id, key: idempotencyKey(key), kind: "add" });
+					await h.attach(sku, key, await h.reserve(sku, key), id);
+				}
+			}
+			await h.bookmarks.set(
+				stateKey,
+				JSON.stringify({
+					savedAt: h.now.toISOString(),
+					cartExpiryPosition: { cartId: ids[0], direct: true, suffix: { ids, terminal: true } },
+				}),
+			);
+			expect(await h.tick()).toMatchObject({ count: 12 });
+		} finally {
+			await h.db.close();
+		}
+	});
 
 	test("a checked-out cart with many stale lines eventually reaches its live sibling and another cart", async () => {
 		const h = await fixture();

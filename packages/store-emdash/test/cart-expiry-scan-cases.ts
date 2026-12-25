@@ -385,10 +385,8 @@ export function cartExpiryScanCases(bound: {
 					suffix: { ids: [saved!.id, boundary!.id], next: page.cursor },
 				} as CartExpiryPosition,
 			};
-			for (const expected of [savedId, laterId]) {
-				const result = await tick(h, scan, { limit: 2, pageSize: 1 });
-				expect(result.holds).toEqual([expected]);
-			}
+			const result = await tick(h, scan, { limit: 3, pageSize: 1 });
+			expect(result.holds).toEqual([savedId, laterId]);
 			expect(scan.position).toBeUndefined();
 			expect((await tick(h, scan, { pageSize: 1 })).won).toBe(1);
 		});
@@ -443,13 +441,30 @@ export function cartExpiryScanCases(bound: {
 				storage: withCollection(bound.storage, CARTS_COLLECTION, fault),
 			});
 			expect(result).toMatchObject({
-				won: 0,
+				won: 1,
 				error: { message: "could not read a saved cart expiry slot" },
 			});
-			expect(scan.position).toMatchObject({ cartId: live.cartId, direct: true });
-			expect(await tick(h, scan)).toMatchObject({ won: 1 });
 			expect(await stockOf(live.stock)).toEqual(RETURNED);
 			expect(await stockOf(unreadable.stock)).toEqual(HELD);
+		});
+
+		it("reads one displaced cart after another while the listing has calls for them", async () => {
+			const h = makeCartHarness(bound.storage);
+			const adds: Add[] = [];
+			for (let n = 0; n < 4; n++) adds.push(await heldAdd(h, `DISPLACED-${n}`));
+			h.advance(PAST_TTL_MS);
+			const ids = adds.map(({ cartId }) => cartId);
+			const scan: { position?: CartExpiryPosition } = {
+				position: { cartId: ids[0]!, direct: true, suffix: { ids, terminal: true } },
+			};
+			// Each cart is one read and three to check its hold, so a listing fits two.
+			const first = await tick(h, scan, { limit: 10 });
+			expect(first).toMatchObject({ won: 2 });
+			expect(first.calls).toBeLessThanOrEqual(LISTING_CALLS);
+			expect(scan.position).toMatchObject({ cartId: ids[2], direct: true });
+			expect(await tick(h, scan, { limit: 10 })).toMatchObject({ won: 2 });
+			expect(scan.position).toBeUndefined();
+			for (const { stock } of adds) expect(await stockOf(stock)).toEqual(RETURNED);
 		});
 
 		it("reads the page from its start when the saved cart is no longer due", async () => {

@@ -670,7 +670,6 @@ export class EmdashCartStore implements CartStore {
 		const found = new Set<string>();
 		let start = scan?.position;
 		let cursor = start?.page;
-		let rescued = false;
 		let restarted = scan?.clearedCursor === true;
 		const readInputs = new Set<string>();
 		const canRead = () =>
@@ -750,11 +749,10 @@ export class EmdashCartStore implements CartStore {
 				if (data === undefined) {
 					direct = true;
 					setPosition(at(resumeEntry));
-					if (rescued || !canRead()) {
+					if (!canRead()) {
 						incomplete();
 						break walk;
 					}
-					rescued = true;
 					try {
 						data = (await this.#carts.get(id)) ?? undefined;
 					} catch (err) {
