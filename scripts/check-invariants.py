@@ -502,6 +502,10 @@ def remove_hold(s, terminal, **changes):
     )
 
 
+def decide_cart(s, terminal):
+    return remove_hold(s, terminal, marker=terminal, decisions=s.decisions + 1)
+
+
 s = settlement
 initial = Settlement(0, NONE, CLAIMED, UNDECIDED, UNDECIDED, opening, 0, 0, 0, 0, False)
 prove(f"{PROPOSED} settlement starts without a decision", And(0 <= opening, opening <= LIMIT),
@@ -511,7 +515,7 @@ prove(f"{PROPOSED} settlement starts without a decision", And(0 <= opening, open
 # proofs about opposing cart requests and adoption, further down, do use it.
 live_revision = pinned == s.revision
 normal_terminal = Or(requested == COMMITTED, requested == RELEASED)
-decided_cart = remove_hold(s, requested, marker=requested, decisions=s.decisions + 1)
+decided_cart = decide_cart(s, requested)
 can_adopt = And(live_revision, s.hold == CART, s.key == OK)
 adopted_cart = sku_write(s, hold=ADOPTED, adopted=True)
 settlement_steps = [
@@ -525,7 +529,8 @@ settlement_steps = [
     ("settlement reserve success", And(s.key == CLAIMED, s.hold == CART), replace(s, key=OK)),
     ("settlement reserve refusal", s.key == CLAIMED, replace(s, key=REJECTED)),
     ("settlement adopt", can_adopt, adopted_cart),
-    # Adjusting only a cart hold is policy. An adopted hold would conserve units too.
+    # Only a cart hold can be adjusted. Shrinking an adopted one could free units whose
+    # commit is already recorded on the index.
     ("settlement adjust", And(live_revision, s.hold == CART,
                               qty > 0, qty <= s.free + s.units),
      sku_write(s, units=qty, free=s.free + s.units - qty)),
@@ -551,18 +556,28 @@ settlement_steps = [
      remove_hold(s, s.index)),
     ("settlement crash or refused CAS", True, s),
 ]
-# The invariant alone would accept a commit whose units went back to free stock. So
-# check the units too: only these two steps settle a successful hold, and the winner
-# decides whether its units are sold or returned. No other step may change the sold count.
-settled_by = {"settlement cart CAS": requested, "settlement prune index winner": s.index}
+# The invariant alone would accept a commit whose units went back to free stock. So check
+# what each step records and what it leaves held. A step missing from these tables must
+# keep both. Free stock never changes under a recorded commit. With the invariant, that
+# settles where the units go: a commit sells them and any other outcome returns them.
+records = {"settlement cart CAS": requested, "settlement decide adopted on index": requested,
+           "settlement decide rollback on index": FAILED}
+leaves_held = {"settlement reserve": qty, "settlement adjust": qty, "settlement cart CAS": 0,
+               "settlement return refused units": 0, "settlement prune index winner": 0}
+
+
+def outcome(s):
+    return If(s.marker != UNDECIDED, s.marker, s.index)
+
+
 for name, guard, successor in settlement_steps:
-    if name in settled_by:
-        committed = settled_by[name] == COMMITTED
-        moved = And(successor.sold == s.sold + If(committed, s.units, 0),
-                    successor.free == s.free + If(committed, 0, s.units))
-    else:
-        moved = successor.sold == s.sold
-    prove(f"{PROPOSED} {name}", And(settlement_valid(s), guard), And(settlement_valid(successor), moved))
+    recorded_outcome = outcome(successor)
+    prove(f"{PROPOSED} {name}", And(settlement_valid(s), guard), And(
+        settlement_valid(successor),
+        recorded_outcome == records.get(name, outcome(s)),
+        successor.units == leaves_held.get(name, s.units),
+        Implies(recorded_outcome == COMMITTED, successor.free == s.free),
+    ))
 
 
 def counterexample(name, scenario, property_holds):
@@ -603,7 +618,7 @@ counterexample(f"{PROPOSED} settlement refusal recorded first hides units from e
 # removes the hold. The losing request must read the winner on retry: it sees
 # the SKU marker while it exists and the matching index even after compaction.
 first, second = Ints("first_terminal second_terminal")
-first_write = remove_hold(s, first, marker=first, decisions=s.decisions + 1)
+first_write = decide_cart(s, first)
 first_archive = replace(first_write, index=first_write.marker)
 first_compact = sku_write(first_archive, marker=UNDECIDED)
 prove(f"{PROPOSED} settlement opposing cart requests cannot both win the same SKU revision",
@@ -628,7 +643,7 @@ prove(f"{PROPOSED} settlement opposing cart requests cannot both win the same SK
 start = Settlement(0, NONE, CLAIMED, UNDECIDED, UNDECIDED, 3, 0, 0, 0, 0, False)
 reserved = sku_write(start, hold=CART, free=2, units=1)
 cart = replace(reserved, key=OK)
-paid = remove_hold(cart, COMMITTED, marker=COMMITTED, decisions=1)
+paid = decide_cart(cart, COMMITTED)
 archived = replace(paid, index=paid.marker)
 compacted = sku_write(archived, marker=UNDECIDED)
 prove(f"{PROPOSED} settlement crash replay after SKU commit can archive and compact", opening == 3,
@@ -641,7 +656,7 @@ unwitnessed = sku_write(paid, marker=UNDECIDED)
 counterexample(f"{PROPOSED} settlement without archive before compaction, committed outcome disappears",
                And(opening == 3, settlement_valid(paid)), settlement_valid(unwitnessed))
 adopted = sku_write(cart, hold=ADOPTED, adopted=True)
-blind_release = remove_hold(adopted, RELEASED, marker=RELEASED, decisions=1)
+blind_release = decide_cart(adopted, RELEASED)
 # A cart release that read the hold before adoption still has the old revision pinned.
 prove(f"{PROPOSED} settlement adoption invalidates old cart release CAS",
       And(settlement_valid(s), can_adopt), adopted_cart.revision != pinned)
