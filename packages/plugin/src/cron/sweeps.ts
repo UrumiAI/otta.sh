@@ -2886,12 +2886,13 @@ function countClaims<S extends object>(store: S, onClaim: () => void): S {
 
 /**
  * The context the tick runs on: the host's, with every storage, kv and egress
- * call counted against the query budget first. Built on the host context as a
- * PROTOTYPE so every other member (`cron`, and whatever a future host adds) reads
- * through unchanged.
+ * call counted against the query budget first. Every one but egress is timed too: the
+ * budget prices a storage unit at what storage costs, never at a provider's wait. Built
+ * on the host context as a PROTOTYPE so every other member (`cron`, and whatever a
+ * future host adds) reads through unchanged.
  */
 function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext {
-	const counted = <T extends object>(target: T): T =>
+	const counted = <T extends object>(target: T, timed = true): T =>
 		new Proxy(target, {
 			get(inner, prop, receiver) {
 				// The storage guard's repair walk reads past the meter (review A2): the
@@ -2903,7 +2904,8 @@ function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext 
 				if (typeof value !== "function") return value;
 				return (...args: unknown[]) => {
 					budget.countQuery();
-					return (value as (...a: unknown[]) => unknown).apply(inner, args);
+					const call = () => (value as (...a: unknown[]) => unknown).apply(inner, args);
+					return timed ? budget.timeStoreCall(call) : call();
 				};
 			},
 		});
@@ -2927,18 +2929,24 @@ function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext 
 			: {
 					async get(collection, id) {
 						charge(CONTENT_MISS_QUERIES);
-						const doc = await reader.get(collection, id);
+						const doc = await budget.timeStoreCall(
+							() => reader.get(collection, id),
+							CONTENT_READ_QUERIES,
+						);
 						if (doc !== null) charge(CONTENT_READ_QUERIES - CONTENT_MISS_QUERIES);
 						return doc;
 					},
 					list(collection, listOptions) {
 						charge(CONTENT_LIST_QUERIES);
-						return reader.list(collection, listOptions);
+						return budget.timeStoreCall(
+							() => reader.list(collection, listOptions),
+							CONTENT_LIST_QUERIES,
+						);
 					},
 				};
 	return Object.assign(Object.create(ctx) as PluginContext, {
 		kv: counted(ctx.kv),
-		http: counted(ctx.http),
+		http: counted(ctx.http, false),
 		...(storage === undefined ? {} : { storage }),
 		...(content === undefined ? {} : { content }),
 	});

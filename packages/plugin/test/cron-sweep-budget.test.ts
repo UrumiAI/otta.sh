@@ -288,6 +288,89 @@ describe("the tick's time budget", () => {
 		}
 	}, 120_000);
 
+	test("expired holds are still released while the email provider hangs", async () => {
+		const suffix = `hang-holds-${crypto.randomUUID()}`;
+		await seedExpiredHolds(suffix, 40);
+		const clock = new SimulatedClock();
+		const cursors = memoryCursors();
+		const start = Date.now();
+		const released: number[] = [];
+		for (let tick = 0; tick < 3; tick++) {
+			await placePaidOrder(`${suffix}-${tick}`);
+			clock.reset();
+			const summary = await runCommerceSweeps(
+				context(slowStorage(storage, clock, 20)),
+				SWEEP_TASK_NAME,
+				{
+					cursors,
+					queryBudget: 600,
+					now: new Date(start + tick * MINUTE_MS),
+					tickClock: clock.read,
+					emailSenderFactory: async (requestTimeoutMs) => ({
+						async send() {
+							const timeout = requestTimeoutMs();
+							clock.advance(Math.min(30_000, timeout));
+							throw new EmailSendTimeoutError(timeout);
+						},
+					}),
+				},
+			);
+			expect(clock.elapsed()).toBeLessThanOrEqual(SWEEP_TICK_BUDGET_MS);
+			released.push(outcome(summary, "expire-holds").count);
+		}
+		expect(Math.min(...released)).toBeGreaterThanOrEqual(8);
+	}, 120_000);
+
+	// The floors are what a tick released before the listing kept room for each hold it found.
+	test.each([
+		{ emails: 5, sendMs: 1000, delay: 10, floor: 16, through: "a sender" },
+		{ emails: 5, sendMs: 1000, delay: 10, floor: 16, through: "ctx.http" },
+		{ emails: 10, sendMs: 400, delay: 20, floor: 3, through: "a sender" },
+	])(
+		"$emails sends of $sendMs ms through $through leave a tick time to release holds at $delay ms a storage call",
+		async ({ emails, sendMs, delay, floor, through }) => {
+			const suffix = `slow-sends-${crypto.randomUUID()}`;
+			await seedExpiredHolds(suffix, 60);
+			const clock = new SimulatedClock();
+			const cursors = memoryCursors();
+			const ctx = context(slowStorage(storage, clock, delay));
+			const respond = async () => {
+				clock.advance(sendMs);
+				return new Response();
+			};
+			const host = { ...ctx, http: { ...ctx.http, fetch: respond } } as PluginContext;
+			const start = Date.now();
+			const released: number[] = [];
+			for (let tick = 0; tick < 3; tick++) {
+				for (let n = 0; n < emails; n++) await placePaidOrder(`${suffix}-${tick}-${n}`);
+				clock.reset();
+				const summary = await runCommerceSweeps(host, SWEEP_TASK_NAME, {
+					cursors,
+					queryBudget: 600,
+					now: new Date(start + tick * MINUTE_MS),
+					tickClock: clock.read,
+					// The factory is handed the tick's own context, as the real sender is.
+					emailSenderFactory: async (_requestTimeoutMs, tickCtx) => ({
+						async send() {
+							if (through === "ctx.http") await tickCtx.http!.fetch("https://mail.example.test/");
+							else await respond();
+						},
+					}),
+				});
+				expect(clock.elapsed()).toBeLessThanOrEqual(SWEEP_TICK_BUDGET_MS);
+				released.push(outcome(summary, "expire-holds").count);
+			}
+			expect(Math.min(...released)).toBeGreaterThanOrEqual(floor);
+			// Drain the rest so later cases start clean.
+			await runCommerceSweeps(
+				context(storage),
+				SWEEP_TASK_NAME,
+				baseOptions({ expiryBatchLimit: 100 }),
+			);
+		},
+		120_000,
+	);
+
 	test("a slow-but-working provider (2 s a send) DELIVERS — the send cap leaves room for it", async () => {
 		const suffix = `twosec-${crypto.randomUUID()}`;
 		await placePaidOrder(`${suffix}-1`);
@@ -901,7 +984,8 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 						trace.push(`${name}.${String(property)}${label ? ` ${label}` : ""}`);
 						if (name === "settings") {
 							settingsReads++;
-							if (settingsReads === 1 && config.slowSettings === true) ms += 4400;
+							// Past the leg's half of the tick, which only its second pass may go beyond.
+							if (settingsReads === 1 && config.slowSettings === true) ms += 4800;
 							if (settingsReads === config.slowSettingsRead) ms += 9600;
 						}
 						if (
@@ -1438,16 +1522,19 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 	// The floors are what a tick released before the listing also read each hold's SKU.
 	// Listing more holds than the tick has time to release costs releases.
 	test.each([
-		{ delay: 40, floor: 13 },
-		{ delay: 60, floor: 7 },
-		{ delay: 80, floor: 4 },
+		{ delay: 40, first: 40, floor: 13 },
+		{ delay: 60, first: 60, floor: 7 },
+		{ delay: 80, first: 80, floor: 4 },
+		// A cold database. One slow read must not set the price of the reads after it.
+		{ delay: 20, first: 2000, floor: 16 },
 	])(
-		"a paid tick releases what it lists when each storage call takes $delay ms",
-		async ({ delay, floor }) => {
+		"a paid tick releases what it lists when each storage call takes $delay ms, the first $first ms",
+		async ({ delay, first, floor }) => {
 			const time = new SimulatedClock();
-			const h = await fixture("healthy", (base) => slowStorage(base, time, delay), 600);
+			const slow = () => time.advance(time.elapsed() === 0 ? first : delay);
+			const h = await fixture("healthy", (base) => wrapCollections(base, slow), 600);
 			try {
-				for (let n = 0; n < 45; n++) {
+				for (let n = 0; n < 60; n++) {
 					const id = await h.carts.create(currency("USD"));
 					const sku = `PLAIN-${n}`;
 					await h.inventory.seedOnHand(toSku(sku), 1);

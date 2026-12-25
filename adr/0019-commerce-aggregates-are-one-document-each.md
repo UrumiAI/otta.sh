@@ -1810,6 +1810,14 @@ one passed over longest, runs ahead of `expire-holds` at most every fourth minut
 17 for a flip: the 14 of an ordinary one, two to archive another hold's decision on the SKU and one to
 finish an interrupted reserve. The per-tick bites are still sized from the ordinary flip.
 
+**The listing keeps room to release every hold it has found, and prices that room at what storage
+costs.** A listing that spends the time its releases need only finds the same holds again next tick.
+But a bigger reservation is also a bigger guess, and the guess was calls times the tick's elapsed time
+per call, which includes every wait on a provider: one email send hanging to its cap stopped the hold
+expiry for as long as the provider was down. A loop that only reads and writes storage is now priced
+at the tick's storage time per query, its slowest call left out. A loop that waits on a provider in
+every unit keeps the elapsed average.
+
 **Accepted costs.** An add that never resumes is read on every lap and its cart is never pruned.
 While it is there the cadence state is saved every minute, about 950 more rows a day than an idle
 store. With the bookmarks unreadable there is no place to resume from, so holds behind a long run of

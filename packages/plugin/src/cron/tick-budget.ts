@@ -117,6 +117,9 @@ export class TickBudget {
 	readonly #refused = new Set<string>();
 	#commitLeft = 0;
 	#overrun = 0;
+	/** The time spent in storage, kv and CMS calls, the queries they were charged, and
+	 *  the slowest of them (see `storeQueryMs`). */
+	readonly #store = { ms: 0, queries: 0, slowest: { ms: 0, queries: 0 } };
 
 	constructor(clock: () => number, startedAtMs: number, limits: TickBudgetLimits) {
 		this.#clock = clock;
@@ -166,6 +169,33 @@ export class TickBudget {
 		if (this.#currentLeg !== null) {
 			this.#byLeg.set(this.#currentLeg, (this.#byLeg.get(this.#currentLeg) ?? 0) + 1);
 		}
+	}
+
+	/** Make a storage, kv or CMS call charged as `queries`, and note how long it took. */
+	async timeStoreCall<T>(call: () => T | Promise<T>, queries = 1): Promise<T> {
+		const from = this.#clock();
+		try {
+			return await call();
+		} finally {
+			const ms = this.#clock() - from;
+			this.#store.ms += ms;
+			this.#store.queries += queries;
+			if (ms > this.#store.slowest.ms) this.#store.slowest = { ms, queries };
+		}
+	}
+
+	/**
+	 * What one storage query has cost this tick, ms. NOT the elapsed time over the calls
+	 * made: that charges a provider's silence to the database, so one email send hanging
+	 * to its cap priced a hold release at four seconds and stopped the hold expiry for as
+	 * long as the provider was down. The slowest call is left out for the same reason. A
+	 * cold database's first read says little about the reads after it.
+	 */
+	storeQueryMs(): number {
+		const { ms, queries, slowest } = this.#store;
+		const rest = queries - slowest.queries;
+		if (rest > 0) return (ms - slowest.ms) / rest;
+		return queries > 0 ? ms / queries : 0;
 	}
 
 	/** The most calls the tick may have made so far: the budget, less the call kept
@@ -333,6 +363,10 @@ export class LegBudget {
 	 * no unit has been seen (the FIRST unit of a loop is otherwise free, and one
 	 * hold flip is several calls). Bound, so it can be handed to a domain use-case
 	 * as-is.
+	 *
+	 * `minUnitMs` is for a loop whose every unit waits on a provider: the time that wait
+	 * needs at least. Such a loop's calls are priced at the tick's whole elapsed time per
+	 * call, waits included. Any other loop's are priced at what storage costs.
 	 */
 	gate(minUnitMs = 0, minUnitQueries = 1): (unitHint?: number) => boolean {
 		let last: { ms: number; queries: number } | undefined;
@@ -357,7 +391,8 @@ export class LegBudget {
 			// CALL estimate at the tick's observed cost per call — a slow store makes a
 			// fourteen-call hold flip slow, and admitting it on a zero estimate is how a
 			// tick overran its budget.
-			const perCallMs = now.queries > 0 ? now.ms / now.queries : 0;
+			const tickMs = now.queries > 0 ? now.ms / now.queries : 0;
+			const perCallMs = minUnitMs > 0 ? tickMs : this.#budget.storeQueryMs();
 			// A caller that can size THIS unit (an order's outstanding holds) says so.
 			const thisUnit = Math.min(cap, Math.max(unitQueries, unitHint ?? 0));
 			const ok = this.#fits(Math.max(unitMs, minUnitMs, thisUnit * perCallMs), thisUnit);
