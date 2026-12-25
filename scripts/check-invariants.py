@@ -16,7 +16,8 @@ and rate-id fences, and refusing an exhausted edit timestamp. Checks without tha
 describe rules main already follows, plus the unfenced tax zone race it still has.
 
 Not every guard in a model is checked. Some are policy, or rest on an argument
-written beside them, and the comments there say so.
+written beside them, and the comments there say so. Others are not marked: they
+state how storage behaves, or skip a step the invariant allows anyway.
 
 The solver proves each step keeps its invariant. The tax checks enumerate schedules.
 A counterexample is expected: it shows what fails without one rule.
@@ -56,7 +57,8 @@ def prove(name, assumptions, conclusion):
 
 # PROPOSED stock counts. main makes the same writes except that its restock does not
 # check for room, so the range below can be exceeded there. The induction needs every
-# step, so the whole model is labeled.
+# step, so the whole model is labeled. The SKU rename carry also adds to this count. It
+# has its own model below, and main does not check for room there either.
 # An atomic inventory revision remembers available and reserved units together.
 # 'net' is the opening count plus receipts minus removals and committed sales.
 # The range is an assumption on the initial data and a postcondition of each
@@ -89,6 +91,8 @@ for name, guard, da, dh, dn in [
 # successful inventory CAS operations for that key, including recorded refusals.
 # Other keys can fill the ring or evict this entry. A crash or rejected CAS is a
 # stutter. A retry must read a new revision. Claims are durable and never deleted.
+# The stock document exists throughout, so a claim that records an unknown SKU
+# without a stock write is outside this model.
 writes, = Ints("writes")
 present, recorded, full, fills, evicts = Bools("present recorded full fills evicts")
 
@@ -358,12 +362,15 @@ print(f"counterexample {PROPOSED} rate-id takeover without its fence: " + " → 
 
 # PROPOSED rate-id settlement: promote only the claim revision this create wrote.
 # The old embed already succeeded. Its live write overlaps a delete and same-id,
-# same-class replacement. The delete removes the embed; claim release is omitted
-# because a pending claim is left behind and can be adopted in the same class.
+# same-class replacement. The delete removes the embed. Claim release is omitted: a
+# pending claim is left behind and can be adopted in the same class, and once the
+# claim is live the old create has no write left.
 # At issue is the older promotion retry that followed the newest same-class
 # pending revision. The property protects a registered replacement guard until
-# its embed. It is tested after every step, because the first promotion can strip
-# the guard as well as the retry. The negative control lets the retry strip it.
+# its embed. It is tested after every step, because the first promotion would strip
+# the guard too if it were not pinned to its own revision. The embed checks its class
+# and not the claim, so a lost guard would not stop it. The negative control lets the
+# retry strip it.
 def late_claim_settlement(follow_replacement):
     old_steps = ("promote old", "read replacement claim", "retry promotion")
     replacement_steps = ("unembed old", "claim replacement", "reassert replacement", "embed replacement")
@@ -391,7 +398,7 @@ def late_claim_settlement(follow_replacement):
                 owner_revision += 1
                 setting = "new guarded"
                 registered = True
-            elif step == "embed replacement" and setting == "new guarded":
+            elif step == "embed replacement" and registered:
                 backer = "new"
             elif step == "read replacement claim" and old_refused:
                 if setting in ("new pending", "new guarded"):
@@ -627,7 +634,7 @@ counterexample(f"{PROPOSED} settlement without SKU revision check, stale cart re
 
 
 # PROPOSED SKU rename carry. main has an earlier form that neither checks the target
-# for room nor rereads its receipt before stamping the source.
+# for room nor checks it for a receipt before stamping the source.
 # One positive-quantity carry for a committed catalog intent and two distinct SKUs.
 # Both documents have atomic, non-reused revisions. Project the target receipt ring
 # onto this token and assume it survives through the last replay. The receipt loss
@@ -636,9 +643,11 @@ counterexample(f"{PROPOSED} settlement without SKU revision check, stale cart re
 # a peer that establishes a receipt from an unstamped source must first change
 # that source revision. This is argued here, not checked: the stamp step assumes there
 # is no receipt. Target credit reads capacity and receipt at one revision.
+# The code credits the quantity it stamped without rereading the source, and clears the
+# stamp without rereading the receipt. Both rely on clearing only after the credit lands.
 # Stock writes preserve the carry metadata. A crash or refused CAS stutters.
 # Product and allocation leases, token collisions, ring eviction, a second carry from
-# the same source and stock changes on a stamped source are outside the
+# the same source and stock changes on the source are outside the
 # induction. Completion still depends on capacity and a successful recovery run.
 @dataclass(frozen=True)
 class Carry:
