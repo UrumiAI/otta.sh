@@ -125,6 +125,12 @@ describe("scrubBuildPaths", () => {
 		expect(scrubBuildPaths(code, root)).toBe(code);
 	});
 
+	test("removes the root from a webpack:// source, as in a dependency's server map (#764)", () => {
+		expect(scrubBuildPaths(`{"sources":["webpack://${root}/src/a.ts"]}`, root)).toBe(
+			`{"sources":["webpack:///src/a.ts"]}`,
+		);
+	});
+
 	describe("a short root (a Docker WORKDIR such as /otta)", () => {
 		test("does not corrupt a real literal that contains it", () => {
 			for (const literal of [
@@ -912,6 +918,47 @@ describe("scrubSourceMap (#679)", () => {
 			),
 		) as { sourcesContent: string[] };
 		expect(short.sourcesContent[0]).toContain(`"/_emdash/api/plugins/otta/admin"`);
+	});
+
+	test.each([
+		["the bare root", `webpack://${root}`, "webpack:///"],
+		["a path below the root", `webpack://${root}/src/a.ts?1f2e`, "webpack:///src/a.ts?1f2e"],
+		["an empty namespace", `webpack:///${root}/src/a.ts`, "webpack:////src/a.ts"],
+		["a namespace", `webpack://my-lib/${root}/src/a.ts`, "webpack://my-lib//src/a.ts"],
+		["a relative resource", "webpack://my-lib/./src/a.ts", "webpack://my-lib/./src/a.ts"],
+		["a sibling directory", `webpack://${root}-other/a.ts`, `webpack://${root}-other/a.ts`],
+	])("rewrites a webpack:// source: %s (#764)", (_name, source, expected) => {
+		expect(scrub({ version: 3, sourceRoot: source, sources: [source], mappings: "" })).toEqual({
+			version: 3,
+			sourceRoot: expected,
+			sources: [expected],
+			mappings: "",
+		});
+	});
+
+	test("a namespaced resource that only looks like a short root is left alone (#764)", () => {
+		const text = JSON.stringify({ version: 3, sources: ["webpack://lib/app/a.ts"], mappings: "" });
+		expect(scrubSourceMap(text, "/app")).toBe(text);
+	});
+
+	test("removes a webpack:// root inside sourcesContent (#764)", () => {
+		const sourcesContent = [`//# sourceURL=webpack://${root}/src/a.ts`];
+		expect(scrub({ version: 3, sources: ["a.ts"], sourcesContent, mappings: "" })).toEqual({
+			version: 3,
+			sources: ["a.ts"],
+			sourcesContent: ["//# sourceURL=webpack:///src/a.ts"],
+			mappings: "",
+		});
+	});
+
+	test("an index map with nothing to rewrite, or a malformed section, is unchanged (#764)", () => {
+		for (const text of [
+			`{ "version": 3, "sections": [{ "offset": { "line": 0, "column": 0 }, "map": { "version": 3, "sources": ["../a.ts"], "mappings": "" } }] }`,
+			`{ "version": 3, "sections": [null, 1, { "map": null }, { "map": [] }] }`,
+			`{ "version": 3, "sections": {} }`,
+		]) {
+			expect(scrubSourceMap(text, root)).toBe(text);
+		}
 	});
 
 	test("returns a map with nothing to rewrite unchanged, byte for byte", () => {

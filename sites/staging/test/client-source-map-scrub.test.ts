@@ -12,9 +12,8 @@
  * covered by `build-path-leak.test.ts`.
  *
  * The index-map (`sections`) and `webpack://<root>` forms are not what Vite emits
- * today; they are pinned as the documented limits of `scrubSourceMap`: the root
- * is left in place, and the strict check (a plain search of the build for the
- * root) is what would catch them.
+ * today, but a prebuilt dependency's map can carry them, so they are built here
+ * from the real map and must come out just as clean (#764).
  */
 import {
 	mkdirSync,
@@ -135,25 +134,41 @@ describe("scrubSourceMap on a real Vite client map (#699)", () => {
 		expect(await scrubSourceMapsInDir(outDir, root)).toBe(0);
 	});
 
-	describe("forms Vite does not emit today (documented limits)", () => {
-		test("an index map's sections[].map is not walked: the strict check would catch it", () => {
-			const index = JSON.stringify({
+	describe("forms Vite does not emit today (#764)", () => {
+		test("an index map: each sections[].map is scrubbed as a flat map is", () => {
+			const section = JSON.parse(mapText) as object;
+			const index = {
 				version: 3,
-				sections: [{ offset: { line: 0, column: 0 }, map: JSON.parse(mapText) }],
+				file: `${root}/dist/main.js`,
+				sections: [
+					{ offset: { line: 0, column: 0 }, map: section },
+					{ offset: { line: 9, column: 2 }, map: section },
+				],
+			};
+			const out = scrubSourceMap(JSON.stringify(index), root);
+			expect(leaks(out)).toBe(false);
+			const flat = JSON.parse(scrubSourceMap(mapText, root)) as object;
+			expect(JSON.parse(out)).toEqual({
+				version: 3,
+				file: "/dist/main.js",
+				sections: [
+					{ offset: { line: 0, column: 0 }, map: flat },
+					{ offset: { line: 9, column: 2 }, map: flat },
+				],
 			});
-			expect(leaks(index)).toBe(true);
-			expect(leaks(scrubSourceMap(index, root))).toBe(true);
+			expect(scrubSourceMap(out, root)).toBe(out);
 		});
 
-		test("a webpack://<root> prefix is left as it is: the strict check would catch it", () => {
-			const map = JSON.stringify({
-				version: 3,
-				sources: [`webpack://${root}/src/main.ts`],
-				mappings: "",
-			});
-			const out = scrubSourceMap(map, root);
-			expect(out).toBe(map);
-			expect(leaks(out)).toBe(true);
+		test("webpack://<root> sources lose the root", () => {
+			const map = JSON.parse(mapText) as { sources: string[] };
+			const webpack = { ...map, sources: map.sources.map((source) => `webpack://${source}`) };
+			const out = scrubSourceMap(JSON.stringify(webpack), root);
+			expect(leaks(out)).toBe(false);
+			expect((JSON.parse(out) as { sources: string[] }).sources.toSorted()).toEqual([
+				"webpack:///src/greet.ts",
+				"webpack:///src/main.ts",
+			]);
+			expect(scrubSourceMap(out, root)).toBe(out);
 		});
 	});
 });
