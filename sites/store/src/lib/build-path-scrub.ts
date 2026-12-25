@@ -642,9 +642,18 @@ function escapeRegExp(text: string): string {
 }
 
 /**
+ * The part of a webpack module id before an absolute path: `webpack://`, then an
+ * optional `<namespace>/` (`webpack://<root>/x`, `webpack://lib/<root>/x`). The
+ * root's own leading slash must follow, so the relative resource in
+ * `webpack://lib/app/x` is not taken for a root of `/app`.
+ */
+const WEBPACK_PREFIX = "webpack://(?:[^/\\s\"'`]*/)?";
+
+/**
  * Removes the root where it STARTS a path: right after a string quote
- * (`"<root>/x"` → `"/x"`) or as the path of a file URL, plain or percent-encoded
- * (`file://<root>/x` → `file:///x`). The trailing slash is part of the match, so
+ * (`"<root>/x"` → `"/x"`), as the path of a file URL, plain or percent-encoded
+ * (`file://<root>/x` → `file:///x`), or as the path of a webpack module id
+ * (`webpack://<root>/x` → `webpack:///x`). The trailing slash is part of the match, so
  * a sibling such as `<root>-other/` is left alone.
  */
 export function scrubBuildPaths(code: string, root: string): string {
@@ -653,9 +662,12 @@ export function scrubBuildPaths(code: string, root: string): string {
 		`(["'\`])${escapeRegExp(bare)}/`,
 		`file://${escapeRegExp(bare)}/`,
 		`${escapeRegExp(pathToFileURL(bare).href)}/`,
+		`(${WEBPACK_PREFIX})${escapeRegExp(bare)}/`,
 	];
-	return code.replace(new RegExp(forms.join("|"), "g"), (_match, quote: string | undefined) =>
-		quote === undefined ? "file:///" : `${quote}/`,
+	return code.replace(
+		new RegExp(forms.join("|"), "g"),
+		(_match, quote: string | undefined, webpack: string | undefined) =>
+			`${quote ?? webpack ?? "file://"}/`,
 	);
 }
 
@@ -678,24 +690,30 @@ export async function scrubBuildPathsInDir(dir: string, root: string): Promise<n
 	return changed;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Removes the root from one source map, reading it as JSON (a map that does not
  * parse gets the anchored {@link scrubBuildPaths} rewrite instead):
  *  - `sourceRoot`, `file` and each of `sources` lose a leading root, with or
- *    without a trailing slash, plain or as a file URL (`<root>` → `/`,
- *    `<root>/x` → `/x`, `file://<root>/x` → `file:///x`);
+ *    without a trailing slash, plain, as a file URL or as a webpack module id
+ *    (`<root>` → `/`, `<root>/x` → `/x`, `file://<root>/x` → `file:///x`,
+ *    `webpack://<root>/x` → `webpack:///x`);
  *  - each of `sourcesContent` (source text, never run) loses the root wherever
  *    it starts a path: not after a letter, digit, `_`, `.`, `-`, `/`, `~` or `@`,
- *    so `/_emdash/api/plugins/otta/admin` survives a root of `/otta`.
+ *    so `/_emdash/api/plugins/otta/admin` survives a root of `/otta`;
+ *  - an index map's `sections[].map` are each rewritten the same way.
  * A map with nothing to rewrite comes back unchanged, byte for byte.
  *
  * Limits (`scripts/pack-build.mjs` is the backstop, and fails on any build path
  * left anywhere in a packed build's `dist/`):
  *  - POSIX roots only: a Windows root (`C:\…`) is not handled, the same as the
  *    server scrub;
- *  - flat maps only: an index map's `sections[].map` is not walked;
  *  - `sourceRoot`, `file` and `sources` change only when they START with the
- *    root, so `webpack://<root>/…`, `vite:` and `\0` ids are left as they are;
+ *    root (after a `file://` or webpack prefix, if any), so `vite:` and `\0` ids
+ *    are left as they are;
  *  - a short root that is also a real route (a Docker WORKDIR such as `/app`)
  *    also rewrites matching literals in `sourcesContent` (`"/app/x"` becomes
  *    `"/x"`). That never changes code that runs, only the text devtools shows;
@@ -710,13 +728,12 @@ export function scrubSourceMap(text: string, root: string): string {
 	} catch {
 		return scrubBuildPaths(text, root);
 	}
-	if (typeof map !== "object" || map === null || Array.isArray(map)) {
-		return scrubBuildPaths(text, root);
-	}
+	if (!isRecord(map)) return scrubBuildPaths(text, root);
 	const bare = root.replace(/\/+$/, "");
 	// A root of `/` would match every absolute path; there is nothing to remove.
 	if (bare === "") return text;
 	const urls = [`file://${bare}`, pathToFileURL(bare).href];
+	const webpackRoot = new RegExp(`^(${WEBPACK_PREFIX})${escapeRegExp(bare)}(?:/|$)`);
 	const relativize = (value: unknown): unknown => {
 		if (typeof value !== "string") return value;
 		if (value === bare || value === `${bare}/`) return "/";
@@ -725,7 +742,7 @@ export function scrubSourceMap(text: string, root: string): string {
 			if (value === url || value === `${url}/`) return "file:///";
 			if (value.startsWith(`${url}/`)) return `file://${value.slice(url.length)}`;
 		}
-		return value;
+		return value.replace(webpackRoot, "$1/");
 	};
 	const inText = new RegExp(`(?<![\\w.\\-/~@])${escapeRegExp(bare)}(?=(/)|[^\\w.\\-]|$)`, "g");
 	const content = (value: unknown): unknown =>
@@ -734,17 +751,26 @@ export function scrubSourceMap(text: string, root: string): string {
 					slash === undefined ? "/" : "",
 				)
 			: value;
-	const record = map as Record<string, unknown>;
-	const scrubbed: Record<string, unknown> = { ...record };
-	for (const key of ["sourceRoot", "file"]) {
-		if (key in record) scrubbed[key] = relativize(record[key]);
-	}
-	if (Array.isArray(record.sources)) scrubbed.sources = record.sources.map(relativize);
-	if (Array.isArray(record.sourcesContent)) {
-		scrubbed.sourcesContent = record.sourcesContent.map(content);
-	}
-	const out = JSON.stringify(scrubbed);
-	return out === JSON.stringify(record) ? text : out;
+	const scrubMap = (record: Record<string, unknown>): Record<string, unknown> => {
+		const scrubbed: Record<string, unknown> = { ...record };
+		for (const key of ["sourceRoot", "file"]) {
+			if (key in record) scrubbed[key] = relativize(record[key]);
+		}
+		if (Array.isArray(record.sources)) scrubbed.sources = record.sources.map(relativize);
+		if (Array.isArray(record.sourcesContent)) {
+			scrubbed.sourcesContent = record.sourcesContent.map(content);
+		}
+		if (Array.isArray(record.sections)) {
+			scrubbed.sections = record.sections.map((section: unknown) =>
+				isRecord(section) && isRecord(section.map)
+					? { ...section, map: scrubMap(section.map) }
+					: section,
+			);
+		}
+		return scrubbed;
+	};
+	const out = JSON.stringify(scrubMap(map));
+	return out === JSON.stringify(map) ? text : out;
 }
 
 /**
