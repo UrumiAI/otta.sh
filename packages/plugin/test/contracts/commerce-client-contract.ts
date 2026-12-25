@@ -332,6 +332,27 @@ export interface CommerceClientTierClock {
 	advance(ms: number): Promise<void>;
 }
 
+/** Place an order at exactly `.500` of a second, and answer that second. */
+async function arrangeAtHalfSecond(
+	tier: CommerceClientTier,
+	orders: Pick<AdminOrdersSurface, "getOrder">,
+	orderId: string,
+): Promise<string> {
+	const createdAt = async (id: string) => {
+		const found = await orders.getOrder(id);
+		if (found === null) throw new Error("arranged order did not read back");
+		return found.order.createdAt;
+	};
+	// The tier's clock can only be moved, so read it off an order first.
+	await tier.arrange.order({ orderId: `clock-${orderId}`, buyerRef: "clock@example.test" });
+	const ms = new Date(await createdAt(`clock-${orderId}`)).getUTCMilliseconds();
+	await tier.clock!.advance(1500 - ms);
+	await tier.arrange.order({ orderId, buyerRef: "half@example.test" });
+	const at = await createdAt(orderId);
+	if (!at.endsWith(".500Z")) throw new Error(`arranged at ${at}, not at half past a second`);
+	return at.slice(0, 19);
+}
+
 /**
  * OPTIONAL. Whether this tier composes a payment gateway at all, i.e. whether a
  * checkout can SUCCEED on it and a refund can reach a provider. Absent ⇒ neither
@@ -3813,6 +3834,25 @@ export function adminOrdersProductsClientContract(tier: CommerceClientTier): voi
 			}
 		});
 
+		test.skipIf(tier.clock === undefined)(
+			"a bound with ten or more fraction digits is read to its own millisecond (needs a movable clock)",
+			async () => {
+				const search = "adm-o-long-fraction";
+				const second = await arrangeAtHalfSecond(tier, orders, search);
+				const ids = async (window: { from?: string; to?: string }) =>
+					(await orders.listOrders({ search, ...window })).orders.map((o) => o.id);
+				// Each names a time before .500, so the order is after it.
+				for (const fraction of [".0400000000", ".0884058856306", ".0999999999999"]) {
+					const bound = `${second}${fraction}Z`;
+					expect(await ids({ from: bound }), bound).toEqual([search]);
+					expect(await ids({ to: bound }), bound).toEqual([]);
+				}
+				expect(await ids({ from: `${second}.5000000000Z` })).toEqual([search]);
+				expect(await ids({ from: `${second}.5000000001Z` })).toEqual([]);
+				expect(await ids({ to: `${second}.5000000001Z` })).toEqual([search]);
+			},
+		);
+
 		test("paging walks the filtered set by cursor, repeats no row, and keeps the same total", async () => {
 			for (const n of [1, 2, 3]) {
 				await tier.arrange.order({ orderId: `adm-o-page-${n}`, buyerRef: "page@example.test" });
@@ -5705,6 +5745,23 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 			expect(await pending(at, later)).toBe(await pending(at, at));
 			expect(await pending(later, later)).toBe(0);
 		});
+
+		test.skipIf(tier.clock === undefined)(
+			"a report end with ten or more fraction digits is read to its own millisecond (needs a movable clock)",
+			async () => {
+				const second = await arrangeAtHalfSecond(tier, orders, "rep-long-fraction");
+				const pending = async (from: string, to: string) =>
+					countOf(await reporting.getOrdersByStatus({ from, to }), "pending");
+				// Each names a time before .500, so the order is after it.
+				for (const fraction of [".0400000000", ".0884058856306", ".0999999999999"]) {
+					const bound = `${second}${fraction}Z`;
+					expect(await pending(bound, `${second}.999Z`), bound).toBe(1);
+					expect(await pending(`${second}.000Z`, bound), bound).toBe(0);
+				}
+				expect(await pending(`${second}.5000000000Z`, `${second}.5000000001Z`)).toBe(1);
+				expect(await pending(`${second}.5000000001Z`, `${second}.999Z`)).toBe(0);
+			},
+		);
 
 		test("orders-by-status counts EVERY state, with no allow-list, and omits the empty ones", async () => {
 			await tier.arrange.order({

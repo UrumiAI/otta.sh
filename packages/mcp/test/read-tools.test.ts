@@ -320,6 +320,33 @@ describe("reports", () => {
 		])("%s to %s is in order, so it is answered", async (from, to) => {
 			expect(await call(name, { from, to })).toEqual({ items: [] });
 		});
+
+		// `Date.parse` reads `.0400000000` as .400, so these were judged by the wrong time.
+		test("ends with ten or more fraction digits are compared by the time they name", async () => {
+			const second = "2026-07-01T12:00:00";
+			const seeded = await makeAdminHarness();
+			try {
+				await placeOrder(seeded, "half-past", `${second}.500Z`);
+				const orders = (from: string, to: string) =>
+					counted(`${second}${from}Z`, `${second}${to}Z`, seeded.ctx);
+				expect(await orders(".0400000000", ".300")).toBe(0);
+				expect(await orders(".0400000000", ".0400000000")).toBe(0);
+				expect(await orders(".0999999999999", ".500")).toBe(1);
+				expect(await orders(".000", ".0999999999999")).toBe(0);
+			} finally {
+				await seeded.close();
+			}
+			for (const [from, to] of [
+				[".300", ".0400000000"],
+				[".0999999999999", ".0400000000"],
+				[".0400000000001", ".0400000000"],
+			]) {
+				const backwards = { from: `${second}${from}Z`, to: `${second}${to}Z` };
+				const err = (await failure(name, backwards)) as { code: string; details?: unknown };
+				expect(err.code, `${from} to ${to}`).toBe("INVALID_INPUT");
+				expect(err.details).toEqual({ field: "from" });
+			}
+		});
 	});
 });
 

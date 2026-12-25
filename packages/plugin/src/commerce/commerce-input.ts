@@ -311,14 +311,16 @@ export function utcInstant(
 	precision: "floor" | "ceil" | "exact" = "exact",
 ): string | null {
 	if (typeof value !== "string" || !ISO_INSTANT.test(value)) return null;
-	const date = new Date(value);
+	// Cut to milliseconds before parsing: `Date` misreads a fraction of ten or more
+	// digits that starts with a zero (V8 answers .400 for `.0400000000`).
+	const date = new Date(value.replace(/(\.\d{3})\d+/, "$1"));
 	if (!Number.isFinite(date.getTime())) return null;
 	const iso = date.toISOString();
 	if (iso.slice(0, 19) !== value.slice(0, 19)) return null;
 
 	// For integer millisecond timestamps, x >= t and x < t use ceil(t),
 	// while x <= t uses floor(t). A cursor position must be exact. Offset 23
-	// starts the digits after .sss, which Date silently discards.
+	// starts the digits after .sss, which the cut above dropped.
 	if (!/[1-9]/.test(value.slice(23, -1)) || precision === "floor") return iso;
 	if (precision === "exact") return null;
 	const next = new Date(date.getTime() + 1);
