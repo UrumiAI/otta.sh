@@ -46,12 +46,12 @@ describe("GET /checkout — which summary refusals drop the cart cookie", () => 
 		expect(checkoutDropsCartCookie(null)).toBe(false);
 	});
 
-	test("the checkout page deletes the cart cookie, at the cookie's own path, on that answer", () => {
+	test("the checkout page drops the cart it dispatched, and only that one, on that answer (#626)", () => {
 		const { frontmatter } = splitAstro(
 			readFileSync(path.resolve(HERE, "../src/pages/checkout/index.astro"), "utf8"),
 		);
 		expect(frontmatter).toMatch(
-			/if \(checkoutDropsCartCookie\(result\)\)\s*\{?\s*Astro\.cookies\.delete\(CART_COOKIE_NAME, \{ path: CART_COOKIE_PATH \}\)/,
+			/if \(cartId !== undefined && checkoutDropsCartCookie\(result\)\)\s*\{?\s*dropCartCookie\(Astro\.cookies, cartId\)/,
 		);
 		// …and before the redirect, or it never runs.
 		expect(frontmatter.indexOf("checkoutDropsCartCookie(result)")).toBeLessThan(

@@ -10,16 +10,11 @@
  * replacement layer covers only /_emdash/api/* routes (ADR-0006) — plus the
  * cart cookie's SameSite=Lax.
  */
-import {
-	CART_COOKIE_NAME,
-	CART_COOKIE_PATH,
-	STOREFRONT_CART_CREATE_ROUTE,
-	type CartCreateRouteResult,
-} from "@urumi.ai/otta-plugin";
+import { STOREFRONT_CART_CREATE_ROUTE, type CartCreateRouteResult } from "@urumi.ai/otta-plugin";
 import type { APIContext } from "astro";
 import type { PublicPluginApiRouteHandler } from "emdash/plugin-utils";
 import { getPublicPluginApiRouteHandler } from "emdash/plugin-utils";
-import { applyCartCookie } from "./cart-cookie.js";
+import { applyCartCookie, dropCartCookie, readCartId } from "./cart-cookie.js";
 import { dispatchOttaRoute, isBusyResult, sameSitePath } from "./otta-api.js";
 
 /** Semantic error tokens this shim adds on top of the plugin's own
@@ -107,18 +102,13 @@ export function routeDispatcher(context: APIContext): PublicPluginApiRouteHandle
 }
 
 export function currentCartId(context: APIContext): string | undefined {
-	const value = context.cookies.get(CART_COOKIE_NAME)?.value;
-	return value !== undefined && value.length > 0 ? value : undefined;
+	return readCartId(context.cookies);
 }
 
-export function clearCartCookie(context: APIContext): void {
-	context.cookies.delete(CART_COOKIE_NAME, { path: CART_COOKIE_PATH });
-}
-
-/** Drop the cart cookie when `token` says the cart it names is bad (see
- *  {@link BAD_CART_COOKIE_TOKENS}); leave it for any other refusal. */
-export function clearCartCookieIfBad(context: APIContext, token: string): void {
-	if (BAD_CART_COOKIE_TOKENS.has(token)) clearCartCookie(context);
+/** Drop `cartId`, the cart the refused call was made for, when `token` says it is
+ *  bad (see {@link BAD_CART_COOKIE_TOKENS}); keep it for any other refusal. */
+export function dropCartCookieIfBad(context: APIContext, cartId: string, token: string): void {
+	if (BAD_CART_COOKIE_TOKENS.has(token)) dropCartCookie(context.cookies, cartId);
 }
 
 /** {@link ensureCartId}'s answer: a cart id, or WHY there is none — `busy`
