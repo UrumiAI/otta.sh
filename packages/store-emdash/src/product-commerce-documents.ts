@@ -374,22 +374,28 @@ export function newSkuOwnerDoc(
 }
 
 /**
- * Does the claim's owner still OWE a stock carry away from `sku`?
+ * Does the claim's owner still OWE a stock carry away from, or into, the claimed sku?
  *
  * A rename whose move was blocked by a live hold keeps the SOURCE sku's claim while
  * the carry is outstanding. Without that, the sku would look free to a different
  * owner, who would ADOPT its still-present units under THE FIRST-SKU ASYMMETRY — and a
  * later completion of the blocked carry would then zero them out from under it and
  * deposit them in the first product's target.
+ *
+ * The TARGET counts too. A product deleted before its units have landed no longer backs
+ * its new sku, but the units are still on their way there: an owner who took the sku
+ * meanwhile would be handed stock that is not theirs.
  */
-export function owesCarryFrom(doc: ProductCommerceDoc, claim: SkuOwnerDoc, sku: string): boolean {
+export function owesCarry(doc: ProductCommerceDoc, claim: SkuOwnerDoc): boolean {
 	const records =
 		claim.ownerKind === "product"
 			? doc.pendingRenames
 			: claim.variantKey === null
 				? undefined
 				: doc.variants[claim.variantKey]?.pendingRenames;
-	return Object.values(records ?? {}).some((carry) => carry.fromSku === sku);
+	return Object.values(records ?? {}).some(
+		(carry) => carry.fromSku === claim.sku || carry.toSku === claim.sku,
+	);
 }
 
 /**

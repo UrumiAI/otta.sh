@@ -36,7 +36,7 @@ import {
 
 const UNITS = 7;
 /** Storage calls each sequence makes, measured: the stop points run up to these. */
-const RENAME_CALLS = 20;
+const RENAME_CALLS = 21;
 const ROLLBACK_CALLS = 13;
 /** Past the claim lease, so an interrupted claim can be taken over. */
 const PAST_LEASE_MS = 61_000;

@@ -1171,6 +1171,21 @@ exactly as it is for every other document write in this package.
   assignment ADOPTS an existing inventory document by design (THE FIRST-SKU ASYMMETRY) —
   so a different owner would take those units and the eventual completion would zero them
   out from under it. The claim is released only by whoever finishes the move.
+- **The TARGET sku's claim outlives a tombstone while units are on their way to it.** A
+  product can be deleted, or a variant dropped, after its rename committed and before the
+  units landed. Releasing the new sku then would let another product adopt its row and be
+  handed the units when the carry finishes. So the tombstone keeps that claim, and
+  `owesCarry` counts a carry in either direction. Once the units have landed, nothing backs
+  the claim and the lease frees it.
+- **A stalled writer cannot disturb a rename BACK.** Once a carry's record is gone, the
+  product may take its old sku again. A call that stalled partway through that carry then
+  resumes with two stale steps, and each checks first. It moves units only while the
+  product still records the carry, asked after the source is read and before the stamp that
+  is pinned to that read: while the record stands, the source's existing row refuses a
+  rename back as occupied. It releases the source's claim only if it removed the record
+  itself, and only at the revision the claim had before that; a rename back renews the
+  claim before it commits, so the stale release misses. The first check costs one product
+  read per stocked rename.
 - **Whose empty target row it is.** A rename's claim carries an `allocationId`, and the
   inventory row it creates carries the same value as `renameAllocationId`. A target row
   with that id belongs to this rename: a retry, or a second call renaming the SAME product

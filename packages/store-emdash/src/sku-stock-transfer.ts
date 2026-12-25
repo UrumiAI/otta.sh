@@ -62,6 +62,7 @@ import {
 	pushAppliedTransfer,
 	type InventoryDoc,
 } from "./inventory-documents.js";
+import type { PendingRenameDoc } from "./product-commerce-documents.js";
 import type { StorageCollection, Versioned } from "./storage-access.js";
 
 /** Which end of a carry a ledger entry records. Mirrors the SQL adapter's wording. */
@@ -199,10 +200,20 @@ export class SkuStockTransfer {
 	 * turn that into a refusal: it leaves the recorded intent in place and lets the
 	 * sweeper finish the move once the hold resolves. Stock is conserved throughout —
 	 * the units are still on the source.
+	 *
+	 * `stillRecorded` says whether the product still records this carry. A caller can
+	 * stall long enough for somebody else to finish the carry and for the product to be
+	 * renamed BACK onto the source, and the units there are then not this carry's to
+	 * take. It is asked AFTER the source is read, and the stamp is pinned to that read:
+	 * while the record stands, the source's existing row makes a rename back refuse as
+	 * occupied, so an answer of "yes" cannot go stale before the stamp lands.
 	 */
-	async move(fromSku: string, toSku: string, token: string, commandKey: string): Promise<boolean> {
+	async move(
+		{ fromSku, toSku, token, commandKey }: PendingRenameDoc,
+		stillRecorded: () => Promise<boolean>,
+	): Promise<boolean> {
 		if (fromSku === toSku) return true;
-		const plan = await this.#stampSource(fromSku, toSku, token);
+		const plan = await this.#stampSource(fromSku, toSku, token, stillRecorded);
 		if (plan === "done") return true;
 		if (plan === "blocked") return false;
 		const { qty, target } = plan;
@@ -260,6 +271,7 @@ export class SkuStockTransfer {
 		fromSku: string,
 		toSku: string,
 		token: string,
+		stillRecorded: () => Promise<boolean>,
 	): Promise<TransferPlan | "done" | "blocked"> {
 		return withCasRetry<TransferPlan | "done" | "blocked">(
 			"skuTransferOut",
@@ -279,6 +291,7 @@ export class SkuStockTransfer {
 
 				const live = liveHoldCount(doc);
 				if (doc.onHand === 0 && live === 0) return casDone("done");
+				if (!(await stillRecorded())) return casDone("done");
 				// The target's receipt also covers a retry after the source stamp was
 				// cleared. Pin the source first so a concurrent clear defeats our CAS.
 				// Reuse this target revision for the first attempt to credit it.

@@ -55,8 +55,10 @@ import {
 	InjectedCrashError,
 	isClaimWrite,
 	isUpdateWrite,
+	isVersionedRead,
 	onId,
 	parkCall,
+	parkRead,
 	withCollection,
 } from "./helpers/fault-injection.js";
 import { PRODUCT_COMMERCE_LAYOUT } from "./product-commerce-collections.js";
@@ -312,6 +314,147 @@ describeEachDialect("sku-rename crash seams", (ctx) => {
 		expect(await h.onHandOf(target)).toBe(0);
 		expect(await h.onHandOf("allocation-source")).toBe(8);
 	});
+
+	test("a stalled rename does not free a SKU the product has since moved back to", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("returned");
+		const [from, to] = [sku("BACK-FROM"), sku("BACK-TO")];
+		const row = await h.store.upsert({ productId: pid, sku: from }, idempotencyKey("create"));
+		const release = parkCall(h.skuOwners, onId(from, isUpdateWrite));
+		const stalled = makeProductCommerceHarness(bound.storage, {
+			storageForStore: withCollection(bound.storage, SKU_OWNERS_COLLECTION, release.collection),
+		}).store.updateCommerceFields(
+			{ productId: pid, sku: to },
+			idempotencyKey("out"),
+			row.updatedAt.toISOString(),
+		);
+		try {
+			await release.arrived;
+			const moved = await h.store.getByProductId(pid);
+			if (moved === null) throw new Error("the product must exist");
+			expect(moved.sku).toBe(to);
+			await expect(
+				h.store.updateCommerceFields(
+					{ productId: pid, sku: from },
+					idempotencyKey("back"),
+					moved.updatedAt.toISOString(),
+				),
+			).resolves.toMatchObject({ ok: true });
+		} finally {
+			release.release();
+		}
+		await expect(stalled).resolves.toMatchObject({ ok: true });
+		expect((await h.store.getByProductId(pid))?.sku).toBe(from);
+		expect(await claimOf(from)).toMatchObject({ live: true, ownerId: pid });
+		await expect(
+			h.store.upsert({ productId: productId("rival"), sku: from }, idempotencyKey("take")),
+		).rejects.toBeInstanceOf(SkuConflictError);
+	});
+
+	test("a stalled rename does not carry off units the product has since moved back", async () => {
+		const h = makeProductCommerceHarness(bound.storage);
+		const pid = productId("returned-stock");
+		const [from, to] = [sku("UNITS-FROM"), sku("UNITS-TO")];
+		const row = await h.store.upsert({ productId: pid, sku: from }, idempotencyKey("create"));
+		// Its first look at the source comes only once the rename has committed.
+		const look = parkRead(h.inventoryDocs, onId(from, isVersionedRead));
+		const stalled = makeProductCommerceHarness(bound.storage, {
+			storageForStore: withCollection(bound.storage, INVENTORY_COLLECTION, look.collection),
+		}).store.updateCommerceFields(
+			{ productId: pid, sku: to },
+			idempotencyKey("out"),
+			row.updatedAt.toISOString(),
+		);
+		try {
+			await look.arrived;
+			const moved = await h.store.getByProductId(pid);
+			if (moved === null) throw new Error("the product must exist");
+			expect(moved.sku).toBe(to);
+			expect(await h.store.completeRecordedRenames(pid)).toBe(1);
+			await h.seedStock(to, 10);
+			await expect(
+				h.store.updateCommerceFields(
+					{ productId: pid, sku: from },
+					idempotencyKey("back"),
+					moved.updatedAt.toISOString(),
+				),
+			).resolves.toMatchObject({ ok: true });
+			expect([await h.onHandOf(from), await h.onHandOf(to)]).toEqual([10, 0]);
+		} finally {
+			look.release();
+		}
+		await expect(stalled).resolves.toMatchObject({ ok: true });
+		expect((await h.store.getByProductId(pid))?.sku).toBe(from);
+		expect([await h.onHandOf(from), await h.onHandOf(to)]).toEqual([10, 0]);
+		expect(await claimOf(from)).toMatchObject({ live: true, ownerId: pid });
+	});
+
+	test.each(["delete", "orphan", "resync"] as const)(
+		"a %s keeps the new SKU while units are still on their way to it",
+		async (tombstone) => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const pid = productId("leaving");
+			const variantKey = "size";
+			const [from, to] = [sku("LEAVING-FROM"), sku("LEAVING-TO")];
+			const input = { productId: pid, variantKey };
+			const variant =
+				tombstone === "delete"
+					? null
+					: await h.store.upsertVariant(input, idempotencyKey("declare"));
+			const edit = async (next: typeof from, key: string, expected: string, store = h.store) => {
+				const result =
+					variant === null
+						? await store.updateCommerceFields(
+								{ productId: pid, sku: next },
+								idempotencyKey(key),
+								expected,
+							)
+						: await store.updateVariantFields(
+								{ ...input, sku: next },
+								idempotencyKey(key),
+								expected,
+							);
+				if (!result.ok) throw new Error(`the edit was refused: ${result.reason}`);
+				return ("product" in result ? result.product : result.variant).updatedAt.toISOString();
+			};
+			const row = variant ?? (await h.store.upsert({ productId: pid }, idempotencyKey("create")));
+			const watermark = await edit(from, "assign", row.updatedAt.toISOString());
+			await h.seedStock(from, 6);
+			// The process dies once the rename has committed, before any unit moves.
+			const fault = failCall(h.inventoryDocs, onId(from, isUpdateWrite), { mode: "instead" });
+			const dying = makeProductCommerceHarness(bound.storage, {
+				storageForStore: withCollection(bound.storage, INVENTORY_COLLECTION, fault.collection),
+			}).store;
+			await expect(edit(to, "rename", watermark, dying)).rejects.toBeInstanceOf(InjectedCrashError);
+
+			const later = "2026-07-12T00:00:00.000Z";
+			if (tombstone === "delete") await h.store.softDelete(pid, idempotencyKey("delete"));
+			if (tombstone === "orphan") {
+				await h.store.deactivateVariant(pid, variantKey, idempotencyKey("drop"), later);
+			}
+			if (tombstone === "resync") {
+				await h.store.applyVariantSync({
+					productId: pid,
+					declares: [],
+					orphanKey: () => idempotencyKey("drop"),
+					contentUpdatedAt: later,
+				});
+			}
+
+			// Another product that took the SKU now would be handed units that are not its own.
+			h.clock.advance(61_000);
+			const take = { productId: productId("newcomer"), sku: to };
+			await expect(h.store.upsert(take, idempotencyKey("take"))).rejects.toBeInstanceOf(
+				SkuConflictError,
+			);
+			expect(await h.store.completeRecordedRenames(pid)).toBe(1);
+			expect([await h.onHandOf(from), await h.onHandOf(to)]).toEqual([0, 6]);
+			// Landed: the SKU is free again, like any other a tombstone leaves.
+			await expect(h.store.upsert(take, idempotencyKey("take"))).resolves.toMatchObject({
+				sku: to,
+			});
+		},
+	);
 
 	test("crash after the product write, before any stock moves: the recorded carry completes the move exactly once", async () => {
 		const raw = bound.collection<InventoryDoc>(INVENTORY_COLLECTION);

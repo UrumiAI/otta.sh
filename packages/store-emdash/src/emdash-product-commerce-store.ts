@@ -106,7 +106,7 @@ import {
 	newSkuOwnerDoc,
 	newVariantDoc,
 	normalizeProductDoc,
-	owesCarryFrom,
+	owesCarry,
 	PRODUCT_COMMERCE_COLLECTION,
 	publishKeyFor,
 	resolveProductCurrency,
@@ -207,8 +207,6 @@ export interface EmdashProductCommerceStoreOptions {
 interface SkuPreparation {
 	/** The carry to record and then run, or null when this write moves no stock. */
 	readonly carry: PendingRenameDoc | null;
-	/** The source sku's claim to release once the write has committed. */
-	readonly releaseSku: string | null;
 	/**
 	 * The sku claim this write is standing on, to be RE-ASSERTED immediately before the
 	 * product document commits. Null when the write took no claim.
@@ -322,11 +320,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const settle = async (
 			records: Record<string, PendingRenameDoc> | undefined,
 			ref: SkuOwnerRef,
-			clear: (token: string) => Promise<void>,
+			clear: (token: string) => Promise<boolean>,
 		): Promise<void> => {
-			await this.#settleRecorded(records, ref, async (token) => {
+			await this.#settleRecorded(records, ref, (token) => {
 				finished++;
-				await clear(token);
+				return clear(token);
 			});
 		};
 		await settle(normalized.pendingRenames, { kind: "product", productId }, (token) =>
@@ -741,7 +739,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductCommerce> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearProductStamp(input.productId, token);
 		return this.#cas("upsertProduct", async () => {
 			const current = await this.#products.getVersioned(input.productId);
@@ -917,7 +915,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductCommerceUpdateResult> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearProductStamp(input.productId, token);
 		return this.#cas("updateCommerceFields", async () => {
 			const current = await this.#products.getVersioned(input.productId);
@@ -1077,6 +1075,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * sku was reusable at once, and the claim document has to say so out loud. The
 	 * release is pinned to the claim revision read before the tombstone, so a restore
 	 * that lands between the two keeps its claim (`#releaseClaimAt`).
+	 *
+	 * A sku whose units are still on their way to it stays claimed until they land; see
+	 * `owesCarry`. Nothing backs the claim after that, so the lease frees it.
 	 */
 	async softDelete(productId: ProductId, key: IdempotencyKey): Promise<void> {
 		const ref: SkuOwnerRef = { kind: "product", productId };
@@ -1087,7 +1088,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			if (doc.lifecycle !== "live") return casDone(undefined);
 			// Read BEFORE the tombstone, inside the step so a retry re-reads it; see
 			// `#releaseClaimAt` for why the release is pinned to this revision.
-			const claim = doc.sku === null ? null : await this.#readOwnClaim(doc.sku, ref);
+			const claim = await this.#releasableClaim(doc, doc.sku, ref);
 			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1351,7 +1352,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductVariantUpdateResult> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearVariantStamp(input.productId, input.variantKey, token);
 		return this.#cas("updateVariantFields", async () => {
 			const current = await this.#products.getVersioned(input.productId);
@@ -1462,7 +1463,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 			// Read BEFORE the orphaning write, as `softDelete` does: a resurrect can land
 			// between that write and the release. See `#releaseClaimAt`.
-			const claim = existing.sku === null ? null : await this.#readOwnClaim(existing.sku, ref);
+			const claim = await this.#releasableClaim(doc, existing.sku, ref);
 			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1586,10 +1587,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						continue;
 					}
 					// Read BEFORE the orphaning write, exactly as `deactivateVariant` does.
-					const claim =
-						existing.sku === null
-							? null
-							: await this.#readOwnClaim(existing.sku, refOf(existing.variantKey));
+					const claim = await this.#releasableClaim(doc, existing.sku, refOf(existing.variantKey));
 					if (claim !== null) releases.push(claim);
 					variants[existing.variantKey] = {
 						...existing,
@@ -1678,11 +1676,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		nextSku: Sku | undefined,
 		commandKey: string,
 	): Promise<SkuPreparation | null> {
-		if (nextSku === undefined) return { carry: null, releaseSku: null, hold: null };
+		if (nextSku === undefined) return { carry: null, hold: null };
 		const claim = await this.#claimSku(nextSku, ref, currentSku);
 		if (claim.createdNow) ledger.claim = claim;
 		if (currentSku === null || currentSku === nextSku) {
-			return { carry: null, releaseSku: null, hold: claim };
+			return { carry: null, hold: claim };
 		}
 		// Register a peer before it can create or adopt the target. Otherwise the
 		// original claimant can withdraw and release it while the peer is allocating it.
@@ -1698,7 +1696,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				toSku: nextSku,
 				commandKey,
 			},
-			releaseSku: currentSku,
 			hold,
 		};
 	}
@@ -1795,26 +1792,55 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async #settleWrite(
 		prepared: SkuPreparation,
 		ref: SkuOwnerRef,
-		clearStamp: (token: string) => Promise<void>,
+		clearStamp: (token: string) => Promise<boolean>,
 	): Promise<void> {
-		if (prepared.carry !== null) {
-			const carry = prepared.carry;
-			try {
-				const moved = await this.#transfer.move(
-					carry.fromSku,
-					carry.toSku,
-					carry.token,
-					carry.commandKey,
-				);
-				if (!moved) return;
-				await clearStamp(carry.token);
-			} catch (err) {
-				if (!(err instanceof SkuHeldStockError)) throw err;
-				// Owed, not done: the source keeps its units AND its claim.
-				return;
-			}
+		if (prepared.carry === null) return;
+		try {
+			await this.#finishCarry(prepared.carry, ref, clearStamp);
+		} catch (err) {
+			// Owed, not done: the source keeps its units AND its claim.
+			if (!(err instanceof SkuHeldStockError)) throw err;
 		}
-		if (prepared.releaseSku !== null) await this.#releaseSku(prepared.releaseSku, ref);
+	}
+
+	/**
+	 * Move one recorded carry's stock, drop its record, then give back the source's
+	 * claim. Returns false, with the record and the claim kept, when the target has no
+	 * room.
+	 *
+	 * The three are separate writes, and once the record is gone the same product may
+	 * be renamed BACK onto the source. A caller that stalled here must not disturb that:
+	 *
+	 * - The units move only while the record is still there; see
+	 *   {@link SkuStockTransfer.move}.
+	 * - The claim is released only by the call that removed the record, and only at the
+	 *   revision it had BEFORE that. A rename back starts from a document without the
+	 *   record and renews the claim before it commits, so the revision no longer matches.
+	 *   A release that re-read the claim would see "live and ours" and free the claim the
+	 *   product now stands on, and another product could take the sku and its stock.
+	 *
+	 * A release skipped this way costs at most one lease ({@link CLAIM_ABANDON_AFTER_MS})
+	 * before another product can take the sku.
+	 */
+	async #finishCarry(
+		carry: PendingRenameDoc,
+		ref: SkuOwnerRef,
+		clearStamp: (token: string) => Promise<boolean>,
+	): Promise<boolean> {
+		const moved = await this.#transfer.move(carry, () => this.#recordsCarry(ref, carry.token));
+		if (!moved) return false;
+		const source = await this.#readOwnClaim(carry.fromSku, ref);
+		if ((await clearStamp(carry.token)) && source !== null) await this.#releaseClaimAt(source);
+		return true;
+	}
+
+	/** Does `ref` still record this carry? */
+	async #recordsCarry(ref: SkuOwnerRef, token: string): Promise<boolean> {
+		const stored = await this.#products.get(ref.productId);
+		if (stored === null) return false;
+		const doc = normalizeProductDoc(stored);
+		const unit = ref.kind === "product" ? doc : doc.variants[ref.variantKey];
+		return unit?.pendingRenames?.[token] !== undefined;
 	}
 
 	/**
@@ -1828,26 +1854,16 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async #settleRecorded(
 		records: Record<string, PendingRenameDoc> | undefined,
 		ref: SkuOwnerRef,
-		clearStamp: (token: string) => Promise<void>,
+		clearStamp: (token: string) => Promise<boolean>,
 		replayKey?: IdempotencyKey,
 	): Promise<SkuHeldStockError | SkuStockConflictError | undefined> {
 		let blocked: SkuHeldStockError | SkuStockConflictError | undefined;
 		for (const carry of Object.values(records ?? {})) {
 			if (replayKey !== undefined && carry.commandKey !== replayKey) continue;
 			try {
-				const moved = await this.#transfer.move(
-					carry.fromSku,
-					carry.toSku,
-					carry.token,
-					carry.commandKey,
-				);
-				if (!moved) {
+				if (!(await this.#finishCarry(carry, ref, clearStamp))) {
 					blocked ??= new SkuStockConflictError(carry.fromSku, carry.toSku);
-					continue;
 				}
-				await clearStamp(carry.token);
-				// Release the source claim only once the carried stock has landed.
-				await this.#releaseSku(carry.fromSku, ref);
 			} catch (err) {
 				if (!(err instanceof SkuHeldStockError)) throw err;
 				blocked ??= err;
@@ -1891,7 +1907,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const stored = await this.#products.get(ref.productId);
 			if (stored !== null) {
 				const doc = normalizeProductDoc(stored);
-				if (this.#namesClaimedSku(doc, claim.doc) || owesCarryFrom(doc, claim.doc, claim.sku)) {
+				if (this.#namesClaimedSku(doc, claim.doc) || owesCarry(doc, claim.doc)) {
 					return;
 				}
 			}
@@ -1919,30 +1935,33 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		}
 	}
 
-	/** Drop one recorded carry from a product document, once its units have landed. */
-	async #clearProductStamp(productId: ProductId, token: string): Promise<void> {
-		await this.#cas<void>("clearRenameRecord", async () => {
+	/**
+	 * Drop one recorded carry from a product document, once its units have landed.
+	 * Returns whether THIS call removed it.
+	 */
+	#clearProductStamp(productId: ProductId, token: string): Promise<boolean> {
+		return this.#cas<boolean>("clearRenameRecord", async () => {
 			const current = await this.#products.getVersioned(productId);
-			if (current === null) return casDone(undefined);
+			if (current === null) return casDone(false);
 			const doc = normalizeProductDoc(current.value);
-			if (doc.pendingRenames?.[token] === undefined) return casDone(undefined);
+			if (doc.pendingRenames?.[token] === undefined) return casDone(false);
 			const { [token]: _done, ...rest } = doc.pendingRenames;
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
 				pendingRenames: Object.keys(rest).length === 0 ? undefined : rest,
 			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(true) : CAS_RETRY;
 		});
 	}
 
 	/** The same, for a carry recorded on one embedded variant. */
-	async #clearVariantStamp(productId: ProductId, variantKey: string, token: string): Promise<void> {
-		await this.#cas<void>("clearRenameRecord", async () => {
+	#clearVariantStamp(productId: ProductId, variantKey: string, token: string): Promise<boolean> {
+		return this.#cas<boolean>("clearRenameRecord", async () => {
 			const current = await this.#products.getVersioned(productId);
-			if (current === null) return casDone(undefined);
+			if (current === null) return casDone(false);
 			const doc = normalizeProductDoc(current.value);
 			const variant = doc.variants[variantKey];
-			if (variant?.pendingRenames?.[token] === undefined) return casDone(undefined);
+			if (variant?.pendingRenames?.[token] === undefined) return casDone(false);
 			const { [token]: _done, ...rest } = variant.pendingRenames;
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1954,7 +1973,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					},
 				},
 			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(true) : CAS_RETRY;
 		});
 	}
 
@@ -2021,7 +2040,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	#claimStatus(claim: SkuOwnerDoc, doc: ProductCommerceDoc | null): ClaimStatus {
 		if (doc !== null) {
 			if (this.#claimIsBacked(doc, claim)) return "held";
-			if (owesCarryFrom(doc, claim, claim.sku)) return "owed";
+			if (owesCarry(doc, claim)) return "owed";
 		}
 		const age = this.#clock.now().getTime() - new Date(claim.claimedAt).getTime();
 		return age >= this.#claimAbandonAfterMs ? "abandoned" : "in-flight";
@@ -2060,27 +2079,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		}
 	}
 
-	/**
-	 * Release `ref`'s source claim after all its stock has moved.
-	 *
-	 * The document is RETAINED with `live: false` rather than deleted, so the next
-	 * claimant takes it over in one guarded write instead of a delete-then-insert
-	 * with a window in the middle. A claim that is not ours (somebody already took
-	 * it over) is left alone.
-	 */
-	async #releaseSku(sku: string, ref: SkuOwnerRef): Promise<void> {
-		await this.#cas<void>("releaseSku", async () => {
-			const current = await this.#skuOwners.getVersioned(sku);
-			if (current === null) return casDone(undefined);
-			if (!current.value.live || !isOwnedBy(current.value, ref)) return casDone(undefined);
-			const written = await this.#skuOwners.compareAndSet(sku, current.revision, {
-				...current.value,
-				live: false,
-			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
-		});
-	}
-
 	/** `ref`'s live claim on `sku` as it stands now, or `null` when it holds none. */
 	async #readOwnClaim(sku: string, ref: SkuOwnerRef): Promise<SkuHold | null> {
 		const current = await this.#skuOwners.getVersioned(sku);
@@ -2088,9 +2086,24 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		return { sku, revision: current.revision, doc: current.value };
 	}
 
+	/** The claim a tombstone of `ref` gives back, or `null` when it must keep it. */
+	async #releasableClaim(
+		doc: ProductCommerceDoc,
+		sku: Sku | null,
+		ref: SkuOwnerRef,
+	): Promise<SkuHold | null> {
+		const claim = sku === null ? null : await this.#readOwnClaim(sku, ref);
+		return claim === null || owesCarry(doc, claim.doc) ? null : claim;
+	}
+
 	/**
 	 * Release a claim read BEFORE a tombstone (a soft delete, an orphaning) at exactly
 	 * that revision, once the tombstone has committed — and do nothing on a mismatch.
+	 * A finished rename gives its source back the same way; see `#finishCarry`.
+	 *
+	 * The document is RETAINED with `live: false` rather than deleted, so the next
+	 * claimant takes it over in one guarded write instead of a delete-then-insert
+	 * with a window in the middle.
 	 *
 	 * The tombstone and the release are two writes, and a restore (or a variant
 	 * resurrect) can run between them: it finds the claim still live and ours,
