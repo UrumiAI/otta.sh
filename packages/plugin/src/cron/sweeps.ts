@@ -71,12 +71,13 @@
  *
  * THE TWO HAZARDS, both named because both are easy to re-introduce:
  *
- *  1. `commitMany` SKIPS a reservation id already terminal in `reservation_index`,
- *     so a partial commit can never be healed by replaying the batch. The
- *     hold-intent leg therefore drives the ORDER STORE's per-id completers
+ *  1. An inventory batch method knows nothing of the ORDER. `commitMany` finishes a
+ *     torn settle, but it neither checks that the order still owns its holds nor
+ *     closes the intent that says work is owed. The hold-intent leg therefore drives
+ *     the ORDER STORE's completers
  *     (`completeHoldAdoption`/`completeHoldCommit`/`completeHoldRelease`), which
- *     walk the order's own recorded intent one reservation at a time. Nothing here
- *     may reach for a batch method.
+ *     work from the order's own recorded intent and state. Nothing here may reach
+ *     for an inventory batch method.
  *
  *  2. Those completers read a NON-VERSIONED `get`. Between that read and their
  *     per-id writes the order can legitimately move on — an order that expired
@@ -207,6 +208,8 @@ import {
 	isScanPageLimitError,
 	isStorageContentionError,
 	ORDER_SKU_INDEX_COLLECTION,
+	orderSkuKeys,
+	SKU_POINTER_HEAL_CALLS,
 	normalizeProductDoc,
 	ORDERS_COLLECTION,
 	PRODUCT_COMMERCE_COLLECTION,
@@ -896,7 +899,9 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 		"sku-transfers": { entry: 2, unit: 12 },
 		// entry: the cursor read, the host page cursor's read when the cursor stands
 		// inside an instant (#790), and the first page. A run that reads that page cursor
-		// only to save over it (`savePageHint`) did not read it here.
+		// only to save over it (`savePageHint`) did not read it here. unit: one pointer
+		// (two calls) and a call over. An order of more skus than the leg has calls for is
+		// healed in parts (#798), so its size never enters here.
 		"order-sku-index": { entry: 3, unit: 3 },
 		// unit: one closed day's reads (its currencies, its pin, a page of orders, a
 		// page of claims, the commit: about five) and room to absorb at least one claim
@@ -2385,7 +2390,13 @@ export async function runCommerceSweeps(
 			await run(
 				"order-sku-index",
 				async (legBudget) =>
-					await healOrderSkuIndex(storage, stores, now, cursors, options, legBudget),
+					await healOrderSkuIndex(storage, stores, now, cursors, options, legBudget, {
+						read: () => state.skuIndexPart,
+						keep: (part) => {
+							state.skuIndexPart = part;
+							stateChanged = true;
+						},
+					}),
 			),
 		"reporting-heal": async () =>
 			await run(
@@ -3137,6 +3148,13 @@ interface LegHooks {
 	readonly interruptedCount?: () => number;
 }
 
+/** An order part-way through its by-sku pointers: go on `from` this one of its distinct
+ *  skus (`healOrderSkuIndex`'s `resumeAt`). */
+interface SkuIndexPart {
+	readonly orderId: string;
+	readonly from: number;
+}
+
 interface SweepState {
 	lastRun: Partial<Record<SweepLeg, string>>;
 	deferrals: Partial<Record<SweepLeg, number>>;
@@ -3158,6 +3176,9 @@ interface SweepState {
 	 *  tick that affords one order. Cleared when a run drains the listing, so the next
 	 *  pass starts at the oldest again. */
 	codAutoCancelCursor?: { createdAt: string; orderId: string };
+	/** The order `order-sku-index` last healed in parts, and where among its skus it got
+	 *  to (#798). */
+	skuIndexPart?: SkuIndexPart;
 	/** The declared index layout (`declaredIndexLayout`) the last tick saw. */
 	indexLayout?: string;
 	/** The UTC day a tick first saw a new index layout: EmDash builds the new indexes
@@ -3342,6 +3363,7 @@ async function readState(cursors: SweepCursorStore): Promise<SweepState> {
 			indexLayout,
 			indexBuildDay,
 			codAutoCancelCursor,
+			skuIndexPart,
 			cartExpiryPosition,
 			lastMaintenanceLead,
 			savedAt,
@@ -3353,6 +3375,7 @@ async function readState(cursors: SweepCursorStore): Promise<SweepState> {
 			indexLayout?: unknown;
 			indexBuildDay?: unknown;
 			codAutoCancelCursor?: unknown;
+			skuIndexPart?: unknown;
 			cartExpiryPosition?: unknown;
 			lastMaintenanceLead?: unknown;
 			savedAt?: unknown;
@@ -3362,6 +3385,8 @@ async function readState(cursors: SweepCursorStore): Promise<SweepState> {
 		if (typeof savedAt === "string") state.savedAt = savedAt;
 		const codCursor = parseCodCursor(codAutoCancelCursor);
 		if (codCursor !== undefined) state.codAutoCancelCursor = codCursor;
+		const part = parseSkuIndexPart(skuIndexPart);
+		if (part !== undefined) state.skuIndexPart = part;
 		state.cartExpiryPosition = parseCartExpiryPosition(cartExpiryPosition);
 		if (typeof indexBuildDay === "string") state.indexBuildDay = indexBuildDay;
 		state.expiryFailures = parseExpiryFailures(expiryFailures);
@@ -3394,6 +3419,16 @@ function parseCodCursor(raw: unknown): { createdAt: string; orderId: string } | 
 	if (typeof createdAt !== "string" || Number.isNaN(Date.parse(createdAt))) return undefined;
 	if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 128) return undefined;
 	return { createdAt, orderId };
+}
+
+/** A stored `skuIndexPart`, or undefined when absent or ill-formed (a lost place only
+ *  re-checks that order from its first sku). */
+function parseSkuIndexPart(raw: unknown): SkuIndexPart | undefined {
+	if (typeof raw !== "object" || raw === null) return undefined;
+	const { orderId, from } = raw as { orderId?: unknown; from?: unknown };
+	if (typeof orderId !== "string" || orderId.length === 0 || orderId.length > 128) return undefined;
+	if (typeof from !== "number" || !Number.isSafeInteger(from) || from < 1) return undefined;
+	return { orderId, from };
 }
 
 /** The kv record's failing orders, well-formed entries only, at most
@@ -4047,6 +4082,14 @@ function lastCreatedAt(items: readonly { data: { createdAt?: string } }[]): stri
  * lower bound scanned `createdAt ASC` under a page budget can never reach the
  * NEWEST orders on a busy store — precisely the ones a crash just orphaned. The
  * lookback is now only the floor a cursor-less first run starts from.
+ *
+ * AN ORDER IS HEALED IN PARTS WHEN IT DOES NOT FIT (#798). Each distinct sku is up to
+ * {@link SKU_POINTER_HEAL_CALLS} calls, and an order may fit no run at all: on Workers
+ * Free the leg has about six to spend, and an order of eight skus can need sixteen. So
+ * the calls left are checked before each pointer; when they run out the cursor stays
+ * before the order, and its place is kept in the cadence state (`part`), which the tick
+ * reads anyway and keeps a call back to write. Sizing the order up front (the walk's
+ * `estimate`) would not do: the gate admits a walk's first unit whatever its size.
  */
 async function healOrderSkuIndex(
 	storage: AdapterStorageAccess,
@@ -4055,6 +4098,10 @@ async function healOrderSkuIndex(
 	cursors: SweepCursorStore,
 	options: CommerceSweepOptions,
 	budget: LegBudget,
+	part: {
+		readonly read: () => SkuIndexPart | undefined;
+		readonly keep: (part: SkuIndexPart) => void;
+	},
 ): Promise<{ count: number; incomplete?: true; anomalies?: readonly string[] }> {
 	const orders = collectionOf<OrderDoc>(storage, ORDERS_COLLECTION);
 	const floor = new Date(
@@ -4081,7 +4128,12 @@ async function healOrderSkuIndex(
 	);
 	const walked = await walkWindow(window, budget, "order-sku-index", async (item) => {
 		const doc = item.data;
-		const healed = await stores.orderStore.healOrderSkuIndex(doc);
+		const kept = part.read();
+		const from = kept?.orderId === doc.orderId ? kept.from : 0;
+		const healed = await stores.orderStore.healOrderSkuIndex(doc, {
+			from,
+			mayContinue: () => budget.remainingQueries() >= SKU_POINTER_HEAL_CALLS,
+		});
 		written += healed.written;
 		// A pointer held by ANOTHER order is the conflict the adapter refuses to
 		// overwrite: recorded on the order, not just in the summary.
@@ -4092,6 +4144,14 @@ async function healOrderSkuIndex(
 				`sku pointer ${pointerId} is held by order ${foundOrderId}`,
 			);
 		}
+		// Kept only after the flags: a stop before this heals the same part, and flags it,
+		// again. An order finished in parts keeps its place past its last sku: the cursor
+		// rests just before the newest row, so the next run reads that order again, and
+		// would otherwise re-check it from its first sku, over as many runs.
+		const done = healed.resumeAt === null;
+		const reached = healed.resumeAt ?? orderSkuKeys(doc).length;
+		if (reached > from && (from > 0 || !done)) part.keep({ orderId: doc.orderId, from: reached });
+		if (!done) return "stop";
 	});
 	// A window cut at the page budget has more behind it, whatever the walk did.
 	const incomplete = walked.incomplete || !window.reachedEnd;
@@ -4132,10 +4192,9 @@ async function healOrderSkuIndex(
  * completes. A tick that runs out of budget leaves the remainder still matching,
  * and the next tick starts with them.
  *
- * HAZARD 1 lives here and is respected by construction: the completers below walk
- * the order's own intent and drive per-id calls. `commitMany` skips ids already
- * terminal in `reservation_index`, so replaying a batch over a partly-committed set
- * would silently complete nothing and stamp the intent done.
+ * HAZARD 1 lives here and is respected by construction: the completers below work
+ * from the order's own intent, check its state, and stamp the intent once its ids
+ * are settled. An inventory batch called from here would do neither of the last two.
  *
  * HAZARD 2 is handled below the calls: their guard reads a non-versioned `get`, so
  * a `lost` id is re-judged against the order's CURRENT state before it counts as an

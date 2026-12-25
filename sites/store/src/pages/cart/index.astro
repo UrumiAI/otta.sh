@@ -37,7 +37,6 @@
  *    inventing a name: a SKU is a true thing about the line.
  */
 import {
-	CART_COOKIE_NAME,
 	STOREFRONT_CART_READ_ROUTE,
 	totalQty,
 	type CartMoneyWire,
@@ -49,6 +48,7 @@ import { getEmDashCollection } from "emdash";
 import { getPublicPluginApiRouteHandler } from "emdash/plugin-utils";
 import HoldClock from "../../components/HoldClock.astro";
 import Storefront from "../../layouts/Storefront.astro";
+import { readCartId } from "../../lib/cart-cookie.js";
 import {
 	cartLineNames,
 	isCartPricingDegraded,
@@ -78,11 +78,11 @@ import { keepPrivate } from "../../lib/no-store.js";
    no body to store. */
 keepPrivate(Astro);
 
-const cartId = Astro.cookies.get(CART_COOKIE_NAME)?.value;
+const cartId = readCartId(Astro.cookies);
 const error = Astro.url.searchParams.get("error");
 
 const result =
-	cartId !== undefined && cartId.length > 0
+	cartId !== undefined
 		? await dispatchOttaRoute<CartReadRouteResult>(
 				getPublicPluginApiRouteHandler(Astro.locals),
 				STOREFRONT_CART_READ_ROUTE,

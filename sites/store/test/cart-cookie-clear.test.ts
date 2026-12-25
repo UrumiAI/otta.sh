@@ -10,6 +10,7 @@ import {
 	STOREFRONT_CART_LINE_REMOVE_ROUTE,
 	STOREFRONT_CART_LINE_UPDATE_ROUTE,
 } from "@urumi.ai/otta-plugin";
+import { readCartId } from "../src/lib/cart-cookie.js";
 import { POST as add } from "../src/pages/cart/add.js";
 import { POST as remove } from "../src/pages/cart/remove.js";
 import { POST as update } from "../src/pages/cart/update.js";
@@ -89,7 +90,8 @@ async function cookieSurvives(
 			new Response(null, { status, headers: { location: path } }),
 	} as unknown as APIContext;
 	const response = await shim.post(context);
-	return { survives: cookies.has("otta_cart"), location: response.headers.get("location") };
+	const survives = readCartId(context.cookies) !== undefined;
+	return { survives, location: response.headers.get("location") };
 }
 
 describe.each(ROUTES)("POST /cart/$name — cart cookie on refusal", (shim) => {

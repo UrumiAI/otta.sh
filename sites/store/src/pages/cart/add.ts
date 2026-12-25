@@ -36,7 +36,7 @@ import type { APIRoute } from "astro";
 import { getEmDashEntry } from "emdash";
 import { getDb } from "emdash/runtime";
 import {
-	clearCartCookieIfBad,
+	dropCartCookieIfBad,
 	ensureCartId,
 	failureToken,
 	PRODUCT_NOT_FOUND,
@@ -211,7 +211,8 @@ export const POST: APIRoute = async (context) => {
 		return seeOther(context, returnTo, SERVICE_UNAVAILABLE, PRODUCT_ERROR_ID);
 	}
 
-	let result = await addTo(cart.cartId);
+	let cartId = cart.cartId;
+	let result = await addTo(cartId);
 
 	// The cookie still names a cart that became an order. When that order can no
 	// longer be paid (paid, expired, failed…) the cart is SPENT: forget it, start a
@@ -233,17 +234,15 @@ export const POST: APIRoute = async (context) => {
 		!isBusyResult(result) &&
 		!result.ok &&
 		failureToken(result) === "CART_CHECKED_OUT" &&
-		(await forgetCheckedOutCart(
-			{ cookies: context.cookies, handler, url: context.url },
-			cart.cartId,
-		))
+		(await forgetCheckedOutCart({ cookies: context.cookies, handler, url: context.url }, cartId))
 	) {
-		const fresh = await ensureCartId(context, handler, { replacesCartId: cart.cartId });
+		const fresh = await ensureCartId(context, handler, { replacesCartId: cartId });
 		if (!fresh.ok) {
 			if (fresh.reason === "busy") return busyResponse(returnTo);
 			return seeOther(context, returnTo, SERVICE_UNAVAILABLE, PRODUCT_ERROR_ID);
 		}
-		result = await addTo(fresh.cartId);
+		cartId = fresh.cartId;
+		result = await addTo(cartId);
 	}
 
 	// Still busy after dispatch's one retry (same idempotency key): 503, not a
@@ -253,7 +252,7 @@ export const POST: APIRoute = async (context) => {
 		const token = failureToken(result);
 		// A stale cookie pointing at a vanished cart: drop it so the next
 		// add mints a fresh cart instead of failing forever.
-		clearCartCookieIfBad(context, token);
+		dropCartCookieIfBad(context, cartId, token);
 		// One unit refused is a sold-out item: "try a smaller quantity" would send
 		// the shopper looking for a quantity below 1 (QA2 F). More than one keeps
 		// the quantity sentence, which is true either way.

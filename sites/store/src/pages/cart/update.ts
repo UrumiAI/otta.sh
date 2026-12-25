@@ -12,8 +12,8 @@ import {
 } from "@urumi.ai/otta-plugin";
 import type { APIRoute } from "astro";
 import {
-	clearCartCookieIfBad,
 	currentCartId,
+	dropCartCookieIfBad,
 	failureToken,
 	QTY_TOO_LARGE,
 	routeDispatcher,
@@ -62,7 +62,7 @@ export const POST: APIRoute = async (context) => {
 	if (isBusyResult(result)) return busyResponse("/cart");
 	if (result === null || !result.ok) {
 		const token = failureToken(result);
-		clearCartCookieIfBad(context, token);
+		dropCartCookieIfBad(context, cartId, token);
 		return seeOther(context, "/cart", token, CART_ERROR_ID);
 	}
 

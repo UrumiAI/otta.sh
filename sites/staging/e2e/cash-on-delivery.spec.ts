@@ -147,8 +147,13 @@ test.describe("cash on delivery with Stripe unconfigured", () => {
 		]);
 		await page.waitForLoadState("load");
 
-		const cartCookie = async (): Promise<string | undefined> =>
-			(await page.context().cookies()).find((cookie) => cookie.name === "otta_cart")?.value;
+		// The cart in use: a dropped one stays in `otta_cart`, named by the marker (ADR-0048).
+		const cartCookie = async (): Promise<string | undefined> => {
+			const cookies = await page.context().cookies();
+			const valueOf = (name: string) => cookies.find((cookie) => cookie.name === name)?.value;
+			const cartId = valueOf("otta_cart");
+			return cartId === valueOf("otta_cart_dropped") ? undefined : cartId;
+		};
 
 		await page.goto("/checkout");
 		// No COD on this page ⇒ the server was not started with the write limit

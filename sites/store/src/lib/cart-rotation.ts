@@ -19,29 +19,26 @@
  * that nothing is in flight. Those keep the existing way out (the cart page's
  * panel), which the product page's notice now links to.
  *
- * Forgetting is only deleting cookies: the cart itself is untouched (it is the
- * order's record), and the next add mints a fresh cart through `ensureCartId`.
+ * Forgetting is only cookies: the cart itself is untouched (it is the order's
+ * record), and the next add mints a fresh cart through `ensureCartId`. It forgets
+ * the cart that was READ, never a newer one another tab has set (cart-cookie.ts).
  * The checkout stash goes too — it can only hold a spent client secret here.
  */
 import {
-	CART_COOKIE_NAME,
-	CART_COOKIE_PATH,
 	STOREFRONT_CART_READ_ROUTE,
 	STOREFRONT_ORDER_ROUTE,
 	type CartReadRouteResult,
 	type OrderRouteResult,
 } from "@urumi.ai/otta-plugin";
 import type { PublicPluginApiRouteHandler } from "emdash/plugin-utils";
+import { dropCartCookie, readCartId, type CookieJar } from "./cart-cookie.js";
 import { clearCheckoutCookie } from "./checkout-cookie.js";
 import { dispatchOttaRoute } from "./otta-api.js";
 
 /** The slice of a request this module needs — Astro's `APIContext` and an
  *  `.astro` page's `Astro` global both provide it. */
 export interface CartCookieContext {
-	cookies: {
-		get(name: string): { value: string } | undefined;
-		delete(name: string, options: { path: string }): void;
-	};
+	cookies: CookieJar;
 	handler: PublicPluginApiRouteHandler | undefined;
 	url: URL;
 }
@@ -54,14 +51,8 @@ export function isSpentCart(
 	return cart.orderId !== null && cart.orderId === order.id && order.state !== "pending";
 }
 
-function cookieCartId(ctx: CartCookieContext): string | undefined {
-	const value = ctx.cookies.get(CART_COOKIE_NAME)?.value;
-	return value !== undefined && value.length > 0 ? value : undefined;
-}
-
-function forget(ctx: CartCookieContext): void {
-	// Same name and path as the plugin's descriptor: a mismatched path deletes nothing.
-	ctx.cookies.delete(CART_COOKIE_NAME, { path: CART_COOKIE_PATH });
+function forget(ctx: CartCookieContext, cartId: string): void {
+	dropCartCookie(ctx.cookies, cartId);
 	clearCheckoutCookie(ctx.cookies);
 }
 
@@ -89,11 +80,11 @@ export async function forgetSpentCart(
 	order: { id: string; state: string },
 ): Promise<boolean> {
 	if (order.state === "pending") return false;
-	const cartId = cookieCartId(ctx);
+	const cartId = readCartId(ctx.cookies);
 	if (cartId === undefined) return false;
 	const cart = await readCookieCart(ctx, cartId);
 	if (cart === null || !isSpentCart(cart, order)) return false;
-	forget(ctx);
+	forget(ctx, cartId);
 	return true;
 }
 
@@ -115,6 +106,6 @@ export async function forgetCheckedOutCart(
 		ctx.url,
 	);
 	if (result === null || !result.ok || !isSpentCart(cart, result.order)) return false;
-	forget(ctx);
+	forget(ctx, cartId);
 	return true;
 }
