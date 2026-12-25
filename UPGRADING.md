@@ -305,7 +305,8 @@ folder, and compare the affected products' stock with a physical count before yo
 `wrangler.local.jsonc` instead of `wrangler.jsonc`, and passing `--config wrangler.local.jsonc` to
 the other `wrangler` commands and to `copy-inventory-snapshot.py`. Skip fetching Otta: once you have
 merged its new code, both scripts are in your checkout, at `../../scripts/`. Keep the copies
-outside it. Merging Otta's code into your checkout deploys nothing. The switch is your own build and
+outside it: run `mkdir -p ../../../otta-check`, and use `../../../otta-check` wherever these steps say
+`../otta-check`. Merging Otta's code into your checkout deploys nothing. The switch is your own build and
 plain `wrangler deploy` (§2.1), with `"preview_urls": false` in `wrangler.local.jsonc` first:
 `sites/staging/wrangler.jsonc` does not set it. Before you merge, write down the commit you last
 deployed. If "Stop before the switch" lets you reopen the old version, check out that commit, then build

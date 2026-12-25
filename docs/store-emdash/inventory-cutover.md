@@ -30,7 +30,9 @@ a database with virtual tables, and product search creates some.
 It copies plugin `otta` and six collections: `inventory`, `reservation_keys`, `reservation_index`,
 `inventory_movements`, `product_commerce` and `sku_owners`. For each one it compares the number of
 documents, their size and the sum of their revisions before the first page, after the last page and
-in the local file. If any of them differ, it stops and leaves no file. `--compare <earlier file>`
+in the local file. The file gets its name only when they all agree. If any of them differ, it stops and
+leaves no file. If the process is killed, it can leave a file that ends in `.partial`: that is not a
+copy, so delete it. `--compare <earlier file>`
 also checks every document's revision and contents against an earlier copy. If that finds a change,
 the new file stays, but do not use it: start a new attempt.
 
@@ -68,8 +70,11 @@ Never compare two reports, or decide that a finding is one you know, from a list
 
 The report stops with exit 2 above 100,000 documents, 64 MiB or 30 seconds. A large healthy store
 can pass those, so the copy script prints the report command with higher limits when they are
-needed. You can set them yourself with `--max-rows`, `--max-bytes` and `--seconds`. The limit of
-1 MiB for one document is fixed: if the report stops on it, stop the upgrade and ask for help.
+needed. You can set them yourself with `--max-rows`, `--max-bytes` and `--seconds`. `interrupted` and
+`inspection time limit reached` both mean that it ran out of time: raise `--seconds`. The limit of
+1 MiB for one document is fixed. If the report still says `selected rows exceeded the row or byte limit`
+with the limits the copy script printed, one document is larger than that: stop the upgrade and ask for
+help.
 
 **The files contain product, stock and cart identifiers.** Keep them outside the repository, never
 post them or the report's examples anywhere, and delete them when you finish. To ask for help, share
@@ -121,8 +126,9 @@ not show the opposite, because the new version clears them as it finishes.
 | `terminal_hold_residue` | A finished reservation still has its hold. `"state": "committed"` says the units were sold: check that below. Otherwise they were never given back. |
 
 These units count as held, so the store sells fewer than it has. It never sells more. If a cart still
-has the add, its expiry may give the units back, but nothing here can promise that. **If no cart has it,
-no version gives them back by itself.** The same request, sent again, returns many of them but not all,
+has the add, its expiry may give the units back, but nothing here can promise that. An order that has the
+hold may give it back when it expires or is cancelled. **If no cart and no order has it, no version gives
+them back by itself.** The same request, sent again, returns many of them but not all,
 and none once that cart has checked out. The switch does not repair them, and there is no repair tool yet.
 
 The report cannot see carts or orders, so it cannot tell these cases apart. **Do not switch on the
@@ -367,7 +373,7 @@ open now, so an order during the copy ends it with `CHANGED`. Just run it again 
 
 | What you find | What to do |
 | --- | --- |
-| Codes marked "can stay" above, `settlement_marker`, `owner_withdrawal_pending` | Nothing. They are ordinary now. |
+| Codes marked "can stay" above, `transfer_receipt_history_review`, `settlement_marker`, `owner_withdrawal_pending` | Nothing. They are ordinary now. |
 | `rename_source_holds` | Nothing while the hold is live. If that SKU is also under "Held units", it waits for as long as that hold stays. |
 | The other renames under "Continue" | They should be gone. If not, copy and report again 30 minutes later. If one is still there, ask for help. |
 | Held units, on a line that is the same as one you accepted before the switch | Expected. The switch does not repair them. |
