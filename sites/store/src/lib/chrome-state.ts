@@ -18,12 +18,12 @@
  * never a 503.
  */
 import {
-	CART_COOKIE_NAME,
 	SESSION_COOKIE_NAME,
 	STOREFRONT_SHOPPER_STATE_ROUTE,
 	type ShopperStateResult,
 } from "@urumi.ai/otta-plugin";
 import { getPublicPluginApiRouteHandler } from "emdash/plugin-utils";
+import { readCartId } from "./cart-cookie.js";
 import { isCartTerminal } from "./cart-view.js";
 import { dispatchOttaRouteOnce } from "./otta-api.js";
 
@@ -57,10 +57,10 @@ export async function readShopperState(
 	request: ShopperStateRequest,
 	want: { count: boolean; signedIn: boolean },
 ): Promise<ShopperState> {
-	const cartId = want.count ? request.cookies.get(CART_COOKIE_NAME)?.value : undefined;
+	const cartId = want.count ? readCartId(request.cookies) : undefined;
 	const sessionToken = want.signedIn ? request.cookies.get(SESSION_COOKIE_NAME)?.value : undefined;
 	const input = {
-		...(cartId !== undefined && cartId.length > 0 ? { cartId } : {}),
+		...(cartId !== undefined ? { cartId } : {}),
 		...(sessionToken !== undefined && sessionToken.length > 0 ? { sessionToken } : {}),
 	};
 	if (Object.keys(input).length === 0) return NOTHING;

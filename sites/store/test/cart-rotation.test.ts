@@ -28,6 +28,7 @@ vi.mock("emdash", () => ({ getEmDashEntry: vi.fn() }));
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readCartId } from "../src/lib/cart-cookie.js";
 import { forgetSpentCart, isSpentCart } from "../src/lib/cart-rotation.js";
 import { keepPrivate } from "../src/lib/no-store.js";
 import { cartErrorAction } from "../src/lib/error-messages.js";
@@ -155,7 +156,7 @@ describe("forgetSpentCart — the order confirmation page", () => {
 				{ id: "ord-1", state: "paid" },
 			),
 		).toBe(true);
-		expect(deleted).toContain(CART_COOKIE_NAME);
+		expect(readCartId(cookies)).toBeUndefined();
 		expect(deleted).toContain(CHECKOUT_COOKIE_NAME);
 		expect(calls.map((c) => c.route)).toEqual([STOREFRONT_CART_READ_ROUTE]);
 	});

@@ -14,6 +14,7 @@ import path from "node:path";
 import { STOREFRONT_CART_CREATE_ROUTE } from "@urumi.ai/otta-plugin";
 import type { APIContext } from "astro";
 import { describe, expect, test } from "vitest";
+import { DROPPED_CART_COOKIE_NAME } from "../src/lib/cart-cookie.js";
 import { CHECKOUT_COOKIE_NAME } from "../src/lib/checkout-cookie.js";
 import { staleCurrencyNotice } from "../src/lib/stale-currency.js";
 import { POST as SWITCH_POST } from "../src/pages/cart/switch-currency.js";
@@ -137,7 +138,7 @@ describe("POST /cart/switch-currency", () => {
 		const { context, cookieOps } = makeContext({ ok: false, reason: "CART_NOT_FOUND" });
 		const response = await SWITCH_POST(context);
 		expect(response.headers.get("location")).toBe("/cart?error=CART_NOT_FOUND#cart-error");
-		expect(cookieOps).toContainEqual({ op: "delete", name: "otta_cart" });
+		expect(cookieOps).toEqual([{ op: "set", name: DROPPED_CART_COOKIE_NAME, value: "cart-old" }]);
 	});
 
 	test("a cart checked out meanwhile keeps its cookie and is told so on /cart", async () => {
