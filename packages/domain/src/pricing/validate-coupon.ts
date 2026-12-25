@@ -116,23 +116,27 @@ const ZONED_ISO_INSTANT =
 
 /**
  * A coupon window bound as epoch milliseconds, or `null` when it cannot be read
- * as ONE unambiguous instant: not a zoned ISO-8601 date-time, or a calendar date
- * that does not exist (`2026-13-01`, `2026-02-30`). The single reader for every
- * place that judges or stores a coupon window — checkout (`validateCoupon`), the
- * admin's status column and the rules client's write check — so they cannot
- * disagree about what a bound means.
+ * as ONE unambiguous instant: not a zoned ISO-8601 date-time, a calendar date
+ * that does not exist (`2026-13-01`, `2026-02-30`), or a year outside 0100–9999
+ * (as written, or in UTC). The single reader for every place that judges or
+ * stores a coupon window — checkout (`validateCoupon`), the admin's status column
+ * and the rules client's write check — so they cannot disagree about what a
+ * bound means.
  */
 export function parseCouponInstant(text: string): number | null {
 	if (!ZONED_ISO_INSTANT.test(text)) return null;
+	// A year below 100 is a two-digit year typed by mistake: a browser's date field
+	// turns "02/03/27" into 0027-02-03. Read as real, that start is long past, and a
+	// coupon scheduled for 2027 would go live at once.
+	if (text.startsWith("00")) return null;
 	// `Date.parse` ROLLS an impossible day over (`2026-02-30` → 2 March) instead
 	// of refusing it, so the calendar date is checked on its own first.
-	// Parse the ISO day directly. Date.UTC(y, ...) treats 0000–0099 as 1900–1999.
 	const date = text.slice(0, 10);
 	const day = new Date(date);
 	if (Number.isNaN(day.getTime()) || !day.toISOString().startsWith(date)) return null;
-	// The admin stores toISOString(). An offset crossing either four-digit
-	// year limit would produce an expanded year that checkout cannot read.
+	// The admin stores toISOString(). An offset crossing either year limit would
+	// store a bound that this same reader, at checkout, then refuses.
 	const instant = new Date(text);
 	const year = instant.getUTCFullYear();
-	return year >= 0 && year <= 9999 ? instant.getTime() : null;
+	return year >= 100 && year <= 9999 ? instant.getTime() : null;
 }

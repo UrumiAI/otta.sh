@@ -176,6 +176,13 @@ describe("parseZoneRegions — lenient, for stored (possibly legacy) zones", () 
 	test("non-string entries are invalid, stringified", () => {
 		expect(parseZoneRegions(["US", 7])).toEqual({ codes: ["US"], invalid: ["7"] });
 	});
+
+	test("an entry that cannot be stringified is still reported, under a placeholder", () => {
+		expect(parseZoneRegions([{ toString: null }, "US"])).toEqual({
+			codes: ["US"],
+			invalid: ["[invalid region]"],
+		});
+	});
 });
 
 describe("validateZoneRegionsInput — strict, for the admin's writes", () => {

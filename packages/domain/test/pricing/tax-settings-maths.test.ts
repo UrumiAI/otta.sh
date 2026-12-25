@@ -360,6 +360,13 @@ describe("shipping tax class — WooCommerce 'based on cart items' (woo-facts-ve
 		).toBe("b-reduced");
 	});
 
+	test("a class the store does not declare is skipped; with none declared → standard", () => {
+		const lines = [line("0", 1, "deleted"), line("1", 1, "zero"), line("2", 1, "gone")];
+		const declared = new Map([["zero", "Zero rate"]]);
+		expect(inheritShippingTaxClass(lines, declared)).toBe("zero");
+		expect(inheritShippingTaxClass(lines, new Map())).toBe("standard");
+	});
+
 	// Review 2a A m1: WooCommerce's `ORDER BY name` runs under MySQL's default
 	// collation, which compares case-insensitively — so "beer" sorts before "Wine",
 	// where a code-unit compare puts every capital first.

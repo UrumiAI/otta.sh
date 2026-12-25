@@ -6445,6 +6445,36 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 			).rejects.toMatchObject({ code: "INVALID_INPUT", field: "expiresAt" });
 		});
 
+		test("a coupon window bound with a two-digit year is refused on create and edit, and the stored window is kept", async () => {
+			// 0027-02-03 is what a browser's date field makes of "02/03/27". Stored as
+			// a start, it would open a coupon scheduled for 2027 at once; as an expiry,
+			// it would end a live one.
+			const mistyped = "0027-02-03T00:00:00.000Z";
+			const window = {
+				startsAt: "2027-02-03T00:00:00.000Z",
+				expiresAt: "2027-03-03T23:59:59.999Z",
+			};
+			const base = {
+				id: "two-digit",
+				code: "TWODIGIT",
+				type: "fixed_amount",
+				amountCents: 500,
+				currency: "USD",
+			};
+			for (const field of ["startsAt", "expiresAt"]) {
+				await expect(
+					client.createCoupon({ ...base, ...window, [field]: mistyped }),
+				).rejects.toMatchObject({ code: "INVALID_INPUT", field });
+			}
+			expect((await client.createCoupon({ ...base, ...window })).ok).toBe(true);
+			for (const field of ["startsAt", "expiresAt"]) {
+				await expect(
+					client.updateCoupon("two-digit", { amountCents: 500, ...window, [field]: mistyped }),
+				).rejects.toMatchObject({ code: "INVALID_INPUT", field });
+			}
+			expect((await client.listCoupons({ search: "TWODIGIT" })).coupons[0]).toMatchObject(window);
+		});
+
 		test("tax: create class+rate, CAS-edit, delete", async () => {
 			// ARRANGEMENT, not an assertion: a zone of this case's OWN. It used to
 			// name `z1` — the zone the shipping case above creates AND deletes — so

@@ -31,8 +31,8 @@ const NOW = "2026-10-02T12:00:00.500Z";
 const ctx = { now: NOW, subtotalCents: cents(5000), currency: USD };
 
 // 31d170c7. The rules client stores toISOString() and checkout reads it back.
-test("coupon bounds round-trip through canonical UTC, including the first century", () => {
-	const first = new Date("0000-01-01T00:00:00.000Z");
+test("coupon bounds round-trip through canonical UTC in the years 0100-9999", () => {
+	const first = new Date("0100-01-01T00:00:00.000Z");
 	const last = new Date("9999-12-31T23:59:59.999Z");
 	fc.assert(
 		fc.property(fc.date({ min: first, max: last, noInvalidDate: true }), (day) => {
@@ -41,11 +41,33 @@ test("coupon bounds round-trip through canonical UTC, including the first centur
 			expect(validateCoupon(record({ startsAt: text }), { ...ctx, now: text }).ok).toBe(true);
 			expect(validateCoupon(record({ expiresAt: text }), { ...ctx, now: text }).ok).toBe(false);
 		}),
-		{ examples: [[first], [new Date("0096-02-29T23:59:59Z")], [last]] },
+		{ examples: [[first], [last]] },
 	);
-	// Offsets must not produce an expanded year that this same parser cannot read.
-	expect(parseCouponInstant("0000-01-01T00:00+01:00")).toBeNull();
+	// An offset must not produce a UTC year that this same parser cannot read back.
+	expect(parseCouponInstant("0100-01-01T00:00+01:00")).toBeNull();
 	expect(parseCouponInstant("9999-12-31T23:59-01:00")).toBeNull();
+});
+
+test("a year below 100 is a two-digit year typed by mistake: unreadable, so it never opens a coupon", () => {
+	// A browser's date field turns "02/03/27" into 0027-02-03. Read as a real
+	// instant, that start is long past and a coupon scheduled for 2027 goes live.
+	fc.assert(
+		fc.property(
+			fc.date({
+				min: new Date("0000-01-01T00:00:00.000Z"),
+				max: new Date("0099-12-31T23:59:59.999Z"),
+				noInvalidDate: true,
+			}),
+			(day) => {
+				const text = day.toISOString();
+				expect(parseCouponInstant(text)).toBeNull();
+				expect(validateCoupon(record({ startsAt: text }), ctx).ok).toBe(false);
+			},
+		),
+		{ examples: [[new Date("0027-02-03T00:00:00.000Z")], [new Date("0096-02-29T23:59:59Z")]] },
+	);
+	// The year AS WRITTEN counts too, even where the offset moves it into year 100.
+	expect(parseCouponInstant("0099-12-31T23:30-01:00")).toBeNull();
 });
 
 test("a held redemption bypasses exhaustion alone, preserving the order of refusals (#627)", () => {
@@ -125,6 +147,7 @@ describe("validateCoupon — FAILS CLOSED on a bound it cannot read", () => {
 	// and not an ended one forever.
 	for (const bad of [
 		"2026-13-01",
+		"2026-13-01T00:00:00Z",
 		"2026-02-30T00:00:00Z",
 		"not a date",
 		"2026-10-02T12:00:00",
