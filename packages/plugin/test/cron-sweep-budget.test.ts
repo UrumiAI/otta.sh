@@ -1442,6 +1442,44 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		}
 	});
 
+	test("a lookup that fails behind a released hold is logged with its error", async () => {
+		const broken = new Error("reservation index unavailable");
+		let unreadable: string | undefined;
+		const h = await fixture(
+			"healthy",
+			(base) => ({
+				...base,
+				[RESERVATION_INDEX_COLLECTION]: new Proxy(base[RESERVATION_INDEX_COLLECTION]!, {
+					get(target, property) {
+						const method: unknown = Reflect.get(target, property, target);
+						if (typeof method !== "function") return method;
+						return async (...args: unknown[]) => {
+							if (property === "get" && args[0] === unreadable) throw broken;
+							return await (method as (...args: unknown[]) => Promise<unknown>).apply(target, args);
+						};
+					},
+				}),
+			}),
+			600,
+		);
+		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			for (const sku of ["LOGGED-1", "LOGGED-2"]) {
+				await h.inventory.seedOnHand(toSku(sku), 1);
+				const key = idempotencyKey(sku);
+				await h.carts.claimMutation({ cartId: h.cartId, key, kind: "add" });
+				const id = await h.reserve(sku, sku);
+				await h.attach(sku, sku, id);
+				if (sku === "LOGGED-2") unreadable = id;
+			}
+			expect(await h.tick()).toMatchObject({ count: 1, incomplete: true });
+			expect(logged).toHaveBeenCalledWith(expect.stringContaining("expire-holds"), broken);
+		} finally {
+			logged.mockRestore();
+			await h.db.close();
+		}
+	});
+
 	test("a checked-out cart with many stale lines eventually reaches its live sibling and another cart", async () => {
 		const h = await fixture();
 		try {

@@ -758,7 +758,7 @@ export class EmdashCartStore implements CartStore {
 					} catch (err) {
 						if (scan?.isRefusal?.(err) === true) throw err;
 						if (scan !== undefined)
-							scan.error = new Error("could not read a saved cart expiry slot");
+							scan.error = new Error("could not read a saved cart expiry slot", { cause: err });
 						continue;
 					}
 				}

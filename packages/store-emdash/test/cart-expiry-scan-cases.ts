@@ -424,9 +424,10 @@ export function cartExpiryScanCases(bound: {
 			const live = await heldAdd(h, "LATER");
 			h.advance(PAST_TTL_MS);
 			const real = carts();
+			const broken = new Error("storage unavailable");
 			const fault = delegatingCollection(real, {
 				async get(id) {
-					if (id === unreadable.cartId) throw new Error("storage unavailable");
+					if (id === unreadable.cartId) throw broken;
 					return real.get(id);
 				},
 			});
@@ -442,7 +443,7 @@ export function cartExpiryScanCases(bound: {
 			});
 			expect(result).toMatchObject({
 				won: 1,
-				error: { message: "could not read a saved cart expiry slot" },
+				error: { message: "could not read a saved cart expiry slot", cause: broken },
 			});
 			expect(await stockOf(live.stock)).toEqual(RETURNED);
 			expect(await stockOf(unreadable.stock)).toEqual(HELD);

@@ -1944,7 +1944,10 @@ export async function runCommerceSweeps(
 					);
 					if (scan.error instanceof CartExpiryCursorError) reportCartCursorReset(scan.error);
 					else if (scan.error !== undefined) {
-						console.error("[otta] cron sweep expire-holds had an interrupted cart or entry read");
+						console.error(
+							"[otta] cron sweep expire-holds had an interrupted cart or entry read:",
+							scan.error,
+						);
 					}
 					noteUnits("expire-holds", attempts, legBudget);
 					if (attempts >= limit) stoppedByBudget.delete("expire-holds");
