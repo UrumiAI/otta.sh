@@ -207,6 +207,32 @@ describe("reports period: resolving the interaction", () => {
 		expect(range.previous).toMatchObject({ fromDay: "2026-08-22", days: 30 });
 	});
 
+	// `Date` rolls these into the next month, so the page answered for days nobody chose.
+	test.each([
+		["2026-02-29", "2026-03-31"],
+		["2026-02-01", "2026-02-30"],
+		["2026-02-01", "2026-04-31"],
+		["2026-02-29T09:00:00.000Z", "2026-03-31"],
+		["2026-02-01", "2026-02-30T09:00:00+05:00"],
+	])("%s to %s names a day that does not exist, so it is refused", (from, to) => {
+		const range = resolveReportsRange({ values: { from, to } }, TODAY);
+		expect(range.preset).toBe("custom");
+		expect(range.fromDay).toBe("2026-09-21");
+		expect(range.problem).toMatch(/calendar date/);
+	});
+
+	test("a leap day, and an instant whose offset puts it on another UTC day, still resolve", () => {
+		const leap = resolveReportsRange({ values: { from: "2024-02-29", to: "2024-02-29" } }, TODAY);
+		expect(leap.problem).toBeUndefined();
+		expect(leap).toMatchObject({ fromDay: "2024-02-29", toDay: "2024-02-29", days: 1 });
+		const offset = resolveReportsRange(
+			{ values: { from: "2026-03-01T01:00:00+05:00", to: "2026-03-02" } },
+			TODAY,
+		);
+		expect(offset.problem).toBeUndefined();
+		expect(offset.fromDay).toBe("2026-02-28");
+	});
+
 	test("the edges of the accepted years still resolve, with well-formed days", () => {
 		const first = resolveReportsRange({ from: "1970-01-01", to: "1970-01-03" }, TODAY);
 		expect(first.problem).toBeUndefined();
