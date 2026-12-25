@@ -1240,8 +1240,8 @@ scheduling, their batch sizes and their anomaly reporting. This record's obligat
 ones the adapters as built now *depend* on, because a missing sweeper is a correctness bug (Consequences)
 and that list has grown:
 
-1. **Inventory movement claims** — mark a claim `applied` while its key is still witnessed by the
-   aggregate's ring or a hold's `lastMovementKey`, before eviction can occur (§2's sweeper contract).
+1. **Inventory movement claims** — *no longer owed (§2, amendment of 2026-12-21)*: the writer that
+   evicts a ring entry records that entry's answer on its claim first.
 2. **Orphan reservation index entries, and claimed-but-never-completed reservation key documents.**
 3. **Partial cross-SKU hold batches** — driven from the order's own recorded intent via the
    `holdsPendingAt` index and the corresponding completion calls. A commit replay
