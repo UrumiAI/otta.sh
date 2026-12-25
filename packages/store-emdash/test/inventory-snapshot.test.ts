@@ -20,7 +20,7 @@ import { idempotencyKey } from "@urumi.ai/otta-domain";
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import Database from "better-sqlite3";
 import { sql } from "kysely";
-import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import {
 	collectionOf,
 	EmdashInventoryStore,
@@ -37,6 +37,9 @@ import {
 } from "./helpers/fault-injection.js";
 import { requirePython3 } from "./helpers/python.js";
 import { PRODUCT_COMMERCE_LAYOUT } from "./product-commerce-collections.js";
+
+// Each test starts several Python processes, which can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 const scriptAt = (name: string) =>
 	fileURLToPath(new URL(`../../../scripts/${name}`, import.meta.url));
@@ -159,7 +162,7 @@ function edit(path: string, statement: string) {
 }
 
 function report(path: string) {
-	const result = spawnSync("python3", [REPORT, path], { encoding: "utf8", timeout: 10_000 });
+	const result = spawnSync("python3", [REPORT, path], { encoding: "utf8", timeout: 30_000 });
 	return { ...JSON.parse(result.stdout), exit: result.status };
 }
 

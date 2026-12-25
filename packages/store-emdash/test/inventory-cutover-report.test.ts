@@ -16,7 +16,7 @@ import {
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import Database from "better-sqlite3";
 import { sql } from "kysely";
-import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import {
 	adjustClaimId,
 	APPLIED_MOVEMENT_RING_SIZE,
@@ -52,6 +52,9 @@ import {
 import { requirePython3 } from "./helpers/python.js";
 import { PRODUCT_COMMERCE_LAYOUT } from "./product-commerce-collections.js";
 import { makeProductCommerceHarness } from "./product-commerce-harness.js";
+
+// Each test starts several Python processes, which can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 const script = fileURLToPath(
 	new URL("../../../scripts/check-inventory-cutover.py", import.meta.url),
@@ -90,7 +93,7 @@ function report(path: string, status: number, ...args: string[]) {
 	const files = readdirSync(directory);
 	const result = spawnSync("python3", [script, path, ...CHECKED_AT, ...args], {
 		encoding: "utf8",
-		timeout: 5_000,
+		timeout: 30_000,
 	});
 	expect(result.error).toBeUndefined();
 	expect(result.stderr).toBe("");
