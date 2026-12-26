@@ -32,6 +32,22 @@ export function formatMoney(amount: Cents, currencyCode: Currency, locale: strin
 	return format.format(toMajorUnitsString(amount, digits));
 }
 
+export type MoneyFormatter = (amount: Cents, currencyCode: Currency) => string;
+
+/** Reuse formatters while rendering one page, including for client-supplied locales. */
+export function createMoneyFormatter(locale: string): MoneyFormatter {
+	if (CACHED_LOCALES.has(locale)) return (amount, code) => formatMoney(amount, code, locale);
+	const formats = new Map<Currency, ReturnType<typeof buildCurrencyFormat>>();
+	return (amount, code) => {
+		let entry = formats.get(code);
+		if (entry === undefined) {
+			entry = buildCurrencyFormat(locale, code);
+			formats.set(code, entry);
+		}
+		return entry.format.format(toMajorUnitsString(amount, entry.digits));
+	};
+}
+
 /**
  * Locale-independent major-unit decimal string (e.g. `"19.99"`, JPY
  * `"1999"`) — exactly the shape schema.org's `Offer.price` wants (§7 step
@@ -41,16 +57,6 @@ export function majorUnits(amount: Cents, currencyCode: Currency): string {
 	return toMajorUnitsString(amount, minorUnitDigits(currencyCode));
 }
 
-/**
- * The formatter and the exponent for `currencyCode`. The exponent is the
- * currency table's ({@link minorUnitDigits}: JPY 0, USD 2, KWD 3), the SAME one
- * the money inputs parse with — so what was typed is what is shown. ICU agrees
- * with the table for almost every listed code, and then the formatter is built
- * exactly as it always was (byte-identical output). Only where ICU's default
- * differs (HUF, IDR, COP, PKR: CLDR 0, ISO 2) are the fraction digits pinned to
- * the table's, so ICU never rounds away a stored minor unit. A code outside the
- * table falls back to ICU's own exponent, i.e. today's behaviour.
- */
 function currencyFormat(
 	locale: string,
 	currencyCode: string,
@@ -80,40 +86,22 @@ export const FORMAT_CACHE_CAP = 256;
 
 const FORMATS = new Map<string, { format: Intl.NumberFormat; digits: number }>();
 
-/** ICU's default currency exponent per code, probed once (bounded: a branded
- *  `Currency` is three letters). */
-const ICU_DEFAULT_DIGITS = new Map<string, number>();
-
-function icuDefaultDigits(currencyCode: string): number {
-	const known = ICU_DEFAULT_DIGITS.get(currencyCode);
-	if (known !== undefined) return known;
-	const digits =
-		new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).resolvedOptions()
-			.maximumFractionDigits ?? 2;
-	ICU_DEFAULT_DIGITS.set(currencyCode, digits);
-	return digits;
-}
-
 /** How many formatters are cached — for the bound's own test. */
 export function formatCacheSize(): number {
 	return FORMATS.size;
 }
 
+/**
+ * Use the currency table's exponent for both the decimal and the formatter.
+ * Pinning the fraction digits preserves stored minor units when ICU uses a
+ * different default (e.g. HUF). Unlisted codes use ICU's exponent via
+ * {@link minorUnitDigits}.
+ */
 function buildCurrencyFormat(
 	locale: string,
 	currencyCode: string,
 ): { format: Intl.NumberFormat; digits: number } {
 	const digits = minorUnitDigits(currencyCode);
-	// ICU's own exponent for the code decides whether the fraction digits need
-	// pinning. It is a property of the CURRENCY (CLDR's currency data), not the
-	// locale, so it is probed once per code — and a locale that is not cached
-	// builds exactly one formatter per call.
-	if (icuDefaultDigits(currencyCode) === digits) {
-		return {
-			format: new Intl.NumberFormat(locale, { style: "currency", currency: currencyCode }),
-			digits,
-		};
-	}
 	return {
 		format: new Intl.NumberFormat(locale, {
 			style: "currency",

@@ -32,7 +32,7 @@ import { commerceStorageLayout } from "./sandbox/storage-layout.js";
  * a catalogue with few low rows cost about two reads per product. Workers Free
  * allows 50 queries per invocation, so the filter failed past ~25 products. The
  * matching set is now resolved once per request, shared by the list and the
- * count, and the stock is read the cheaper way: a `get` per candidate sku, or
+ * count, and the stock is read the cheaper way: a `getMany` per 50 candidate skus, or
  * the whole `inventory` collection paged into a map.
  */
 
@@ -190,6 +190,47 @@ async function walk(
 	throw new Error("the walk did not end");
 }
 
+test("100 product summaries use four reads and preserve requested order and missing stock", async () => {
+	const db = await makeSqliteStorage(commerceStorageLayout());
+	try {
+		const rows = Array.from({ length: 100 }, (_, i) => ({
+			id: `p-${String(i)}`,
+			sku: `S-${String(i)}`,
+			onHand: i,
+			createdAt: at(i),
+			deleted: i === 99,
+		}));
+		await seed(db.storage, [
+			...rows,
+			{ id: "unknown", sku: "UNKNOWN", createdAt: at(100) },
+			{ id: "unassigned", sku: null, createdAt: at(101) },
+		]);
+		const { client, counts } = countedClient(db.storage);
+		const ordered = rows.toReversed();
+		const page = await client.getProductSummaries(ordered.map((r) => r.id));
+		expect(page.map((r) => [r.productId, r.onHand])).toEqual(ordered.map((r) => [r.id, r.onHand]));
+		expect(page[0]?.deletedAt).toBe(at(99));
+		expect(counts).toEqual({ total: 4, inventory: { getMany: 2 } });
+		reset(counts);
+		const mixed = await client.getProductSummaries([
+			"unknown",
+			"missing",
+			"p-0",
+			"unassigned",
+			"p-0",
+		]);
+		expect(mixed.map((r) => [r.productId, r.onHand])).toEqual([
+			["unknown", null],
+			["p-0", 0],
+			["unassigned", null],
+			["p-0", 0],
+		]);
+		expect(counts).toEqual({ total: 2, inventory: { getMany: 1 } });
+	} finally {
+		await db.close();
+	}
+});
+
 describe("the Low stock only filter resolves its stock once per request (#600)", () => {
 	test("60 products with 2 low: one page and its total in under 50 storage calls", async () => {
 		const storage = await freshStorage();
@@ -258,9 +299,9 @@ describe("the Low stock only filter resolves its stock once per request (#600)",
 
 		expect(page.products.map((p) => [p.productId, p.onHand])).toEqual([["needle-low", 2]]);
 		expect(page.total).toBe(1);
-		// Two candidates cost two reads, not the ⌈1562/100⌉ map pages.
-		expect(counts.inventory).toEqual({ count: 1, get: 2 });
-		expect(counts.total).toBe(4);
+		// Two candidates fit a single batch.
+		expect(counts.inventory).toEqual({ count: 1, getMany: 1 });
+		expect(counts.total).toBe(3);
 	});
 
 	test("a mixed catalogue lists and counts exactly what a per-product stock read decides, under both strategies", async () => {
@@ -304,9 +345,9 @@ describe("the Low stock only filter resolves its stock once per request (#600)",
 			{ search: "bulk" },
 		] satisfies ProductsListFilter[];
 		const { client, counts } = countedClient(storage);
-		const check = async (strategy: "map" | "get"): Promise<void> => {
+		const check = async (strategy: "map" | "getMany"): Promise<void> => {
 			for (const filter of filters) {
-				// The reference: the unfiltered walk reads each row's stock on its own,
+				// The unfiltered walk reads stock for each page of products,
 				// so keeping the rows at or under the threshold is the per-product
 				// decision the filter must reproduce.
 				const reference = (await walk(client, filter, 100)).rows.filter(
@@ -318,17 +359,118 @@ describe("the Low stock only filter resolves its stock once per request (#600)",
 					expect(filtered.rows).toEqual(reference);
 					expect(new Set(filtered.totals)).toEqual(new Set([reference.length]));
 					// The strategy the inventory's size forces, proven by the calls made.
-					const other = strategy === "map" ? "get" : "query";
-					expect(counts.inventory[strategy === "map" ? "query" : "get"] ?? 0).toBeGreaterThan(0);
+					const other = strategy === "map" ? "getMany" : "query";
+					expect(counts.inventory[strategy === "map" ? "query" : "getMany"] ?? 0).toBeGreaterThan(
+						0,
+					);
 					expect(counts.inventory[other]).toBeUndefined();
 				}
 			}
 		};
-		// Under 100 inventory documents one map page is never dearer than a read
-		// per candidate; past every candidate count, a read per candidate is cheaper.
+		// One inventory page ties one candidate batch. With thousands of
+		// unrelated SKUs, reading just the candidates is cheaper.
 		await check("map");
 		await seedUnownedStock(storage, "VAR", 5000, 0);
-		await check("get");
+		await check("getMany");
+	});
+
+	test("reports exact catalog totals on every page across seeded low-stock filters", async () => {
+		const fixtureSeed = 801226;
+		const base = { search: "match", deleted: false };
+		let state = fixtureSeed;
+		const sample = (max: number): number => {
+			state = (state * 16807) % 2147483647;
+			return state % max;
+		};
+		const matching = (stock: readonly (number | undefined)[]) =>
+			stock.map((onHand, index) => ({ id: `${base.search}-${String(index)}`, onHand }));
+		const datasets = [
+			{
+				threshold: 0,
+				rows: [
+					...matching([0, 0, 0, 0, 0, 1, undefined]),
+					{ id: "other-zero", onHand: 0 },
+					{ id: "match-archived", onHand: 0, deleted: true },
+				],
+			},
+			{ threshold: 4, rows: matching([4, 2, 4, 1, 5]) },
+			{ threshold: 2, rows: [...matching([3, undefined]), { id: "other-low", onHand: 1 }] },
+			...Array.from({ length: 3 }, () => {
+				const threshold = 1 + sample(8);
+				const low = Array.from({ length: 1 + sample(6) }, () => sample(threshold + 1));
+				return {
+					threshold,
+					rows: [
+						...matching([...low, threshold + 1, undefined]),
+						{ id: "other-low", onHand: threshold },
+					],
+				};
+			}),
+		] satisfies { threshold: number; rows: Omit<Seed, "sku" | "createdAt">[] }[];
+
+		const db = await makeSqliteStorage(commerceStorageLayout());
+		try {
+			const { client } = countedClient(db.storage);
+			for (const [index, { threshold, rows }] of datasets.entries()) {
+				await db.reset();
+				// Distinct timestamps scramble the seeded insertion order.
+				const fixtures: Seed[] = rows.map((row, position) => ({
+					...row,
+					sku: `SKU-${row.id}`,
+					createdAt: at(10 * sample(1000) + position),
+				}));
+				await seed(db.storage, fixtures);
+
+				const lowStock = { ...base, lowStockThreshold: threshold };
+				const walks: { filter: ProductsListFilter; limit: number }[] = [
+					{ filter: lowStock, limit: 2 },
+					{ filter: lowStock, limit: 3 },
+				];
+				if (index === 0) walks.push({ filter: base, limit: 2 });
+
+				for (const { filter, limit } of walks) {
+					const cutoff = filter.lowStockThreshold;
+					const expected = fixtures
+						.filter(
+							(row) =>
+								row.deleted !== true &&
+								row.id.includes(base.search) &&
+								(cutoff === undefined || (row.onHand !== undefined && row.onHand <= cutoff)),
+						)
+						.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
+						.map((row) => row.id);
+					const context = `seed=${String(fixtureSeed)} set=${String(index)} threshold=${String(cutoff)} filter=${JSON.stringify(filter)} limit=${String(limit)}`;
+					const seenCursors = new Set<string>();
+					const ids: string[] = [];
+					let cursor: string | undefined;
+					for (let step = 1; ; step++) {
+						const pageContext = `${context} step=${String(step)}`;
+						expect(step, `${pageContext}: page-call cap`).toBeLessThanOrEqual(5);
+						const page = await client.listProducts(filter, { cursor, limit });
+						expect(page.cursorRejected, `${pageContext}: rejected cursor`).toBeUndefined();
+						if (page.nextCursor !== null) {
+							expect(seenCursors.has(page.nextCursor), `${pageContext}: repeated cursor`).toBe(
+								false,
+							);
+							seenCursors.add(page.nextCursor);
+						}
+						// Continue after a total mismatch to check the remaining cursor pages.
+						expect.soft(page.total, `${pageContext}: exact total`).toBe(expected.length);
+						const pageIds = page.products.map((product) => product.productId);
+						ids.push(...pageIds);
+						expect(new Set(ids).size, `${pageContext}: duplicate IDs`).toBe(ids.length);
+						expect(pageIds, `${pageContext}: exact page IDs`).toEqual(
+							expected.slice((step - 1) * limit, step * limit),
+						);
+						if (page.nextCursor === null) break;
+						cursor = page.nextCursor;
+					}
+					expect(ids, `${context}: complete ID walk`).toEqual(expected);
+				}
+			}
+		} finally {
+			await db.close();
+		}
 	});
 
 	test("the stock is never reused past the call that read it", async () => {

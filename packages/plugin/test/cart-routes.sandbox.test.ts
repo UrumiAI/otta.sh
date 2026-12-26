@@ -76,17 +76,16 @@ interface SeedProduct {
 	readonly onHand?: number;
 }
 
+type CollectionRead = [method: "get" | "getMany" | "query", argument: unknown];
+
 /** One operation log per instrumented collection. */
 interface CollectionCalls {
 	/** Every method name the plugin invoked, in order. */
 	readonly calls: string[];
-	/** The argument object of each `query`. */
-	readonly queries: unknown[];
-	/** The key of each `get`. */
-	readonly gets: string[];
-	/** While true, the next `query` fails instead of running — a database fault
-	 *  injected at the seam the store itself uses. */
-	failQuery: boolean;
+	/** Each read's method and first argument, in call order. */
+	readonly reads: CollectionRead[];
+	/** Fail reads at the storage seam after recording the attempt. */
+	failReads: boolean;
 	reset(): void;
 }
 
@@ -104,18 +103,14 @@ function instrument(name: string): CollectionCalls {
 	const target = storage[name];
 	if (target === undefined) throw new Error(`no '${name}' collection to instrument`);
 	const calls: string[] = [];
-	const queries: unknown[] = [];
-	const gets: string[] = [];
 	const log: CollectionCalls = {
 		calls,
-		queries,
-		gets,
-		failQuery: false,
+		reads: [],
+		failReads: false,
 		reset() {
 			calls.length = 0;
-			queries.length = 0;
-			gets.length = 0;
-			this.failQuery = false;
+			this.reads.length = 0;
+			this.failReads = false;
 		},
 	};
 	storage[name] = new Proxy(target, {
@@ -125,22 +120,15 @@ function instrument(name: string): CollectionCalls {
 			const bound = (value as (...args: unknown[]) => unknown).bind(target);
 			return (...args: unknown[]) => {
 				calls.push(String(property));
-				if (property === "query") {
-					queries.push(args[0]);
-					if (log.failQuery) throw new Error("injected storage fault");
+				if (property === "get" || property === "getMany" || property === "query") {
+					log.reads.push([property, args[0]]);
+					if (log.failReads) throw new Error("injected storage fault");
 				}
-				if (property === "get") gets.push(String(args[0]));
 				return bound(...args);
 			};
 		},
 	}) as (typeof storage)[string];
 	return log;
-}
-
-/** The ids one `product_commerce.query` asked for. */
-function queriedIds(call: unknown): string[] {
-	const where = (call as { where?: { productId?: { in?: string[] } } }).where;
-	return where?.productId?.in ?? [];
 }
 
 function commerceStore(): EmdashProductCommerceStore {
@@ -674,16 +662,11 @@ describe("storefront cart routes (workerd sandbox)", () => {
 			expect(priceB?.lineTotal).toMatchObject({ amount: 500, currency: "USD" }); // qty 1
 			expect(pricing.total).toMatchObject({ amount: 2500, currency: "USD" });
 
-			// The N+1 guarantee, same proof style as PLP, one layer below where it
-			// used to be asserted: the batch HTTP call is gone, so the claim is now
-			// that one cart render issues ONE `product_commerce` query carrying both
-			// ids — not one read per line.
-			expect(productCalls.queries).toHaveLength(1);
-			expect(queriedIds(productCalls.queries[0]).toSorted()).toEqual([
-				`prod-pa-${SUFFIX}`,
-				`prod-pb-${SUFFIX}`,
-			]);
-			expect(productCalls.gets).toHaveLength(0);
+			// The whole cart uses one batch read carrying both product IDs.
+			expect(productCalls.reads).toHaveLength(1);
+			const [method, ids] = productCalls.reads[0]!;
+			expect(method).toBe("getMany");
+			expect((ids as string[]).toSorted()).toEqual([`prod-pa-${SUFFIX}`, `prod-pb-${SUFFIX}`]);
 		});
 
 		test("a line whose product row is gone degrades to unpriced; pricing.total sums only the OTHER priced line (partial total)", async () => {
@@ -724,26 +707,43 @@ describe("storefront cart routes (workerd sandbox)", () => {
 			expect(pricing.total).toMatchObject({ amount: 1200, currency: "USD" });
 		});
 
-		test("a commerce-read failure degrades pricing but the cart STILL renders (ok:true, cart data intact)", async () => {
-			await seedProduct({ id: `prod-fault-${SUFFIX}`, sku: `SKU-FAULT-${SUFFIX}`, amount: 400 });
+		test.each([
+			{ method: "get", lineCount: 1 },
+			{ method: "getMany", lineCount: 2 },
+		])("$method failure degrades pricing and preserves the cart", async ({ method, lineCount }) => {
 			const cartId = await createCart();
-			await addLine({
-				cartId,
-				sku: `SKU-FAULT-${SUFFIX}`,
-				productId: `prod-fault-${SUFFIX}`,
-				qty: 1,
-				idempotencyKey: `k-fault-${SUFFIX}`,
+			for (let index = 0; index < lineCount; index += 1) {
+				const key = `fault-${method}-${index}-${SUFFIX}`;
+				const productId = `prod-${key}`;
+				const sku = `SKU-${key}`;
+				await seedProduct({ id: productId, sku, amount: 400 });
+				expect(
+					await addLine({ cartId, sku, productId, qty: 1, idempotencyKey: `k-${key}` }),
+				).toMatchObject({ ok: true, line: { productId, sku, qty: 1 } });
+			}
+			const before = await readCart(cartId);
+			expect(before).toMatchObject({
+				ok: true,
+				pricing: { degraded: false, allLinesPriced: true },
 			});
-			// A database fault injected where the join reads — the in-process
-			// successor to the stub's 500 on the batch endpoint.
-			productCalls.failQuery = true;
+			const cart = before["cart"] as CartWire;
+			expect(cart.lines).toHaveLength(lineCount);
+			const ids = cart.lines.map((line) => line.productId);
+
+			// Arm the fault after setup so the add route's own reads can succeed.
+			productCalls.reset();
+			productCalls.failReads = true;
 
 			const result = await readCart(cartId);
+			expect(productCalls.reads).toEqual([[method, method === "get" ? ids[0] : ids]]);
 			expect(result["ok"]).toBe(true);
-			expect((result["cart"] as CartWire).lines).toHaveLength(1);
-			const pricing = result["pricing"] as PricingWire;
-			expect(pricing.degraded).toBe(true);
-			expect(pricing.total).toBeNull();
+			expect(result["cart"]).toEqual(cart);
+			expect(result["pricing"]).toEqual({
+				degraded: true,
+				lines: [],
+				total: null,
+				allLinesPriced: false,
+			});
 		});
 
 		test("a cart of only legacy bare-add lines (no productId) issues NO commerce read at all; pricing.total stays null", async () => {
