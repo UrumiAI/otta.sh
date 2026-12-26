@@ -790,6 +790,28 @@ describe("admin Tax console — rates level (workerd sandbox)", () => {
 		}
 	});
 
+	test("rate headings put the exact percentage first for both shipping tax flags", async () => {
+		const amounts = [
+			{ rateBps: 0, label: "0.00%" },
+			{ rateBps: 1, label: "0.01%" },
+			{ rateBps: 1250, label: "12.50%" },
+			{ rateBps: 10_000, label: "100.00%" },
+		];
+		const cases = amounts.flatMap((row) =>
+			[false, true].map((appliesToShipping) => ({ ...row, appliesToShipping })),
+		);
+		const fixture = ratesAcrossZones(cases.length, (i) => cases[i]!);
+		await seedRules(fixture);
+		const blocks = await openClass("standard");
+		for (const [index, { label, appliesToShipping }] of cases.entries()) {
+			const { id } = fixture.rates![index]!;
+			const { name } = fixture.zones![index]!;
+			expect(sectionHeading(blocks, `tax:rate:${id}`)?.text).toBe(
+				`${label} — ${name} · ${id} · ${appliesToShipping ? "also shipping" : "goods only"}`,
+			);
+		}
+	});
+
 	test("the Zone filter is a non-blank select seeded from the zones read this level already performs (D-6, F-6a)", async () => {
 		await seedRules();
 		const blocks = await openClass("standard");

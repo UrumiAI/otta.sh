@@ -37,6 +37,7 @@ import {
 	nextPage as ordersNextPage,
 	ordersFailureCard,
 	pageAfterFailure,
+	type OrdersResponse,
 } from "../src/orders/orders-list.js";
 
 interface Row {
@@ -49,6 +50,21 @@ const identify = (row: Row): string => row.id;
 const row = (id: string, label = id): Row => ({ id, label });
 
 describe("merging a page into the rows already on screen", () => {
+	test("every split of a short scan keeps first positions and latest content (F24)", () => {
+		for (let mask = 0; mask < 32; mask++) {
+			const scan = Array.from({ length: 5 }, (_, i) => row((mask >> i) & 1 ? "a" : "b", String(i)));
+			const ids = [...new Set(scan.map(identify))];
+			const expected = ids.map((id) => scan.findLast((r) => r.id === id));
+			for (let split = 0; split <= scan.length; split++) {
+				expect(mergeById(scan.slice(0, split), scan.slice(split), identify)).toEqual(expected);
+			}
+			for (const arrival of ["replace", "reset"] as const) {
+				const page = ordersNextPage(null, ordersPage(scan.map(identify), null), arrival);
+				expect(page.orders.map((o) => o.id)).toEqual(ids);
+			}
+		}
+	});
+
 	test("distinct rows APPEND, in arrival order", () => {
 		const merged = mergeById([row("a"), row("b")], [row("c"), row("d")], identify);
 		expect(merged.map(identify)).toEqual(["a", "b", "c", "d"]);
@@ -95,8 +111,7 @@ describe("merging a page into the rows already on screen", () => {
 
 	test("a page that names one record twice resolves to its LAST occurrence", () => {
 		const merged = mergeById([], [row("a", "first"), row("a", "second")], identify);
-		// `mergeById` returns the incoming array untouched when nothing is
-		// accumulated, so the de-duplication is asserted where it can act.
+		expect(merged).toEqual([row("a", "second")]);
 		expect(mergeById([row("z")], merged, identify).map((r) => r.label)).toEqual(["z", "second"]);
 	});
 });
@@ -109,7 +124,7 @@ const VOCABULARY = {
 	oneClickCancellationReasons: [],
 	reconciliationOutcomes: [],
 	pageLimit: 25,
-} as never;
+} satisfies OrdersResponse["vocabulary"];
 
 const ordersPage = (ids: readonly string[], nextCursor: string | null, total?: number) => ({
 	orders: ids.map((id) => ({ id })) as never,
@@ -119,6 +134,53 @@ const ordersPage = (ids: readonly string[], nextCursor: string | null, total?: n
 });
 
 describe("which requests EXTEND the list and which RESET it", () => {
+	test.each(["reset", "replace"] as const)(
+		"a %s starts a new scan whose four-page history agrees with the raw responses",
+		(arrival) => {
+			const shapes = [[], ["b", "a", "b"], ["c"], ["c", "b"], ["a", "d", "c"]] as const;
+			for (let history = 0; history < shapes.length ** 4; history++) {
+				const responses = Array.from({ length: 4 }, (_, step) => {
+					const shape = Math.floor(history / shapes.length ** step) % shapes.length;
+					return {
+						orders: (shapes[shape] ?? []).map((id, index) => ({
+							id,
+							orderNumber: `#${step + 1}${index + 1}`,
+						})),
+						nextCursor: step === 3 ? null : `page-${step + 2}`,
+						total: step % 2 === 0 ? 12 - step : undefined,
+						vocabulary: { ...VOCABULARY, pageLimit: 25 + step },
+					};
+				});
+				let current = ordersNextPage(null, ordersPage(["stale"], "old", 99), "reset");
+				for (const [step, response] of responses.entries()) {
+					current = ordersNextPage(
+						current,
+						{
+							...response,
+							// The scan only reads the id and preserves the display number.
+							orders: response.orders as unknown as OrdersResponse["orders"],
+						},
+						step === 0 ? arrival : "extend",
+					);
+					const raw = responses.slice(0, step + 1).flatMap((page) => page.orders);
+					const ids = raw.map((order) => order.id);
+					const expected = ids
+						.filter((id, index) => ids.indexOf(id) === index)
+						.map((id) => raw[ids.lastIndexOf(id)]);
+					expect(
+						current.orders.map(({ id, orderNumber }) => ({ id, orderNumber })),
+						`history ${history}, response ${step + 1}`,
+					).toEqual(expected);
+					expect(current.pages).toBe(step + 1);
+					expect(current.firstPage).toBe(arrival === "reset");
+					expect(current.nextCursor).toBe(response.nextCursor);
+					expect(current.total).toBe(response.total);
+					expect(current.vocabulary).toBe(response.vocabulary);
+				}
+			}
+		},
+	);
+
 	test("a continuation extends, and the count follows the rows", () => {
 		const first = ordersNextPage(null, ordersPage(["a", "b"], "cursor-2", 4), "reset");
 		expect(first.orders).toHaveLength(2);
