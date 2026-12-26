@@ -1493,7 +1493,7 @@ lies; the stored cursor's row is never after the place, so nothing unhandled is 
 stored for an earlier place (its write was skipped since, or an older release moved the forward cursor)
 is only used to find the place — every row before the place is behind the cursor anyway — and when it
 does not find it, the place is found from the instant's first row. That write is the leg's last and
-optional: made only while the tick still has a call for it, never refused at the ceiling (a refusal
+optional: made only while the tick still has the calls for it, never refused at the ceiling (a refusal
 reported the leg stopped at the query ceiling; orders of three skus, which spend a leg's whole
 allowance, hit it every few ticks). The forward cursor keeps its form, so a release before #651 and #787's own read it exactly as before.
 `order-sku-index` heals an order in parts when its distinct skus (up to two calls each) do not fit the
@@ -1610,7 +1610,7 @@ reserved room for a whole 22-call unit before asking whether anything was due.
    candidate.
 
 9. **Review round (same date).** A refusal a leg's body SWALLOWED (a unit loop that catches
-   each unit's failure, as the kv cursor store does a write) still marks the leg incomplete and
+   each unit's failure, as the kv cursor store does a failed save) still marks the leg incomplete and
    unstamped: the budget remembers which leg it refused. Legs with no trailing write keep back one
    call (the cadence state), not two. And a static invariant (`cron-leg-costs.test.ts`) checks one
    unit of every leg against one intent cancel and the tick's fixed reads on Free: every leg fits
@@ -1643,7 +1643,8 @@ stays `pending` for about N to 1.5·N minutes. A closed day's first rollup heal 
 five claims a tick (a day of a few hundred transitions heals within the hour). A store with more
 abandoned checkouts per minute than that needs Workers Paid. The aging state lives in the sweep's
 `ctx.kv` state document; a store that loses it falls back to plain priority order until the next
-tick writes it again.
+tick writes it again. (One that cannot READ it is a different case: see the
+[Amendment 2026-12-22](#amendment-2026-12-22--a-cron-bookmark-is-saved-only-over-the-one-that-was-read).)
 
 ## Amendment 2026-10-03 (QA round 3) — no expiry ahead of its withdrawal; provider calls are always recorded
 
@@ -1731,3 +1732,42 @@ cart: the line landed in one, and the shopper could keep the cookie of the empty
   and a late replay is the same press.
 - The decision is unchanged; this widens one row of §4.
 
+## Amendment 2026-12-22 — a cron bookmark is saved only over the one that was read
+
+The sweeps keep their cursors, daily counts and cadence state in `ctx.kv`, not in a document. Two
+rules of the 2026-10-02 amendments were wrong about them.
+
+**A plain write let a late tick win.** The host's timeout abandons a tick without cancelling it, so
+two ticks can overlap. With `set`, the slower one put its older bookmark back over the newer: a scan
+stepped back, a day's count went down, a stamp was undone. Two first runs could overwrite each
+other's create the same way.
+
+**A failed read was taken for "no bookmark".** That is safe for a place in a walk. It is not for the
+rest: with no cadence state every scan is due, with no day's count a capped leg has a whole new
+allowance, and the next save erases what was stored.
+
+**Decision.**
+
+1. **A bookmark is saved with `compareAndSet` at the revision this tick read** (create-only when
+   there was none). The loser's save is dropped with one warning and never retried. The keys, the
+   bytes and the table are unchanged, so there is no migration, and rolling back is a normal
+   redeploy.
+2. **A failed read is a failure.** A scan that cannot read its bookmark fails and is retried at its
+   cadence. When the cadence state cannot be read, every maintenance leg waits, no leg takes a
+   special lead, nothing is stamped or saved, and the every-minute legs run as usual.
+3. **A failed save is still only logged.** The leg's work is done and is reported. Whether the save
+   committed is unknown, so nothing more is saved under that name until it is read again.
+4. **The optional page hint (`<leg>:page`) follows the same rule.** A run that did not read the hint
+   reads it before saving, which takes two calls instead of one, and replaces only one that is
+   absent, malformed or for an earlier instant. With too few calls left, nothing is called. A run
+   whose own cursor was not saved leaves the hint alone.
+
+**Rejected: bookmarks as documents.** They would get the same guarantee from `ctx.storage`, but each
+save would write about 50 rows (every declared index covers the shared table) instead of one, and the
+existing keys would need a migration with the sweep paused.
+
+**Accepted costs.** A release from before this change still writes unconditionally, so the guarantee
+is complete only once none is running. A lost save also loses that run's count, so a daily cap can
+be passed by one run's work, and while no save succeeds no cap is guaranteed. A bookmark that can
+never be read keeps its leg failing, or the maintenance legs waiting, until it can be; that is loud,
+where the old rule was silent. DEPLOYMENT.md §5 lists what each kind of outage does.
