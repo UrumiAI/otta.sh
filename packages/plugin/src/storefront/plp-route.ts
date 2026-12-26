@@ -11,20 +11,18 @@
  * route's input with its `query` descriptor echoed back for the theme's
  * heading/canonical needs.
  *
- * The headline N+1 guarantee (§1 case 4): one page render issues exactly
- * ONE commerce-batch HTTP call — the request-scoped loader coalesces the
- * page, the page-size cap keeps every page under the loader's/service's
- * batch cap (48 ≤ ½·100, pre-approved decision 6), and `inStock` arrives ON
- * that one response (§6 invariant: zero inventory-only calls — pinned by
- * the sandbox test's call-count assertions).
+ * The request-scoped loader coalesces a page into one commerce batch, which
+ * includes availability. The page cap keeps it within one product batch and
+ * one stock batch at the storage boundary.
  *
  * Non-purchasable items are SHOWN and flagged, never filtered (§4.5 /
  * pre-approved decision 4): content visibility ≠ purchasability.
  */
+import { createMoneyFormatter } from "@urumi.ai/otta-admin-presentation";
 import { joinProduct } from "../catalog/join-product.js";
 import type { CmsProductContent } from "../catalog/join-product.js";
 import { priceDisplayOrEntered, withShopDisplayPrice } from "../catalog/shop-display.js";
-import { makeCommerceClient } from "../commerce/make-commerce-client.js";
+import { makeCatalogCommerceClient } from "../commerce/make-commerce-client.js";
 import type { RouteHandler } from "../types.js";
 import { commerceLoaderFor, renderGuard, type RenderGuardFailure } from "./pdp-route.js";
 import { buildProductViewModel, type ProductViewModel } from "./product-view-model.js";
@@ -95,17 +93,18 @@ export function createPlpRouteHandler(): RouteHandler<PlpRouteInput> {
 			// the loader dedupes duplicates within the page.
 			// The store's shop-price display (#423) is read once for the whole page,
 			// beside the one batch — never per product.
-			const client = await makeCommerceClient(ctx);
+			const client = makeCatalogCommerceClient(ctx);
 			const [commerceById, display] = await Promise.all([
 				commerceLoaderFor(client).loadMany(contents.map((content) => content.id)),
 				// A failed read shows the stored prices rather than failing the page.
 				priceDisplayOrEntered(STOREFRONT_LIST_ROUTE, () => client.getShopPriceDisplay()),
 			]);
 
+			const formatPrice = createMoneyFormatter(locale);
 			const items = contents.map((content) =>
 				buildProductViewModel(
 					withShopDisplayPrice(joinProduct(content, commerceById.get(content.id) ?? null), display),
-					locale,
+					formatPrice,
 					display,
 				),
 			);

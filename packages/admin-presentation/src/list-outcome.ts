@@ -160,13 +160,28 @@ export function rowCountLine(
 	// "17 orders" sitting immediately above "No orders yet" or "Nothing on this
 	// page", is the screen contradicting itself in two adjacent blocks.
 	if (count <= 0) return undefined;
-	const stated = statedTotal(count, opts.total);
+	return formatRowCount(
+		count,
+		noun,
+		statedTotal(count, opts.total),
+		opts.complete,
+		opts.scopeSuffix,
+	);
+}
+
+function formatRowCount(
+	count: number,
+	noun: RowNoun,
+	stated: number | undefined,
+	complete: boolean,
+	scopeSuffix: string | undefined,
+): string {
 	const n = stated ?? count;
 	const word = COUNT_PLURALS.select(n) === "one" ? noun.one : noun.other;
 	const formatted = COUNT_NUMERALS.format(n);
-	return stated !== undefined || opts.complete
+	return stated !== undefined || complete
 		? `${formatted} ${word}`
-		: `${formatted} ${word} ${opts.scopeSuffix ?? PAGE_SCOPED_SUFFIX}`;
+		: `${formatted} ${word} ${scopeSuffix ?? PAGE_SCOPED_SUFFIX}`;
 }
 
 /** The pager's two controls, authored here for the same reason `Load more` is:
@@ -455,12 +470,14 @@ export function listOutcome(opts: ListOutcomeOptions): ListOutcome {
 	// what is handed back to the caller for the page count — see {@link
 	// StatedTotal}.
 	const stated = statedTotal(opts.count, opts.total);
-	const countLine = rowCountLine(opts.count, opts.noun, {
-		complete: opts.firstPage && !opts.hasNext,
-		...(stated !== undefined ? { total: stated } : {}),
-		...(opts.scopeSuffix !== undefined ? { scopeSuffix: opts.scopeSuffix } : {}),
-	});
 	if (opts.count > 0) {
+		const countLine = formatRowCount(
+			opts.count,
+			opts.noun,
+			stated,
+			opts.firstPage && !opts.hasNext,
+			opts.scopeSuffix,
+		);
 		return { kind: "rows", countLine, emptyText: opts.noMatch.emptyText, statedTotal: stated };
 	}
 	if (opts.hasNext) {

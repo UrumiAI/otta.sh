@@ -26,23 +26,27 @@ export function allocateCents(total: Cents, weights: readonly number[]): Cents[]
 			`allocateCents requires a non-negative integer total, got ${String(total)}`,
 		);
 	}
+	let sum = 0;
 	for (const w of weights) {
 		if (!Number.isSafeInteger(w) || w < 0) {
 			throw new RangeError(`allocateCents requires non-negative integer weights, got ${String(w)}`);
 		}
+		sum += w;
 	}
 
+	// A full discount gives every line zero. Without a discount the exact
+	// quota T·w/Σw is w itself. Non-negative weights can only overflow the
+	// safe range upwards, where their sum can never equal the safe total.
+	if (total === 0) return weights.map(() => cents(0));
+	if (sum === total) return weights.map((w) => cents(w === 0 ? 0 : w)); // normalise −0
 	const n = weights.length;
 	if (n === 0) {
-		if (total !== 0) {
-			throw new RangeError(`allocateCents cannot distribute ${String(total)} across zero buckets`);
-		}
-		return [];
+		throw new RangeError(`allocateCents cannot distribute ${String(total)} across zero buckets`);
 	}
 
 	const T = BigInt(total);
 	// All-zero weights ⇒ equal split (uniform weight of 1 per bucket).
-	const allZero = weights.every((w) => w === 0);
+	const allZero = sum === 0;
 	const eff = allZero ? weights.map(() => 1n) : weights.map((w) => BigInt(w));
 	const sumW = eff.reduce((a, b) => a + b, 0n);
 

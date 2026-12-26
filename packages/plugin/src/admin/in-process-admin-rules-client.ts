@@ -1327,7 +1327,10 @@ function optionalInstantText(field: string, value: string | null | undefined): s
 	requireBoundedText(field, value, 1, INSTANT_TEXT_MAX);
 	const instant = parseCouponInstant(value);
 	if (instant === null) {
-		throw new CommerceInputError(field, "must be an ISO-8601 instant with Z or an offset");
+		throw new CommerceInputError(
+			field,
+			"must be an ISO-8601 instant with Z or an offset, with a year from 0100 to 9999",
+		);
 	}
 	// STORED CANONICAL (`toISOString()`): the console's edit form round-trips the
 	// stored bound, so a stored `+01:00` or `24:00` spelling would be re-rendered

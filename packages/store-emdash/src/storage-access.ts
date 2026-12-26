@@ -17,7 +17,7 @@
  * runtime symbol, and the depcruise rule `store-emdash-is-sandbox-clean`
  * enforces that rather than trusting it.
  *
- * `StorageCollection` below is Otta's own port: exactly the nine methods the
+ * `StorageCollection` below is Otta's own port: only the methods the
  * adapters use, so a host method we never call cannot become a dependency by
  * accident. The *data shapes* it is written in terms of are `import type`d from
  * the host (a type import emits no code) rather than hand-mirrored — a second
@@ -25,6 +25,7 @@
  * drift surface with no safety to show for it. The two error shapes the host
  * does not export are restated, and say so.
  */
+import { isWellFormedText } from "@urumi.ai/otta-domain";
 import type {
 	ConditionalDeleteResult,
 	ConditionalWriteResult,
@@ -84,12 +85,14 @@ export type OrderBy = NonNullable<QueryOptions["orderBy"]>;
 export type QueryResult<T> = Awaited<ReturnType<HostStorageCollection<T>["query"]>>;
 
 /**
- * One document collection. Every method is a single statement against one row
- * or one index — there is no transaction and no `SELECT … FOR UPDATE`, which is
+ * One document collection. Each batch of up to 50 ids is a single statement, as
+ * are the other methods — there is no transaction and no `SELECT … FOR UPDATE`, which is
  * why the conditional-write trio is the only atomicity primitive Otta has here.
  */
 export interface StorageCollection<T = unknown> {
 	get(id: string): Promise<T | null>;
+	/** Optional so existing storage decorators can still supply the original port. */
+	getMany?: HostStorageCollection<T>["getMany"];
 	put(id: string, data: T): Promise<void>;
 	delete(id: string): Promise<boolean>;
 	/**
@@ -122,6 +125,67 @@ export interface StorageCollection<T = unknown> {
 		data: T,
 	): Promise<ConditionalWriteResult>;
 	compareAndDelete(id: string, expectedRevision: string): Promise<ConditionalDeleteResult>;
+}
+
+/**
+ * EmDash's SQL_BATCH_SIZE. One call per chunk keeps the sweep's query
+ * meter accurate even though the host can split a larger getMany internally.
+ * The fallback `in` filter also needs space for D1's other binds (#578).
+ */
+export const IN_BATCH = 50;
+
+/**
+ * For collections whose document id mirrors an indexed string field. Primary
+ * key reads avoid scanning JSON. Retain the paged field query for older
+ * wrappers and for legacy ids whose stored spelling may differ (the storage
+ * guard widens those predicates). That query orders on `field` (#789): the
+ * host's default `created_at` order makes SQLite and D1 walk the whole
+ * collection rather than search the index. Callers handle the presentation order.
+ */
+export async function readIndexedIds<T extends object>(
+	collection: StorageCollection<T>,
+	field: keyof T & string,
+	ids: readonly string[],
+): Promise<T[]> {
+	const unique = [...new Set(ids)];
+	const docs: T[] = [];
+	for (let start = 0; start < unique.length; start += IN_BATCH) {
+		const chunk = unique.slice(start, start + IN_BATCH);
+		if (collection.getMany && chunk.every(isWellFormedText)) {
+			for (const [id, data] of await collection.getMany(chunk)) {
+				if (data[field] === id) docs.push(data);
+			}
+			continue;
+		}
+		let cursor: string | undefined;
+		do {
+			const page = await collection.query({
+				where: { [field]: { in: chunk } },
+				orderBy: { [field]: "asc" },
+				limit: 100,
+				cursor,
+			});
+			for (const { data } of page.items) docs.push(data);
+			cursor = page.hasMore ? page.cursor : undefined;
+		} while (cursor !== undefined);
+	}
+	return docs;
+}
+
+/** Read one chunk, retaining concurrent point reads for older host wrappers. */
+export async function readIdBatch<T>(
+	collection: Pick<StorageCollection<T>, "get" | "getMany">,
+	ids: string[],
+): Promise<Map<string, T>> {
+	if (collection.getMany !== undefined) return collection.getMany(ids);
+	const rows = new Map<string, T>();
+	await Promise.all(
+		ids.map(async (id) => {
+			const row = await collection.get(id);
+			if (row !== null) rows.set(id, row);
+		}),
+	);
+	return rows;
 }
 
 /**

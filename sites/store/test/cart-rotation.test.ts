@@ -15,6 +15,7 @@
  */
 import {
 	CART_COOKIE_NAME,
+	CART_COOKIE_PATH,
 	STOREFRONT_CART_CREATE_ROUTE,
 	STOREFRONT_CART_LINE_ADD_ROUTE,
 	STOREFRONT_CART_READ_ROUTE,
@@ -28,7 +29,7 @@ vi.mock("emdash", () => ({ getEmDashEntry: vi.fn() }));
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readCartId } from "../src/lib/cart-cookie.js";
+import { DROPPED_CART_COOKIE_NAME, readCartId } from "../src/lib/cart-cookie.js";
 import { forgetSpentCart, isSpentCart } from "../src/lib/cart-rotation.js";
 import { keepPrivate } from "../src/lib/no-store.js";
 import { cartErrorAction } from "../src/lib/error-messages.js";
@@ -105,21 +106,36 @@ function newCartId(replaces: unknown): string {
 	return typeof replaces === "string" ? `new-for-${replaces}` : `cart-unkeyed-${String(++unkeyed)}`;
 }
 
+/** One write to the cart cookie, or to the marker naming the cart it dropped. */
+type CartWrite =
+	| { operation: "set"; name: string; value: string; path: string }
+	| { operation: "delete"; name: string; path: string };
+
+const CART_COOKIES = [CART_COOKIE_NAME, DROPPED_CART_COOKIE_NAME];
+
 function makeJar(initial: Record<string, string>) {
 	const jar = new Map(Object.entries(initial));
 	const deleted: string[] = [];
+	const cartWrites: CartWrite[] = [];
 	return {
 		jar,
 		deleted,
+		cartWrites,
 		cookies: {
 			get: (name: string) => {
 				const value = jar.get(name);
 				return value === undefined ? undefined : { value };
 			},
-			set: (name: string, value: string) => {
+			set: (name: string, value: string, options: { path: string }) => {
+				if (CART_COOKIES.includes(name)) {
+					cartWrites.push({ operation: "set", name, value, path: options.path });
+				}
 				jar.set(name, value);
 			},
-			delete: (name: string) => {
+			delete: (name: string, options: { path: string }) => {
+				if (CART_COOKIES.includes(name)) {
+					cartWrites.push({ operation: "delete", name, path: options.path });
+				}
 				deleted.push(name);
 				jar.delete(name);
 			},
@@ -259,6 +275,23 @@ describe("POST /cart/add on a checked-out cart", () => {
 		expect(response.status).toBe(303);
 		expect(response.headers.get("location")).toBe("/cart");
 		expect(jar.jar.get(CART_COOKIE_NAME)).toBe("new-for-cart-old");
+		// The spent cart is dropped by its id, never by deleting the cookie's name
+		// (ADR-0048), and both cookies are written on the path the site reads them from.
+		expect(jar.cartWrites).toEqual([
+			{
+				operation: "set",
+				name: DROPPED_CART_COOKIE_NAME,
+				value: "cart-old",
+				path: CART_COOKIE_PATH,
+			},
+			{
+				operation: "set",
+				name: CART_COOKIE_NAME,
+				value: "new-for-cart-old",
+				path: CART_COOKIE_PATH,
+			},
+		]);
+		expect(readCartId(jar.cookies)).toBe("new-for-cart-old");
 		// The replacement names the spent cart and the plugin keys it on that cart, so a
 		// racing duplicate lands in it too.
 		expect(
