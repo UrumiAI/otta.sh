@@ -36,7 +36,7 @@ import {
 	CONTENT_MISS_QUERIES,
 	CONTENT_READ_QUERIES,
 } from "../src/cron/sweeps.js";
-import type { ContentReadAccess, PluginContext } from "../src/types.js";
+import type { ContentReadAccess, KvAccess, PluginContext } from "../src/types.js";
 
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 60 * MINUTE_MS;
@@ -66,6 +66,47 @@ export function countingStorage(base: StorageAccess, counter: CallCounter): Stor
 	return wrapped;
 }
 
+/** The host's kv in memory, with its conditional pair: every write gives the key a new
+ *  revision, a plain `set` included, as EmDash's `options` table does. `count` is
+ *  called before each call. The real rows' own suite is `cron-sweep-cursor-store`. */
+export function memoryKv(
+	seed: Record<string, unknown> = {},
+	count: () => void = () => undefined,
+): Required<KvAccess> {
+	let revisions = 0;
+	const entry = (value: unknown) => ({ value, revision: `r${String(++revisions)}` });
+	const kv = new Map(Object.entries(seed).map(([key, value]) => [key, entry(value)]));
+	return {
+		async get<T>(key: string): Promise<T | null> {
+			count();
+			return (kv.get(key)?.value as T | undefined) ?? null;
+		},
+		async set(key, value) {
+			count();
+			kv.set(key, entry(value));
+		},
+		async getVersioned<T>(key: string) {
+			count();
+			return (kv.get(key) as { value: T; revision: string } | undefined) ?? null;
+		},
+		async compareAndSet(key, expectedRevision, value) {
+			count();
+			if ((kv.get(key)?.revision ?? null) !== expectedRevision) return { applied: false };
+			const next = entry(value);
+			kv.set(key, next);
+			return { applied: true, revision: next.revision };
+		},
+		async delete(key) {
+			count();
+			return kv.delete(key);
+		},
+		async list() {
+			count();
+			return [...kv].map(([key, { value }]) => ({ key, value }));
+		},
+	};
+}
+
 /** A plugin context over `store`, with an in-memory kv whose calls also count. */
 export function sweepContext(
 	store: StorageAccess,
@@ -73,7 +114,6 @@ export function sweepContext(
 	seed: Record<string, unknown> = {},
 	content?: FakeCms,
 ): PluginContext {
-	const kv = new Map<string, unknown>(Object.entries(seed));
 	const count = (): void => {
 		if (counter !== undefined) counter.calls++;
 	};
@@ -83,24 +123,7 @@ export function sweepContext(
 				throw new Error("a sweep must not make an HTTP request here");
 			},
 		},
-		kv: {
-			async get<T>(key: string): Promise<T | null> {
-				count();
-				return kv.has(key) ? (kv.get(key) as T) : null;
-			},
-			async set(key: string, value: unknown): Promise<void> {
-				count();
-				kv.set(key, value);
-			},
-			async delete(key: string): Promise<boolean> {
-				count();
-				return kv.delete(key);
-			},
-			async list(): Promise<Array<{ key: string; value: unknown }>> {
-				count();
-				return [...kv].map(([key, value]) => ({ key, value }));
-			},
-		},
+		kv: memoryKv(seed, count),
 		storage: counter === undefined ? store : countingStorage(store, counter),
 		...(content === undefined ? {} : { content: content.access(count) }),
 	} as unknown as PluginContext;

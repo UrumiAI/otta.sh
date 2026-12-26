@@ -484,3 +484,51 @@ test("the leg sizes the back-off's cap to the rows its one-page look can read pa
 	await tick(huge, 90);
 	expect(huge.maxEntries).toBe(UnitBackoff.DEFAULT_MAX_ENTRIES);
 }, 120_000);
+
+/** The expiry attempts that failed so far, by their log lines. */
+const attempts = (): number =>
+	vi.mocked(console.error).mock.calls.filter((c) => /expiring order/.test(String(c[0]))).length;
+
+test("while the kv record cannot be read a failing order is retried, the others still expire, and the record survives", async () => {
+	vi.spyOn(console, "error").mockImplementation(() => undefined);
+	const createdAt = new Date(NOW.getTime() - 2 * HOUR_MS);
+	for (const [tag, lapsedMinutes] of [
+		["a", 50],
+		["b", 40],
+		["c", 30],
+	] as const) {
+		await placeOrder(storage, tag, new Date(NOW.getTime() - lapsedMinutes * MINUTE_MS), createdAt);
+	}
+	const ctx = sweepContext(poisonedOrders(new Set(["order-a"])));
+	const cursors = memoryCursors();
+	let readable = true;
+	const tick = (minutes: number) =>
+		runCommerceSweeps(ctx, SWEEP_TASK_NAME, {
+			cursors: {
+				read: async (name) => {
+					if (name === "state" && !readable) throw new Error("D1_ERROR: timed out");
+					return await cursors.read(name);
+				},
+				write: async (name, value) => await cursors.write(name, value),
+			},
+			emailSender: recordingSender([]),
+			now: new Date(NOW.getTime() + minutes * MINUTE_MS),
+			expiryBatchLimit: 2,
+			// A fresh isolate every tick: only the kv record remembers the failure.
+			expiryBackoff: new UnitBackoff(),
+		});
+
+	expect(expired(await tick(0))).toBe(1);
+	expect(attempts()).toBe(1);
+	const record = await cursors.read("state");
+	expect(record).toContain("order-a");
+
+	readable = false;
+	expect(expired(await tick(1))).toBe(1);
+	expect(attempts(), "retried: its back-off is unknown").toBe(2);
+	expect(await cursors.read("state")).toBe(record);
+
+	readable = true;
+	await tick(2);
+	expect(attempts(), "waiting again").toBe(2);
+}, 120_000);
