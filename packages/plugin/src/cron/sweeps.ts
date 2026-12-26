@@ -58,8 +58,16 @@
  *
  * A LOST CURSOR IS ALWAYS SAFE. It costs a re-read, never correctness: every leg's
  * work is a guarded write, so re-reading a row it already handled does nothing.
- * That is why a `ctx.kv` failure is logged and shrugged off rather than failing the
- * leg — the sweep is strictly better off running without a cursor than not running.
+ * That is why a cursor that could not be SAVED is logged and shrugged off rather than
+ * failing the leg, and why one another tick saved first is simply dropped
+ * (`sweep-cursor-store.ts`).
+ *
+ * AN UNREADABLE CURSOR IS NOT A LOST ONE. It is still stored, and some carry more than
+ * a place: the cadence stamps, and the day's count against a daily cap. Running a leg
+ * as if there were none hands it a fresh allowance every time. So a scan whose cursor
+ * cannot be read fails, visibly, and is retried at its cadence; and a tick that cannot
+ * read the cadence state leaves every slow-cadence leg waiting and runs only the
+ * every-minute ones, whose work needs no bookmark.
  *
  * THE TWO HAZARDS, both named because both are easy to re-introduce:
  *
@@ -249,7 +257,12 @@ import {
 	WORKERS_FREE_MAX_QUERY_BUDGET,
 } from "./background-work-setting.js";
 import { mergedStaysQuiet } from "./leg-outcome-merge.js";
-import type { SweepCursorStore } from "./sweep-cursor-store.js";
+import {
+	BookmarkReadError,
+	CURSOR_KEY_PREFIX,
+	kvCursors,
+	type SweepCursorStore,
+} from "./sweep-cursor-store.js";
 import {
 	CONTENT_LIST_QUERIES,
 	CONTENT_MISS_QUERIES,
@@ -883,9 +896,10 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 		"prune-challenges": { entry: 2, unit: 1 },
 		"sku-transfers": { entry: 2, unit: 12 },
 		// entry: the cursor read, the host page cursor's read when the cursor stands
-		// inside an instant (#790), and the first page. unit: one pointer (two calls) and a
-		// call over. An order of more skus than the leg has calls for is healed in parts
-		// (#798), so its size never enters here.
+		// inside an instant (#790), and the first page. A run that reads that page cursor
+		// only to save over it (`savePageHint`) did not read it here. unit: one pointer
+		// (two calls) and a call over. An order of more skus than the leg has calls for is
+		// healed in parts (#798), so its size never enters here.
 		"order-sku-index": { entry: 3, unit: 3 },
 		// unit: one closed day's reads (its currencies, its pin, a page of orders, a
 		// page of claims, the commit: about five) and room to absorb at least one claim
@@ -1360,8 +1374,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 const CURSOR_OVERLAP_MS = 5 * 60 * 1000;
 
-/** `ctx.kv` keys. Namespaced, because kv is shared with settings and display prefs. */
-const CURSOR_KEY_PREFIX = "cron:sweep:cursor:";
+/** The bookmarks' names, each under `CURSOR_KEY_PREFIX` in `ctx.kv`. */
 const SKU_TRANSFER_CURSOR = "sku-transfers";
 const SKU_INDEX_CURSOR = "order-sku-index";
 const COUPON_CURSOR = "coupon-orphans";
@@ -1415,7 +1428,7 @@ export async function runCommerceSweeps(
 	const stores = createInProcessCommerceStores(ctx);
 	// `createInProcessCommerceStores` already threw if this were undefined.
 	const storage = ctx.storage as AdapterStorageAccess;
-	const cursors = options.cursors ?? kvCursors(ctx);
+	const cursors = options.cursors ?? kvCursors(ctx.kv);
 	const now = options.now ?? stores.clock.now();
 	const nowIso = now.toISOString();
 	// The query budget is the operator's "Background work per minute" setting,
@@ -1435,13 +1448,27 @@ export async function runCommerceSweeps(
 		intentCancels: intentCancelLimit,
 		lateRefunds: lateRefundLimit,
 	};
-	const state = await readState(cursors);
-	let stateChanged = noteIndexLayout(
-		state,
-		state.existed === true,
-		nowIso.slice(0, 10),
-		declaredIndexLayout(ctx.storage),
-	);
+	// Unreadable is not absent: what is due, whether an index build is held, and which
+	// leg has waited longest are all unknown. The slow-cadence legs wait (`runLeg`), no
+	// leg takes a special lead, and nothing is stamped or saved over what is stored.
+	let stateReadable = true;
+	const state = await readState(cursors).catch((err: unknown): SweepState => {
+		stateReadable = false;
+		console.error(
+			"[otta] cron sweep: the cadence state could not be read, so the maintenance legs wait" +
+				" for a tick that can read it; the every-minute legs run as usual:",
+			err,
+		);
+		return emptyState();
+	});
+	let stateChanged =
+		stateReadable &&
+		noteIndexLayout(
+			state,
+			state.existed === true,
+			nowIso.slice(0, 10),
+			declaredIndexLayout(ctx.storage),
+		);
 	delete state.existed;
 	const indexBuildHold =
 		queryBudget <= WORKERS_FREE_MAX_QUERY_BUDGET && state.indexBuildDay === nowIso.slice(0, 10);
@@ -1704,6 +1731,11 @@ export async function runCommerceSweeps(
 			}
 			record({ ...failedOutcome(leg, err), count: hooks.extraCount?.() ?? 0 });
 			console.error(`[otta] cron sweep ${leg} FAILED:`, err);
+			// An unreadable bookmark waits out the cadence in either pass.
+			if (MAINTENANCE_LEGS.includes(leg) && err instanceof BookmarkReadError) {
+				state.lastRun[leg] = nowIso;
+				stateChanged = true;
+			}
 		}
 	};
 
@@ -2413,6 +2445,16 @@ export async function runCommerceSweeps(
 		},
 	};
 
+	/** Every leg's one way in: a slow-cadence leg waits while the state that says
+	 *  whether it is due cannot be read. */
+	const runLeg = async (leg: SweepLeg): Promise<void> => {
+		if (stateReadable || !MAINTENANCE_LEGS.includes(leg)) {
+			await runners[leg]();
+			return;
+		}
+		if (!secondPass) record({ leg, ok: true, count: 0, deferred: true });
+	};
+
 	// ── the order ─────────────────────────────────────────────────────────────
 	//
 	// `cancel-intents` first (late-payment prevention: an intent due at its order's
@@ -2439,16 +2481,19 @@ export async function runCommerceSweeps(
 		? await budget.charge("late-refunds", lateRefundsAreDue).catch(() => false)
 		: false;
 	const leadsThisTick =
-		lateRefundsDueNow && lateRefundsMustLead && isDue(state.lastRun["late-refunds"], now);
+		stateReadable &&
+		lateRefundsDueNow &&
+		lateRefundsMustLead &&
+		isDue(state.lastRun["late-refunds"], now);
 	if (leadsThisTick) await lateRefundsLeg(true);
 
 	// The starvation guard (`STARVING_TICKS`): a leg passed over that long goes ahead
 	// of even the intent cancels, once, so a unit too big to run behind a cancel still
 	// runs while cancels keep coming. Not in a tick a late refund leads.
 	const starving = leadsThisTick ? undefined : starvingLeg(state.waits);
-	if (starving !== undefined) await runners[starving]();
+	if (starving !== undefined) await runLeg(starving);
 
-	await runners["cancel-intents"]();
+	await runLeg("cancel-intents");
 
 	if (lateRefundsDueNow && !leadsThisTick) {
 		const escalation = budget.leg(WHOLE_TICK, 1 + LATE_REFUND_ESCALATION_UNIT);
@@ -2469,7 +2514,7 @@ export async function runCommerceSweeps(
 	const order = tickOrder(state.waits);
 	for (const leg of order) {
 		if (leg === "cancel-intents" || leg === starving) continue;
-		await runners[leg]();
+		await runLeg(leg);
 	}
 
 	// THE SECOND PASS. A share is a cap, not a reservation — but a cap alone wastes
@@ -2489,7 +2534,7 @@ export async function runCommerceSweeps(
 		if (!stoppedByBudget.has(leg) || stoppedAtCeiling.includes(leg)) continue;
 		if (leg === "late-refunds") continue;
 		stoppedByBudget.delete(leg);
-		await runners[leg]();
+		await runLeg(leg);
 	}
 	secondPass = false;
 
@@ -2509,7 +2554,7 @@ export async function runCommerceSweeps(
 	}
 
 	budget.finishLegs();
-	if (stateChanged) await cursors.write(STATE_CURSOR, JSON.stringify(state));
+	if (stateReadable && stateChanged) await cursors.write(STATE_CURSOR, JSON.stringify(state));
 	// After the state write, so the line's total is the tick's whole spend.
 	logTick(budget, legs, deferredByBudget, stoppedAtCeiling);
 
@@ -3078,10 +3123,18 @@ function noteIndexLayout(
 	return true;
 }
 
-/** A lost or garbled state only makes every scan due and resets the streaks —
- *  the same "a lost cursor costs a re-read" rule as every other cursor here. */
+const emptyState = (): SweepState => ({
+	lastRun: {},
+	deferrals: {},
+	waits: {},
+	expiryFailures: {},
+});
+
+/** An absent or garbled state only makes every scan due and resets the streaks —
+ *  the same "a lost cursor costs a re-read" rule as every other cursor here. REJECTS
+ *  when it cannot be read, which is neither. */
 async function readState(cursors: SweepCursorStore): Promise<SweepState> {
-	const state: SweepState = { lastRun: {}, deferrals: {}, waits: {}, expiryFailures: {} };
+	const state = emptyState();
 	const raw = await cursors.read(STATE_CURSOR);
 	if (raw === null) return state;
 	state.existed = true;
@@ -3176,35 +3229,6 @@ function parseExpiryFailures(raw: unknown): Record<string, ExpiryFailure> {
 }
 
 // ── cursors ─────────────────────────────────────────────────────────────────
-
-/**
- * The default cursor store: `ctx.kv`, which is ungated and plugin-scoped.
- *
- * BOTH HALVES SWALLOW THEIR FAILURES, on purpose and with a log line. A cursor is
- * an optimisation over a correct-but-wasteful full re-read: losing one costs a
- * repeat of work that is idempotent by construction. Failing the leg because its
- * bookmark could not be saved would trade a cheap re-read for no sweep at all.
- */
-function kvCursors(ctx: PluginContext): SweepCursorStore {
-	return {
-		async read(name) {
-			try {
-				const value = await ctx.kv.get<string>(`${CURSOR_KEY_PREFIX}${name}`);
-				return typeof value === "string" && value !== "" ? value : null;
-			} catch (err) {
-				console.error(`[otta] cron sweep cursor read failed (${name}):`, err);
-				return null;
-			}
-		},
-		async write(name, value) {
-			try {
-				await ctx.kv.set(`${CURSOR_KEY_PREFIX}${name}`, value);
-			} catch (err) {
-				console.error(`[otta] cron sweep cursor write failed (${name}):`, err);
-			}
-		},
-	};
-}
 
 /** One bounded pass over a declared index. */
 interface ScannedWindow<T> {
@@ -3449,8 +3473,8 @@ function aheadOfCursor<T extends { createdAt?: string }>(
  * ignored. The forward cursor itself is unchanged in form, so every older release
  * reads what this one stores exactly as before.
  *
- * The write is the leg's last and optional: made only while the tick still has a
- * call for it, never refused at the ceiling (#794 review — a leg that spent its
+ * The write is the leg's last and optional ({@link savePageHint}): made only while the
+ * tick still has the calls for it, never refused at the ceiling (#794 review — a leg that spent its
  * allowance on orders of three skus had it refused, and the refusal reported the
  * leg stopped at the query ceiling, incomplete). Skipped, the next run reads from
  * the page cursor stored before: it still finds the place unless the walk has since
@@ -3465,22 +3489,51 @@ interface StoredPage {
 
 const PAGE_CURSOR_SUFFIX = ":page";
 
-async function readStoredPage(
-	cursors: SweepCursorStore,
-	name: string,
-	raw: string,
-): Promise<StoredPage | null> {
-	const stored = await cursors.read(`${name}${PAGE_CURSOR_SUFFIX}`);
+/** What a stored hint says, or `null` when it is malformed: a page cursor, for a place
+ *  INSIDE an instant. */
+function parsePageHint(stored: string | null): { base: string; page: string; at: string } | null {
 	if (stored === null) return null;
 	try {
 		const { base, page } = JSON.parse(stored) as { base?: unknown; page?: unknown };
 		if (typeof base !== "string" || typeof page !== "string" || page === "") return null;
-		// Only for a place in the same instant as the cursor's.
-		if (parseForwardCursor(base)?.at !== parseForwardCursor(raw)?.at) return null;
-		return { base, page, exact: base === raw };
+		const place = parseForwardCursor(base);
+		return place === null || place.id === null ? null : { base, page, at: place.at };
 	} catch {
 		return null;
 	}
+}
+
+/** Whether this run read the stored hint: only a hint it read can be saved over. */
+export type PageHintRead = "read" | "unread" | "failed";
+
+/** The hint for the place this run starts at (if any), and whether it was read. */
+interface PageHint {
+	readonly stored: StoredPage | null;
+	readonly read: PageHintRead;
+}
+
+/** No place inside an instant to find again, so no hint is asked for. */
+const NO_PAGE_HINT: PageHint = { stored: null, read: "unread" };
+
+async function readStoredPage(
+	cursors: SweepCursorStore,
+	name: string,
+	raw: string,
+): Promise<PageHint> {
+	let stored: string | null;
+	try {
+		stored = await cursors.read(`${name}${PAGE_CURSOR_SUFFIX}`);
+	} catch (err) {
+		if (isSweepQueryCeilingError(err)) throw err;
+		// Only a shortcut: the place is found the slow way, and the hint left alone.
+		return { stored: null, read: "failed" };
+	}
+	const hint = parsePageHint(stored);
+	// Only for a place in the same instant as the cursor's.
+	if (hint === null || hint.at !== parseForwardCursor(raw)?.at) {
+		return { stored: null, read: "read" };
+	}
+	return { stored: { base: hint.base, page: hint.page, exact: hint.base === raw }, read: "read" };
 }
 
 /**
@@ -3565,7 +3618,7 @@ async function readForwardWindow<T extends { createdAt?: string }>(
 async function writeStoredPage<T>(
 	cursors: SweepCursorStore,
 	name: string,
-	stored: StoredPage | null,
+	hint: PageHint,
 	raw: string | null,
 	next: ForwardCursor | null,
 	handled: readonly { id: string; data: T & { createdAt?: string } }[],
@@ -3584,10 +3637,43 @@ async function writeStoredPage<T>(
 	// The cursor did not move: where the place was found, or where the search for it
 	// goes on.
 	if (page === undefined && base === raw) page = search;
-	if (page === undefined || (stored?.base === base && stored.page === page)) return;
-	// Optional: skipped, never refused at the ceiling (see `StoredPage`).
-	if (budget.tickHeadroom() < 1) return;
-	await cursors.write(`${name}${PAGE_CURSOR_SUFFIX}`, JSON.stringify({ base, page }));
+	if (page === undefined || (hint.stored?.base === base && hint.stored.page === page)) return;
+	await savePageHint(cursors, name, { base, page }, hint.read, budget.tickHeadroom());
+}
+
+/**
+ * Save a page hint, when the tick can still afford it (`callsLeft`); skipped, never
+ * refused at the ceiling (see {@link StoredPage}). A hint this run READ takes one call,
+ * and lands only if no other tick replaced it since. One it did not read (the cursor
+ * stood on a whole instant, so there was nothing to find) takes two: it is read now,
+ * and replaced only when absent, malformed, or for an EARLIER instant. One for the same
+ * or a later instant may be a newer tick's, and stays: the next run reads it as it
+ * starts and can then replace it, so that costs one slower look-up at most.
+ *
+ * @internal Exported for its test; not part of the plugin's public surface.
+ */
+export async function savePageHint(
+	cursors: SweepCursorStore,
+	name: string,
+	hint: { readonly base: string; readonly page: string },
+	read: PageHintRead,
+	callsLeft: number,
+): Promise<void> {
+	if (read === "failed" || callsLeft < (read === "read" ? 1 : 2)) return;
+	const key = `${name}${PAGE_CURSOR_SUFFIX}`;
+	if (read === "unread") {
+		let stored: string | null;
+		try {
+			stored = await cursors.read(key);
+		} catch {
+			// Logged by the store; the hint is optional.
+			return;
+		}
+		const theirs = parsePageHint(stored);
+		const ours = parseForwardCursor(hint.base);
+		if (theirs !== null && ours !== null && Date.parse(theirs.at) >= Date.parse(ours.at)) return;
+	}
+	await cursors.write(key, JSON.stringify(hint));
 }
 
 /** Is `a` strictly ahead of `b`? `null` is the start of the collection. Never asked
@@ -3803,15 +3889,15 @@ async function healOrderSkuIndex(
 	const since: ForwardCursor = saved !== null && saved.at > floor ? saved : { at: floor, id: null };
 	const anomalies: string[] = [];
 	let written = 0;
-	const stored =
+	const hint =
 		raw !== null && since === saved && since.id !== null
 			? await readStoredPage(cursors, SKU_INDEX_CURSOR, raw)
-			: null;
+			: NO_PAGE_HINT;
 	const { window, search } = await readForwardWindow<OrderDoc>(
 		orders,
 		{ where: { createdAt: forwardBound(since) }, orderBy: { createdAt: "asc" } },
 		since,
-		stored,
+		hint.stored,
 		() => true,
 		"order-sku-index",
 		options,
@@ -3848,12 +3934,15 @@ async function healOrderSkuIndex(
 	const incomplete = walked.incomplete || !window.reachedEnd;
 	const next = nextCursorAfterWalk(walked.handled, incomplete, saved);
 	if (next !== null && serializeForwardCursor(next) !== raw) {
-		await cursors.write(SKU_INDEX_CURSOR, serializeForwardCursor(next));
+		// Not saved: the place is not this run's to give a page hint for.
+		if ((await cursors.write(SKU_INDEX_CURSOR, serializeForwardCursor(next))) === false) {
+			return legResult(written, incomplete, anomalies);
+		}
 	}
 	await writeStoredPage(
 		cursors,
 		SKU_INDEX_CURSOR,
-		stored,
+		hint,
 		raw,
 		next,
 		walked.handled,
@@ -5033,13 +5122,15 @@ async function releaseOrphanedRedemptions(
 	const raw = await cursors.read(COUPON_CURSOR);
 	const from = parseForwardCursor(raw);
 	const createdAt = from === null ? { lt: cutoff } : { ...forwardBound(from), lt: cutoff };
-	const stored =
-		raw !== null && from?.id != null ? await readStoredPage(cursors, COUPON_CURSOR, raw) : null;
+	const hint =
+		raw !== null && from?.id != null
+			? await readStoredPage(cursors, COUPON_CURSOR, raw)
+			: NO_PAGE_HINT;
 	const { window, search } = await readForwardWindow<CouponRedemptionDoc>(
 		redemptions,
 		{ where: { createdAt, holdsUse: "yes" }, orderBy: { createdAt: "asc" } },
 		from,
-		stored,
+		hint.stored,
 		(doc) => doc.holdsUse === "yes" && doc.createdAt < cutoff,
 		"coupon-orphans",
 		options,
@@ -5112,13 +5203,16 @@ async function releaseOrphanedRedemptions(
 		if (next === null || cursorAhead(next, before)) next = before;
 	}
 	if (next !== null && serializeForwardCursor(next) !== raw) {
-		await cursors.write(COUPON_CURSOR, serializeForwardCursor(next));
+		// Not saved: the place is not this run's to give a page hint for.
+		if ((await cursors.write(COUPON_CURSOR, serializeForwardCursor(next))) === false) {
+			return legResult(released, incomplete);
+		}
 	}
 	// Only at a claim the query still returns, as above: the page it was read with.
 	await writeStoredPage(
 		cursors,
 		COUPON_CURSOR,
-		stored,
+		hint,
 		raw,
 		next,
 		walked.handled,
