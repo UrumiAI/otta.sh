@@ -7,7 +7,7 @@
  * driver nor any business acquiring one — in a deploy the host holds the database
  * and the plugin is handed collection objects across its own bridge. These suites
  * mirror that: the store lives HERE, in Node, and the worker's `ctx.storage` is a
- * proxy whose nine methods are one round trip each. So the suites exercise the
+ * proxy whose methods are one round trip each. So the suites exercise the
  * plugin's real storage code paths against the real implementation, which is what
  * the sandbox suites exist to prove. They prove nothing about the HOST's own
  * bridge, and must not be read as doing so.
@@ -36,9 +36,10 @@ import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
 import type { StorageAccess } from "@urumi.ai/otta-store-emdash";
 import { commerceStorageLayout } from "./storage-layout.js";
 
-/** The nine methods a collection answers. Anything else is rejected by name. */
+/** The methods a collection answers. Anything else is rejected by name. */
 const METHODS = [
 	"get",
+	"getMany",
 	"put",
 	"delete",
 	"query",
@@ -126,7 +127,7 @@ async function start(): Promise<StorageBridge> {
 				const args = Array.isArray(call.args) ? call.args : [];
 				const target = collection as unknown as Record<string, (...rest: unknown[]) => unknown>;
 				// The name came from the closed list above, and the collection must
-				// actually answer it — a repository missing one of the nine is a wiring
+				// actually answer it — a repository missing one of these methods is a wiring
 				// fault worth a loud reply rather than "x is not a function" in the isolate.
 				if (typeof target[method] !== "function") {
 					reply(400, { error: serializeError(new Error(`collection cannot ${method}`)) });
@@ -137,7 +138,8 @@ async function start(): Promise<StorageBridge> {
 				// resolve void/boolean, and a void reply crosses as null and is read back
 				// as a void. The methods that return a document already answer `null` for
 				// "absent", so nothing ambiguous is created by the coercion.
-				reply(200, { result: result ?? null });
+				// A Map needs an explicit encoding on this JSON-only test bridge.
+				reply(200, { result: result instanceof Map ? [...result] : (result ?? null) });
 			} catch (err) {
 				reply(500, { error: serializeError(err) });
 			}
@@ -191,7 +193,7 @@ export function sandboxStorageSource(
 		"\t\t}",
 		"\t\tthrow err;",
 		"\t}",
-		"\treturn body.result;",
+		'\treturn method === "getMany" ? new Map(body.result) : body.result;',
 		"}",
 		"",
 		"const STORAGE = Object.fromEntries(",

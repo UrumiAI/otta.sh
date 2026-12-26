@@ -1,8 +1,8 @@
 /**
  * The commerce composition root (work order 02, D6).
  *
- * Every storefront route, sync hook and entitlement check obtains its
- * `CommerceClient` from here, and from nowhere else. Before INC-A6 six modules
+ * Storefront routes, sync hooks and entitlement checks obtain their
+ * `CommerceClient` here. Before INC-A6 six modules
  * hand-rolled the same four-line HTTP-client construction — four of them behind
  * a near-identical private helper, two inline — across NINETEEN call sites, so
  * the cut-over to in-process commerce would have been a six-file diff with six
@@ -15,7 +15,7 @@
  * implementations of this one, and `makeAdminClients` constructs them; INC-D3b
  * deleted the HTTP arm of each, leaving one in-process implementation apiece.
  *
- * THE ONE STOREFRONT EXCEPTION: `storefront/shopper-state`
+ * `storefront/shopper-state`
  * (`storefront/shopper-state-route.ts`) constructs `InProcessCommerceClient`
  * directly. It runs on every uncached page a shopper with a cart or session
  * loads and only reads (`getShopperState`: a cart document and a session
@@ -30,8 +30,19 @@ import { resolvePaymentGateways } from "../payments/resolve-payment-gateways.js"
 import { checkoutRequiresBuyerAddress } from "../payments/stripe-account-country.js";
 import type { CommerceClient } from "../product-commerce/commerce-client.js";
 import type { PluginContext } from "../types.js";
-import { ABANDON_CANCEL_CALL_MS, InProcessCommerceClient } from "./in-process-commerce-client.js";
+import {
+	ABANDON_CANCEL_CALL_MS,
+	createInProcessCatalogClient,
+	InProcessCommerceClient,
+} from "./in-process-commerce-client.js";
 import { getTaxCalculator } from "./tax-calculator-slot.js";
+
+/** The storefront listing needs commerce and price display, with no gateway configuration reads. */
+export function makeCatalogCommerceClient(
+	ctx: PluginContext,
+): Pick<CommerceClient, "getCommerceBatch" | "getShopPriceDisplay"> {
+	return createInProcessCatalogClient(ctx, getTaxCalculator() !== undefined);
+}
 
 /**
  * One client per invocation, matching the request-scoped lifecycle the

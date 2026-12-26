@@ -89,10 +89,12 @@ export {
 export {
 	MONEY_LOCALE,
 	UNFORMATTABLE,
+	createMoneyFormatter,
 	formatAmount,
 	formatMoney,
 	formatOptionalAmount,
 	majorUnits,
+	type MoneyFormatter,
 } from "./format-money.js";
 export { cents, currency, type Cents, type Currency } from "./money.js";
 export {

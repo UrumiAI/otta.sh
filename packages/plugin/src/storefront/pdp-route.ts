@@ -23,6 +23,7 @@
  * the PLP proves at scale.
  */
 import { isRetryableStorageBusy } from "@urumi.ai/otta-store-emdash";
+import { createMoneyFormatter } from "@urumi.ai/otta-admin-presentation";
 import { makeCommerceClient } from "../commerce/make-commerce-client.js";
 import { CommerceBatchLoader } from "../catalog/commerce-batch-loader.js";
 import { parseCommerceBatchItem } from "../catalog/commerce-view.js";
@@ -122,7 +123,9 @@ export async function createCommerceLoader(ctx: PluginContext): Promise<Commerce
 	return commerceLoaderFor(await makeCommerceClient(ctx));
 }
 
-export function commerceLoaderFor(client: CommerceClient): CommerceBatchLoader {
+export function commerceLoaderFor(
+	client: Pick<CommerceClient, "getCommerceBatch">,
+): CommerceBatchLoader {
 	return new CommerceBatchLoader(async (ids) =>
 		(await client.getCommerceBatch(ids)).map(parseCommerceBatchItem),
 	);
@@ -158,7 +161,7 @@ export function createPdpRouteHandler(): RouteHandler<PdpRouteInput> {
 
 			return {
 				ok: true as const,
-				product: buildProductViewModel(joined, locale, display),
+				product: buildProductViewModel(joined, createMoneyFormatter(locale), display),
 				jsonLd: buildProductJsonLd(joined),
 				cartHoldMinutes: settings.holdTtlMinutes,
 				showHoldTimer: settings.showHoldTimer,
