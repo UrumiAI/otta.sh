@@ -1894,7 +1894,7 @@ fits a Free tick); Paid up to 18, 18 and 15, which clears a backlog of the size 
 in one tick) in about one tick.
 The 9.5 s time budget applies on both plans, so on Paid it — not the query count — is usually
 what ends a busy tick. **30 is also the minimum**: below it the costliest critical unit (a hold
-expiry with its list, about 20 calls, plus the tick's own reads and reserve) could not start
+expiry with its list, 22 calls, plus the tick's own reads and reserve) could not start
 behind the other legs' due checks, and hold expiry would stall. Any whole number from 30 to 900 is accepted on save
 (anything else is refused with a message, never clamped); a stored value outside those bounds is
 ignored for the Free preset. **Choosing Paid on Workers Free is a mistake the platform
