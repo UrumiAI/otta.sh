@@ -80,7 +80,11 @@ import {
 	type TopProductsMetric,
 } from "@urumi.ai/otta-domain";
 import { isSettingsMutationSupersededError } from "@urumi.ai/otta-store-emdash";
-import { CommerceInputError, requireDocumentIdempotencyKey } from "../commerce/commerce-input.js";
+import {
+	CommerceInputError,
+	requireDocumentIdempotencyKey,
+	requireInstant,
+} from "../commerce/commerce-input.js";
 import {
 	createInProcessCommerceStores,
 	type InProcessCommerceStores,
@@ -116,11 +120,6 @@ const TOP_PRODUCTS_METRICS = [
 	"revenue",
 	"quantity",
 ] as const satisfies readonly TopProductsMetric[];
-
-/** `z.string().datetime()` — an ISO-8601 UTC instant, `Z`-terminated, with
- *  optional fractional seconds and NO offset. Mirrored because the route parsed
- *  the query with it before the use-case ever saw the range. */
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 export class InProcessReportingSettingsClient implements ReportingSettingsSurface {
 	readonly #stores: InProcessCommerceStores;
@@ -285,14 +284,10 @@ export class InProcessReportingSettingsClient implements ReportingSettingsSurfac
  *  domain's business (`MAX_REPORT_RANGE_DAYS`) and is left to it, so the two
  *  tiers refuse an over-wide window in the same place. */
 function requireRange(range: DateRangeInput): { from: string; to: string } {
-	return { from: requireInstant("from", range.from), to: requireInstant("to", range.to) };
-}
-
-function requireInstant(field: string, value: string): string {
-	if (!ISO_INSTANT.test(value) || Number.isNaN(Date.parse(value))) {
-		throw new CommerceInputError(field, "must be an ISO-8601 UTC instant");
-	}
-	return value;
+	return {
+		from: requireInstant("from", range.from, "ceil"),
+		to: requireInstant("to", range.to, "floor"),
+	};
 }
 
 function requireEnum<T extends string>(field: string, value: T, allowed: readonly T[]): T {

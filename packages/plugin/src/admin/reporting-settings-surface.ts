@@ -140,17 +140,17 @@ export type UpdateSettingsResult =
  * compile error — not a runtime gap on whichever screen reached for it first.
  */
 export interface ReportingSettingsSurface {
-	/** Revenue bucketed over a half-open range, in the requested interval.
+	/** Revenue bucketed over an inclusive range, in the requested interval.
 	 *  Refunds are reported ALONGSIDE revenue, never netted into it. */
 	getRevenue(
 		range: DateRangeInput,
 		interval: "day" | "week" | "month",
 	): Promise<RevenueBucketWire[]>;
 
-	/** Order counts by status over a half-open range. */
+	/** Order counts by status over an inclusive range. */
 	getOrdersByStatus(range: DateRangeInput): Promise<StatusCountWire[]>;
 
-	/** The top `limit` products over a half-open range, ranked by `metric`. */
+	/** The top `limit` products over an inclusive range, ranked by `metric`. */
 	getTopProducts(
 		range: DateRangeInput,
 		metric: "revenue" | "quantity",

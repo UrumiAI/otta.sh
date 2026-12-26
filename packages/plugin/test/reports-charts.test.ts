@@ -227,6 +227,18 @@ describe("timeBuckets: the over-time series, zero-filled and aligned to the peri
 		expect(year.points[12]?.startDay).toBe("2026-10-01");
 	});
 
+	test("a monthly series stops at December 9999, the last month there is", () => {
+		const year = timeBuckets(
+			periodFromDays("9999-01-01", "9999-12-31"),
+			[month("9999-12-01", 90, 2)],
+			"USD",
+		);
+		expect(year.granularity).toBe("month");
+		expect(year.points).toHaveLength(12);
+		expect(year.points[0]).toEqual({ startDay: "9999-01-01", revenueCents: 0, orders: 0 });
+		expect(year.points[11]).toEqual({ startDay: "9999-12-01", revenueCents: 90, orders: 2 });
+	});
+
 	test("revenue counts only the charted currency; orders count across currencies", () => {
 		const buckets = timeBuckets(
 			periodFromDays("2026-07-10", "2026-07-10"),
