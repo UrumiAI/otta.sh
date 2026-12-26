@@ -55,6 +55,20 @@ export interface SentStatement {
 	readonly parameters: readonly unknown[];
 }
 
+/** The plugin-storage SELECTs on `collection` that name documents by primary key. */
+export function keyReadsOn(
+	statements: readonly SentStatement[],
+	collection: string,
+): SentStatement[] {
+	return statements.filter(
+		(s) =>
+			/^\s*select/i.test(s.sql) &&
+			s.sql.includes("_plugin_storage") &&
+			/"id" (=|in \()/i.test(s.sql) &&
+			s.parameters.includes(collection),
+	);
+}
+
 /** A Kysely `log` hook that records every statement, and a way to read them. */
 export function statementRecorder(): {
 	log(event: LogEvent): void;

@@ -35,7 +35,7 @@
  * - `lowStockThreshold` pairs each candidate with its `inventory` document. There
  *   is no join, so the matching set is resolved ONCE per request: the indexed
  *   axes and `search` pick the candidates that carry a sku, and their stock is
- *   read whichever way is cheaper — one `get` per distinct sku, or the whole
+ *   read whichever way is cheaper — primary-key batches of skus, or the whole
  *   `inventory` collection paged into a map. A list and a count that overlap
  *   share that one resolution (issue #600).
  *
@@ -48,6 +48,7 @@ import {
 	InvalidProductFieldError,
 	isProductTaxStatus,
 	isValidLowStockThreshold,
+	isWellFormedText,
 	MissingProductIdError,
 	MissingVariantKeyError,
 	NO_TITLE,
@@ -123,21 +124,18 @@ import {
 	skuTransferToken,
 	type SkuRenameLedgerDoc,
 } from "./sku-stock-transfer.js";
-import type { OrderBy, StorageAccess, StorageCollection, WhereClause } from "./storage-access.js";
+import {
+	IN_BATCH,
+	readIdBatch,
+	readIndexedIds,
+	type OrderBy,
+	type StorageAccess,
+	type StorageCollection,
+	type WhereClause,
+} from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so a scan pages at the ceiling. */
 const LIST_PAGE_SIZE = 100;
-
-/**
- * The most values one `in` query carries — EmDash's own `SQL_BATCH_SIZE`, and a
- * DIFFERENT bound from {@link LIST_PAGE_SIZE}. D1 binds at most 100 parameters per
- * statement and the host binds `plugin_id`, `collection` and the `limit` beside the
- * values (two more on a cursor page), so an `in` set at the page size is over it
- * (issue #578). The well-formed-storage widening (up to 2x values for ill-formed
- * ids) is deliberately not reserved: every entry point refuses ill-formed ids except
- * `getProductIdsBySku`'s stored owner ids, which only a legacy row can hold.
- */
-const IN_BATCH = 50;
 
 /** Default page ceiling for a bounded scan. 1000 × 100 pointers. */
 const MAX_LIST_PAGES = 1000;
@@ -419,7 +417,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 */
 	async getManyByProductId(productIds: ProductId[]): Promise<Map<ProductId, ProductCommerce>> {
 		const result = new Map<ProductId, ProductCommerce>();
-		for (const doc of await this.#readBatch(productIds)) {
+		for (const doc of await this.#readProductDocs(productIds)) {
 			if (!hasProductRow(doc)) continue;
 			result.set(doc.productId, toProductCommerce(doc));
 		}
@@ -439,18 +437,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async getProductIdsBySku(skus: Sku[]): Promise<Map<Sku, ProductId>> {
 		const unique = [...new Set(skus)];
 		const result = new Map<Sku, ProductId>();
-		if (unique.length === 0) return result;
-		const claims = await Promise.all(unique.map((s) => this.#skuOwners.get(s)));
 		const candidates = new Map<Sku, ProductId>();
-		unique.forEach((s, i) => {
-			const claim = claims[i];
-			if (claim === null || claim === undefined) return;
-			if (!claim.live || claim.ownerKind !== "product") return;
-			candidates.set(s, claim.ownerId);
-		});
+		for (let i = 0; i < unique.length; i += IN_BATCH) {
+			const chunk = unique.slice(i, i + IN_BATCH);
+			const claims = await readIdBatch(this.#skuOwners, chunk);
+			for (const s of chunk) {
+				const claim = claims.get(s);
+				if (claim?.live && claim.ownerKind === "product") candidates.set(s, claim.ownerId);
+			}
+		}
 		if (candidates.size === 0) return result;
 		const docs = new Map(
-			(await this.#readBatch([...candidates.values()])).map((doc) => [doc.productId, doc]),
+			(await this.#readProductDocs([...candidates.values()])).map((doc) => [doc.productId, doc]),
 		);
 		for (const [s, owner] of candidates) {
 			const doc = docs.get(owner);
@@ -474,8 +472,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		// Narrowed by a LOOP rather than by `filter`, so the compiler carries the guard
 		// through: a predicate-filtered array forgets that `sku` and `price` are non-null
 		// and the code would need a cast to say what the guard already proved.
-		const sellable: Omit<ProductCommerceView, "inStock">[] = [];
-		for (const doc of await this.#readBatch(productIds)) {
+		const sellable: ProductCommerceView[] = [];
+		for (const doc of await this.#readCatalogDocs(productIds)) {
 			if (doc.lifecycle !== "live") continue;
 			const { sku, price } = doc;
 			if (sku === null || price === null) continue;
@@ -489,50 +487,38 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// A document written before PR 2b has no status: it was always taxable.
 				taxStatus: isProductTaxStatus(doc.taxStatus) ? doc.taxStatus : "taxable",
 				active: doc.active,
+				inStock: false,
 			});
 		}
-		const stock = this.#stockReader();
-		return Promise.all(
-			sellable.map(async (row) => ({
-				...row,
-				// A missing document (`null`) is coarsely "not in stock", exactly like 0.
-				inStock: ((await stock(row.sku)) ?? 0) > 0,
-			})),
-		);
+		const first = sellable[0];
+		if (productIds.length === 1 && sellable.length === 1 && first !== undefined) {
+			first.inStock = ((await this.#inventory.get(first.sku))?.onHand ?? 0) > 0;
+		} else if (first !== undefined) {
+			const stock = await this.findOnHandBySku(sellable.map((row) => row.sku));
+			for (const row of sellable) row.inStock = (stock.get(row.sku) ?? 0) > 0;
+		}
+		return sellable;
 	}
 
-	/**
-	 * One batch of product documents, read with `productId in [...]` rather than a
-	 * `get` per id — the anti-N+1 shape both batch methods exist for.
-	 *
-	 * Chunked at {@link IN_BATCH} ids, NOT at the page size: D1's 100-parameter
-	 * bound counts the host's own parameters too. A batch of N ids is
-	 * `ceil(N / 50)` statements, so the common case is still ONE. Missing ids are simply
-	 * absent (never a null entry, never an error) and duplicates collapse, because a
-	 * document matches a value set once. The port guarantees no ordering and says to
-	 * look results up by id; the read orders on `productId` anyway (#789), because the
-	 * host's default `created_at` order is one SQLite and D1 serve by walking every
-	 * product row instead of searching the `productId` index.
-	 */
-	async #readBatch(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
-		const unique = [...new Set(productIds)];
-		if (unique.length === 0) return [];
-		const docs: ProductCommerceDoc[] = [];
-		for (let start = 0; start < unique.length; start += IN_BATCH) {
-			const chunk = unique.slice(start, start + IN_BATCH);
-			let cursor: string | undefined;
-			do {
-				const result = await this.#products.query({
-					where: { productId: { in: [...chunk] } },
-					orderBy: { productId: "asc" },
-					limit: LIST_PAGE_SIZE,
-					cursor,
-				});
-				for (const { data } of result.items) docs.push(normalizeProductDoc(data));
-				cursor = result.hasMore ? result.cursor : undefined;
-			} while (cursor !== undefined);
+	/** One clean key can use an equality read. Wrappers and legacy ids keep the field query. */
+	#readCatalogDocs(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
+		const id = productIds[0];
+		if (
+			productIds.length !== 1 ||
+			id === undefined ||
+			!this.#products.getMany ||
+			!isWellFormedText(id)
+		) {
+			return this.#readProductDocs(productIds);
 		}
-		return docs;
+		return this.#products
+			.get(id)
+			.then((doc) => (doc !== null && doc.productId === id ? [doc] : []));
+	}
+
+	/** Read the stored documents. Each read projection applies its own legacy defaults. */
+	#readProductDocs(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
+		return readIndexedIds(this.#products, "productId", productIds);
 	}
 
 	async listVariants(productId: ProductId): Promise<ProductVariantSummary[]> {
@@ -541,14 +527,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const variants = Object.values(normalizeProductDoc(doc).variants).toSorted((a, b) =>
 			codeUnitAsc(a.variantKey, b.variantKey),
 		);
-		const stock = this.#stockReader();
-		return Promise.all(
-			variants.map(async (variant) =>
-				toVariantSummary(
-					productId,
-					variant,
-					variant.sku === null ? null : await stock(variant.sku),
-				),
+		const stock = await this.findOnHandBySku(skusOf(variants));
+		return variants.map((variant) =>
+			toVariantSummary(
+				productId,
+				variant,
+				variant.sku === null ? null : (stock.get(variant.sku) ?? null),
 			),
 		);
 	}
@@ -571,23 +555,19 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			return pageOf(
 				rows.filter((doc) => isAfterCursor(doc, cursor)),
 				page.limit,
-				async (sku) => onHand.get(sku) ?? null,
+				async () => onHand,
 			);
 		}
-		const stock = this.#stockReader();
-		const keep = async (doc: ProductCommerceDoc): Promise<boolean> =>
-			isAfterCursor(doc, cursor) && (await matchesInMemory(doc, filter, stock));
-
 		const scanned = await this.#scanProducts(
 			"listProducts",
 			productListWhere(filter, cursor),
 			{ createdAt: "desc" },
 			wanted,
-			keep,
+			(doc) => isAfterCursor(doc, cursor) && matchesSearch(doc, filter),
 		);
 		// The scan drained past its boundary tie group, so the code-unit slice in
 		// `pageOf` cannot drop a tied row the host's collation ordered differently.
-		return pageOf(scanned, page.limit, stock);
+		return pageOf(scanned, page.limit, (skus) => this.findOnHandBySku(skus));
 	}
 
 	/**
@@ -608,13 +588,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		if (filter.lowStockThreshold !== undefined) {
 			return (await this.#lowStockMatches(filter)).rows.length;
 		}
-		const stock = this.#stockReader();
 		const matched = await this.#scanProducts(
 			"countProducts",
 			where,
 			{ createdAt: "desc" },
 			Number.POSITIVE_INFINITY,
-			(doc) => matchesInMemory(doc, filter, stock),
+			(doc) => matchesSearch(doc, filter),
 		);
 		return matched.length;
 	}
@@ -637,7 +616,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		where: WhereClause,
 		orderBy: OrderBy,
 		need: number,
-		keep: (doc: ProductCommerceDoc) => Promise<boolean>,
+		keep: (doc: ProductCommerceDoc) => boolean,
 	): Promise<ProductCommerceDoc[]> {
 		const collected: ProductCommerceDoc[] = [];
 		// The `createdAt` of the row that reached `need`. Once set, the scan keeps
@@ -651,7 +630,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			for (const { data } of result.items) {
 				const doc = normalizeProductDoc(data);
 				if (boundary !== null && doc.createdAt !== boundary) return collected;
-				if (!(await keep(doc))) continue;
+				if (!keep(doc)) continue;
 				collected.push(doc);
 				if (boundary === null && collected.length >= need) boundary = doc.createdAt;
 			}
@@ -659,24 +638,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			cursor = result.cursor;
 		}
 		throw new ScanPageLimitError(operation, this.#maxListPages, collected.length, "maxListPages");
-	}
-
-	/**
-	 * One memoized `inventory` read per sku per call.
-	 *
-	 * `null` is "no inventory document for this sku" and `0` is "a document holding
-	 * nothing" — the port keeps them apart on every projection, and collapsing them
-	 * would invent an out-of-stock claim (or hide one).
-	 */
-	#stockReader(): (sku: string) => Promise<number | null> {
-		const seen = new Map<string, Promise<number | null>>();
-		return (sku) => {
-			const cached = seen.get(sku);
-			if (cached !== undefined) return cached;
-			const read = this.#inventory.get(sku).then((doc) => (doc === null ? null : doc.onHand));
-			seen.set(sku, read);
-			return read;
-		};
 	}
 
 	/**
@@ -703,7 +664,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	/**
 	 * The candidates are the rows the indexed axes and `search` accept that carry a
 	 * sku — a row with none is unknown stock and never low, so it costs no read.
-	 * Their stock is then read the CHEAPER way: one `get` per distinct sku, or the
+	 * Their stock is then read the CHEAPER way: batches of distinct skus, or the
 	 * whole `inventory` collection paged at the ceiling into a map (as
 	 * `EmdashReportingStore.lowStock` reads it), decided against the collection's
 	 * `count()` read beside the candidate scan. Either way a sku with no document
@@ -718,17 +679,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				productListWhere(filter, null),
 				{ createdAt: "desc" },
 				Number.POSITIVE_INFINITY,
-				async (doc) => doc.sku !== null && matchesSearch(doc, filter),
+				(doc) => doc.sku !== null && matchesSearch(doc, filter),
 			),
 		]);
-		const skus = [...new Set(candidates.flatMap((doc) => (doc.sku === null ? [] : [doc.sku])))];
+		const skus = [...new Set(skusOf(candidates))];
+		const batches = this.#inventory.getMany ? Math.ceil(skus.length / IN_BATCH) : skus.length;
 		const mapPages = Math.max(1, Math.ceil(inventoryDocs / LIST_PAGE_SIZE));
 		const onHand =
 			skus.length === 0
 				? new Map<string, number>()
-				: mapPages <= skus.length && mapPages <= this.#maxListPages
+				: mapPages <= batches && mapPages <= this.#maxListPages
 					? await this.#readStockMap()
-					: await this.#readStockOf(skus);
+					: await this.findOnHandBySku(skus);
 		const rows = candidates.filter((doc) => {
 			const count = doc.sku === null ? undefined : onHand.get(doc.sku);
 			return count !== undefined && count <= threshold;
@@ -749,16 +711,14 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		throw new ScanPageLimitError("lowStockMap", this.#maxListPages, onHand.size, "maxListPages");
 	}
 
-	/** The on-hand count of each of `skus` that has a document, a page of reads at a time. */
-	async #readStockOf(skus: readonly string[]): Promise<ReadonlyMap<string, number>> {
+	/** Batch stock for catalog projections and admin summaries. A missing
+	 *  inventory row has no entry, distinct from a known count of zero. */
+	async findOnHandBySku(skus: readonly string[]): Promise<ReadonlyMap<string, number>> {
+		const unique = [...new Set(skus)];
 		const onHand = new Map<string, number>();
-		for (let at = 0; at < skus.length; at += LIST_PAGE_SIZE) {
-			const batch = skus.slice(at, at + LIST_PAGE_SIZE);
-			const docs = await Promise.all(batch.map((sku) => this.#inventory.get(sku)));
-			docs.forEach((doc, i) => {
-				const sku = batch[i];
-				if (doc !== null && sku !== undefined) onHand.set(sku, doc.onHand);
-			});
+		for (let at = 0; at < unique.length; at += IN_BATCH) {
+			const docs = await readIdBatch(this.#inventory, unique.slice(at, at + IN_BATCH));
+			for (const [sku, doc] of docs) onHand.set(sku, doc.onHand);
 		}
 		return onHand;
 	}
@@ -2260,7 +2220,7 @@ function lowStockKey(filter: ProductListFilter): string {
 async function pageOf(
 	rows: readonly ProductCommerceDoc[],
 	limit: number,
-	stock: (sku: string) => Promise<number | null>,
+	readStock: (skus: string[]) => Promise<ReadonlyMap<string, number>>,
 ): Promise<ProductListResult> {
 	const merged = rows.toSorted(byNewestFirst).slice(0, limit + 1);
 	const returned = merged.length > limit ? merged.slice(0, limit) : merged;
@@ -2269,10 +2229,9 @@ async function pageOf(
 		merged.length > limit && last !== undefined
 			? { createdAt: last.createdAt, productId: last.productId }
 			: null;
-	const products = await Promise.all(
-		returned.map(async (doc) =>
-			toProductSummary(doc, doc.sku === null ? null : await stock(doc.sku)),
-		),
+	const stock = await readStock(skusOf(returned));
+	const products = returned.map((doc) =>
+		toProductSummary(doc, doc.sku === null ? null : (stock.get(doc.sku) ?? null)),
 	);
 	return { products, nextCursor };
 }
@@ -2331,40 +2290,17 @@ function byNewestFirst(a: ProductCommerceDoc, b: ProductCommerceDoc): number {
 		: codeUnitDesc(a.createdAt, b.createdAt);
 }
 
-/** The `search` half of {@link matchesInMemory}; an absent `search` accepts every row. */
+function skusOf(rows: readonly { sku: string | null }[]): string[] {
+	return rows.flatMap(({ sku }) => (sku === null ? [] : [sku]));
+}
+
+/** Match exact SKU or title substring, both case-insensitive. */
 function matchesSearch(doc: ProductCommerceDoc, filter: ProductListFilter): boolean {
 	if (filter.search === undefined) return true;
 	const needle = filter.search.toLowerCase();
 	const bySku = doc.sku !== null && doc.sku.toLowerCase() === needle;
 	const byTitle = doc.title !== null && doc.title.toLowerCase().includes(needle);
 	return bySku || byTitle;
-}
-
-/**
- * The two axes the filter algebra cannot express, applied to a document the
- * indexed axes already accepted.
- *
- * `search` is an OR: an EXACT case-insensitive sku match, or a case-insensitive
- * SUBSTRING of the title. A row whose sku or title is null simply cannot match
- * that half — never a throw — and the query string is compared as plain text, so
- * a `%` or `_` in it is a literal character rather than a wildcard.
- *
- * `lowStockThreshold` matches iff the sku resolves to a KNOWN inventory document
- * whose count is at or below the threshold, INCLUSIVE. Absent is not zero: a
- * product with no sku, or a sku with no document, is UNKNOWN stock and never
- * "low".
- */
-async function matchesInMemory(
-	doc: ProductCommerceDoc,
-	filter: ProductListFilter,
-	stock: (sku: string) => Promise<number | null>,
-): Promise<boolean> {
-	if (!matchesSearch(doc, filter)) return false;
-	if (filter.lowStockThreshold !== undefined) {
-		const onHand = doc.sku === null ? null : await stock(doc.sku);
-		if (onHand === null || onHand > filter.lowStockThreshold) return false;
-	}
-	return true;
 }
 
 /**

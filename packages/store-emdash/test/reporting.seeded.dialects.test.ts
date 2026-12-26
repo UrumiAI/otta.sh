@@ -42,6 +42,7 @@ import {
 	type SkuOwnerDoc,
 } from "../src/index.js";
 import { describeEachDialect } from "./describe-each-dialect.js";
+import { countingCollection } from "./helpers/fault-injection.js";
 import { REPORTING_LAYOUT } from "./reporting-collections.js";
 import { makeReportingHarness, type ReportingHarness } from "./reporting-harness.js";
 
@@ -293,6 +294,40 @@ describeEachDialect("EmdashReportingStore seeded aggregates", (ctx) => {
 	// #713: driven through the REAL product store, so the documents a soft delete
 	// leaves (the tombstone and the released sku claim naming it) are the ones the
 	// report reads — not a hand-built approximation of them.
+	test("lowStock preserves orphan, digital and retired rows' rules across a batch boundary (#158, #713)", async () => {
+		const owners = countingCollection(bound.collection(SKU_OWNERS_COLLECTION));
+		const products = countingCollection(bound.collection(PRODUCT_COMMERCE_COLLECTION));
+		const h = makeReportingHarness(bound.storage, {
+			storageForStore: {
+				...bound.storage,
+				[SKU_OWNERS_COLLECTION]: owners.collection,
+				[PRODUCT_COMMERCE_COLLECTION]: products.collection,
+			},
+		});
+		const expected = [];
+		for (let i = 0; i < 68; i++) {
+			const sku = "S-" + String(i).padStart(2, "0");
+			const title = "Item " + String(i);
+			await h.seedInventory({ sku, onHand: 0 });
+			if (i % 4 !== 3) {
+				await h.seedProduct({
+					sku,
+					title,
+					productKind: i % 4 === 1 ? "digital" : "physical",
+					deletedAt: i % 4 === 2 ? "2026-07-10T00:00:00.000Z" : null,
+				});
+			}
+			if (i % 4 === 0 || i % 4 === 3)
+				expected.push({ sku, onHand: 0, title: i % 4 === 0 ? title : null });
+		}
+		expect(await h.store.lowStock(0)).toEqual(expected);
+		for (const read of [owners, products]) {
+			expect(read.counts.of("getMany")).toBe(2); // 68 SKUs, 51 owners
+			expect(read.counts.of("query")).toBe(0);
+			expect(read.counts.of("get")).toBe(0);
+		}
+	});
+
 	describe("lowStock after a real soft delete (#713)", () => {
 		async function productStoreWithStock(h: ReportingHarness) {
 			const products = new EmdashProductCommerceStore({ storage: bound.storage, clock: h.clock });
