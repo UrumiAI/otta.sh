@@ -108,6 +108,7 @@ import {
 	INVENTORY_COLLECTION,
 	type InventoryDoc,
 	normalizeInventoryDoc,
+	pendingSettlementOf,
 	RESERVATION_INDEX_COLLECTION,
 	RESERVATION_KEYS_COLLECTION,
 	type ReservationIndexDoc,
@@ -386,10 +387,15 @@ export class EmdashCartStore implements CartStore {
 					`the line recorded for cart mutation ${input.key} no longer exists and cannot be recreated`,
 				);
 			}
-			// The sweep has already reaped this claim's hold and retired the claim: a
-			// late replay must not put a line back over returned stock. Re-read on
-			// EVERY attempt, so a reaping that lands mid-retry is still seen.
-			if (recorded?.abandoned === true && input.reservationId !== null) {
+			// The sweep has retired this claim, or holds the token to: a late replay must
+			// not put a line back over returned stock, and a line attached under a token
+			// would be deleted when that expiry completes. Re-read on EVERY attempt, so a
+			// reaping that lands mid-retry is still seen.
+			if (
+				(recorded?.abandoned === true || recorded?.expiring !== undefined) &&
+				input.reservationId !== null
+			) {
+				await this.#releaseRefusedAdd(input.reservationId, input.key);
 				throw new HoldExpiredError(input.reservationId);
 			}
 			// Why bounding `abandoned` records (`CART_ABANDONED_LEDGER_SIZE`) is safe:
@@ -654,6 +660,15 @@ export class EmdashCartStore implements CartStore {
 
 		const claim = await this.#claimExpiry(cartId, reservationId, index, now, cutoff);
 		if (claim === null) return false;
+		if (claim === "decided") {
+			// The hold is already settled, but only the SKU says so: the copy into the
+			// reservation index was interrupted, and the listing reads the index. Left
+			// alone it is offered and refused on every tick, and under a small limit it
+			// keeps the live holds behind it waiting. A decision never changes, so this
+			// call can only finish recording it: no stock moves and nothing expires here.
+			await this.#inventory.releaseHeld(reservationId);
+			return false;
+		}
 
 		// The CART-SCOPED release (#593): only a hold still `held` is freed, decided
 		// in the write that returns the units, so a hold an order adopted after the
@@ -685,7 +700,8 @@ export class EmdashCartStore implements CartStore {
 	 * means a crashed peer claimed this expiry and this caller is COMPLETING it,
 	 * which is not a win. Returns null when there is nothing to expire — a TTL that
 	 * was reset between listing and here, a hold that left `held`, an already
-	 * finished expiry.
+	 * finished expiry. Returns `"decided"` when the hold was already committed or
+	 * released on its SKU, which the caller finishes recording.
 	 */
 	async #claimExpiry(
 		cartId: string,
@@ -693,17 +709,14 @@ export class EmdashCartStore implements CartStore {
 		index: ReservationIndexDoc,
 		now: string,
 		cutoff: string,
-	): Promise<{ minted: boolean } | null> {
+	): Promise<{ minted: boolean } | "decided" | null> {
 		const reserveKey = index.idempotencyKey;
-		// The obligation the inventory tier hands every reaping path (see that
-		// store's batch-replay note): a hold can still LOOK live in the aggregate
-		// after its reservation went terminal, because the terminal record is
-		// written before the prune. Returning such a hold's units would be an
-		// oversell, so a FRESH token is refused whenever the reservation has already
-		// settled. An EXISTING token is a different question — it means an expiry was
-		// already claimed here and is owed its completion — so it is not gated.
+		// A legacy terminal index can coexist with a hold that looks live.
+		// Current cart-held decisions remove the hold and leave a SKU marker
+		// before updating the index. Both facts fence a fresh expiry token.
+		// An existing token remains owed its completion.
 		const settled = index.terminalState !== undefined;
-		return this.#casCart<{ minted: boolean } | null>("expireHold.claim", async () => {
+		return this.#casCart<{ minted: boolean } | "decided" | null>("expireHold.claim", async () => {
 			const current = await this.#carts.getVersioned(cartId);
 			if (current === null) return casDone(null);
 			const doc = normalizeCartDoc(current.value);
@@ -715,8 +728,9 @@ export class EmdashCartStore implements CartStore {
 				// token: a hold whose TTL an active shopper reset between the listing
 				// and this statement no longer matches and is not reaped.
 				if (settled || line.expiresAt === null || line.expiresAt > now) return casDone(null);
-				const hold = await this.#holdOf(line.sku, reserveKey, reservationId);
-				if (hold?.state !== "held") return casDone(null);
+				const stock = await this.#inventoryDocs.get(line.sku);
+				if (pendingSettlementOf(stock, reservationId) !== undefined) return casDone("decided");
+				if (this.#holdIn(stock, reserveKey, reservationId)?.state !== "held") return casDone(null);
 				const next: CartLineDoc = {
 					...line,
 					expiring: { token: this.#idGen.newId(), at: now },
@@ -746,8 +760,12 @@ export class EmdashCartStore implements CartStore {
 			}
 			if (record.expiring !== undefined) return casDone({ minted: false });
 			if (settled) return casDone(null);
-			const hold = await this.#holdOf(null, reserveKey, reservationId);
-			if (hold !== undefined && hold.state !== "held") return casDone(null);
+			const state = await this.#lifecycleOnSku(index.sku, reserveKey, reservationId);
+			if (state === "committed" || state === "released") return casDone("decided");
+			// `pending` is an add that stopped before its stock debit, or whose reserve
+			// was refused. It is retired like a held one: `releaseHeld` returns whatever
+			// it still holds, and refusing it would leave it at the front of the queue.
+			if (state !== "held" && state !== "pending") return casDone(null);
 			const next = this.#withMutations(doc, {
 				[reserveKey]: { ...record, expiring: { token: this.#idGen.newId(), at: now } },
 			});
@@ -962,11 +980,8 @@ export class EmdashCartStore implements CartStore {
 	 * but which `#claimExpiry` still refuses — its inventory hold not `held`, or its
 	 * mutation locator missing. Telling those apart costs an inventory read per
 	 * line; they are crash residue, rare, and each costs only its own reads.
-	 * That includes a `releaseHeld` that crashed between returning the units and
-	 * writing its terminal state (#540): its units are already back, and the next
-	 * `releaseHeld` of that hold finishes the write, but the stale-currency cart
-	 * that holds it is not retried, so its line stays a candidate. Reading the
-	 * reserve key here would cost a read for every live candidate to find it.
+	 * A settlement that stopped between its SKU decision and its index copy is
+	 * refused once: `expireHold` finishes the copy, and the next listing skips it.
 	 */
 	async #healDeadCandidates(cartId: string, dead: DeadCandidates): Promise<void> {
 		try {
@@ -1046,22 +1061,34 @@ export class EmdashCartStore implements CartStore {
 	}
 
 	/**
-	 * The live hold for `reservationId`, filed under `reserveKey`. `sku` may be
-	 * null, in which case the reservation index supplies it.
+	 * Return what a retry of an expired add has just taken. When the first attempt
+	 * stopped before its stock debit, the expiry had nothing to return and the retry's
+	 * reserve makes that debit now, for a line that can never be written.
+	 *
+	 * Only the hold this add's own key reserved, and only while it is cart-held:
+	 * `releaseHeld` leaves an adopted or committed one alone and returns units once. A
+	 * failure PROPAGATES. `HOLD_EXPIRED` tells the shopper to start again with a fresh
+	 * key, and a retry of this key is the only thing that comes back for these units.
 	 */
+	async #releaseRefusedAdd(reservationId: string, key: IdempotencyKey): Promise<void> {
+		const index = await this.#reservationIndex.get(reservationId);
+		if (index?.idempotencyKey === key) await this.#inventory.releaseHeld(reservationId);
+	}
+
 	async #holdOf(
-		sku: string | null,
+		sku: string,
 		reserveKey: string,
 		reservationId: string,
 	): Promise<HoldEntry | undefined> {
-		let owner = sku;
-		if (owner === null) {
-			const index = await this.#reservationIndex.get(reservationId);
-			if (index === null) return undefined;
-			owner = index.sku;
-		}
-		const doc = await this.#inventoryDocs.get(owner);
-		if (doc === null) return undefined;
+		return this.#holdIn(await this.#inventoryDocs.get(sku), reserveKey, reservationId);
+	}
+
+	#holdIn(
+		doc: InventoryDoc | null,
+		reserveKey: string | null,
+		reservationId: string,
+	): HoldEntry | undefined {
+		if (doc === null || reserveKey === null) return undefined;
 		const hold = normalizeInventoryDoc(doc).holds[reserveKey];
 		return hold !== undefined && hold.reservationId === reservationId ? hold : undefined;
 	}
@@ -1073,19 +1100,24 @@ export class EmdashCartStore implements CartStore {
 		return hold?.qty;
 	}
 
-	/**
-	 * A line's reservation lifecycle, as the cart fence reads it: the live hold's
-	 * own state while it exists, otherwise the terminal state the reservation index
-	 * keeps after the hold was pruned, otherwise `pending` (claimed, never applied).
-	 */
+	/** Read the SKU before the archive so a decision stays visible during cleanup. */
+	async #lifecycleOnSku(
+		sku: string,
+		reserveKey: string | null,
+		reservationId: string,
+	): Promise<ReservationLifecycle> {
+		const doc = await this.#inventoryDocs.get(sku);
+		const state =
+			pendingSettlementOf(doc, reservationId) ??
+			this.#holdIn(doc, reserveKey, reservationId)?.state;
+		if (state !== undefined) return state;
+		const archived = await this.#reservationIndex.get(reservationId);
+		return archived?.terminalState ?? "pending";
+	}
+
 	async #lifecycleOf(line: CartLineDoc): Promise<ReservationLifecycle | null> {
 		if (line.reservationId === null) return null;
-		if (line.reserveKey !== null) {
-			const hold = await this.#holdOf(line.sku, line.reserveKey, line.reservationId);
-			if (hold !== undefined) return hold.state;
-		}
-		const index = await this.#reservationIndex.get(line.reservationId);
-		return index?.terminalState ?? "pending";
+		return this.#lifecycleOnSku(line.sku, line.reserveKey, line.reservationId);
 	}
 
 	// -- document helpers ------------------------------------------------------

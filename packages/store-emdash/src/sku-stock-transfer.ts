@@ -370,6 +370,7 @@ export class SkuStockTransfer {
 			const doc = normalizeInventoryDoc(current.value);
 			if (doc.onHand !== 0) return;
 			if (Object.keys(doc.holds).length > 0) return;
+			if (Object.keys(doc.pendingSettlements ?? {}).length > 0) return;
 			if (doc.appliedTransfers !== undefined || doc.appliedMovements !== undefined) return;
 			if (doc.transferOut !== undefined) return;
 			await this.#inventory.compareAndDelete(toSku, current.revision);

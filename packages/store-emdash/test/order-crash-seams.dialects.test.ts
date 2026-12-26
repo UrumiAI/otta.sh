@@ -16,9 +16,9 @@
  * 3. **A partial `adoptMany` across three SKUs.** Cross-SKU work is N writes, not an
  *    atom; the adoption intent on the order document is what makes the partial set
  *    completable, and the per-SKU write is idempotent by reservation id.
- * 4. **A partial commit, completed by the SINGULAR `commit` per id.** `commitMany`
- *    skips an already-`committed` id (ADR-0019 §2), so re-running the batch is NOT
- *    the completion — the per-id call is.
+ * 4. **A partial commit, completed from the order's own intent.** A batch replay
+ *    repairs a prune an earlier attempt left torn (ADR-0019 §2), then crashes itself;
+ *    the completion commits what is left, per id, and closes the intent.
  * 5. **The transition is one write.** Parked, the flip, the audit event and the
  *    outbox entry are ALL absent; released, all three are present. That is the
  *    atomicity statement the SQL adapter got from a transaction, and parking the
@@ -568,7 +568,7 @@ describeEachDialect("order crash seams", (ctx) => {
 		expect(healed?.holdsPendingAt).toBeNull();
 	});
 
-	test("a partial commit is completed by the SINGULAR commit per id, including one already committed", async () => {
+	test("order recovery completes a partial commit after a batch repairs an earlier torn prune", async () => {
 		const skus = [
 			{ sku: "SKU-A", product: "pa" },
 			{ sku: "SKU-B", product: "pb" },
@@ -593,11 +593,16 @@ describeEachDialect("order crash seams", (ctx) => {
 		// The intent rode the flip; nothing has been committed yet.
 		expect((await orders.get(res.order.id))?.holdsCommitted?.completedAt).toBeNull();
 
-		// Put the FIRST id into the exact state ADR-0019 §2 names: its terminal record
-		// written, its hold NOT yet pruned. That is what `commitMany` skips — and
-		// skipping it leaves the hold live in the aggregate forever, which is why the
-		// completion must drive the singular call. Injected on the PRUNE (the inventory
-		// write that follows the terminal record in `reservation_index`).
+		const index = collectionOf<ReservationIndexDoc>(bound.storage, RESERVATION_INDEX_COLLECTION);
+		const holdFor = async (id: string): Promise<string | undefined> => {
+			const entry = await index.get(id);
+			if (entry === null) throw new Error(`reservation ${id} has no index entry`);
+			const doc = await inventory.get(entry.sku);
+			if (doc === null) throw new Error(`inventory document for ${entry.sku} is missing`);
+			return doc.holds[entry.idempotencyKey]?.reservationId;
+		};
+
+		// Interrupt the first reservation's prune after its terminal index write.
 		const pruneCrash = failCall(inventory, isUpdateWrite, { mode: "instead" });
 		const prunelessCommit = makeOrderHarness(bound.storage, {
 			share: h.shared,
@@ -607,12 +612,15 @@ describeEachDialect("order crash seams", (ctx) => {
 				pruneCrash.collection,
 			),
 		});
-		const first = ids[0];
-		if (first === undefined) throw new Error("the seeded order must carry lines");
+		const [first, second, third] = ids;
+		if (first === undefined || second === undefined || third === undefined) {
+			throw new Error("the seeded order must carry three reservations");
+		}
 		await expectCrash(prunelessCommit.inventory.commit(first));
+		expect((await index.get(first))?.terminalState).toBe("committed");
+		expect(await holdFor(first)).toBe(first);
 
-		// The batch then crashes partway through, on whichever per-SKU write comes
-		// second — the same order-agnostic injection the adoption seam uses.
+		// The batch repairs the first prune, then crashes on the second SKU's prune.
 		const crashing = failCall(inventory, nthUpdateWrite(2), { mode: "instead" });
 		const crashed = makeOrderHarness(bound.storage, {
 			share: h.shared,
@@ -620,39 +628,17 @@ describeEachDialect("order crash seams", (ctx) => {
 		});
 		await expectCrash(crashed.inventory.commitMany(ids));
 
-		// READ THE PARTIAL STATE BACK — the seam is only a seam if the state it heals
-		// is the state the store really left behind, not one this test assumed:
-		const index = collectionOf<ReservationIndexDoc>(bound.storage, RESERVATION_INDEX_COLLECTION);
-		const holdFor = async (id: string): Promise<string | undefined> => {
-			const entry = await index.get(id);
-			if (entry === null) throw new Error(`reservation ${id} has no index entry`);
-			const doc = await inventory.get(entry.sku);
-			if (doc === null) throw new Error(`inventory document for ${entry.sku} is missing`);
-			return doc.holds[entry.idempotencyKey]?.reservationId;
-		};
-		// id[0]: terminal-committed, hold STILL LIVE (the unpruned case).
-		expect((await index.get(first))?.terminalState).toBe("committed");
-		expect(await holdFor(first)).toBe(first);
-		// The batch wrote every terminal record it reached BEFORE pruning (that
-		// ordering is the once-only rule), and its second prune died — so all three
-		// reservations read `committed` while TWO holds are still live in the
-		// aggregates: id[0]'s, which the batch skipped entirely, and the one whose
-		// prune crashed. Live holds over spent units are exactly what a later expiry
-		// path would try to return.
+		// Read the durable state after the crash. The second index is already
+		// committed and the third SKU has yet to settle.
 		const terminals = await Promise.all(
 			ids.map(async (id) => (await index.get(id))?.terminalState),
 		);
-		expect(terminals).toEqual(["committed", "committed", "committed"]);
-		const liveBefore = await Promise.all(ids.map((id) => holdFor(id)));
-		expect(liveBefore.filter((held) => held !== undefined)).toHaveLength(2);
+		expect(terminals).toEqual(["committed", "committed", undefined]);
+		expect(await Promise.all(ids.map(holdFor))).toEqual([undefined, second, third]);
 
 		const done = await h.store.completeHoldCommit(res.order.id);
 		expect(done).toEqual({ completed: true, lost: [] });
 		for (const id of ids) expect(await h.reservationState(id)).toBe("committed");
-		// THE assertion that fails if the completion ever re-ran `commitMany`: every
-		// hold is PRUNED. The batch `continue`s an already-committed id without
-		// touching the aggregate, so both live holds above would still be sitting
-		// there — live to every expiry path, over units that are already spent.
 		for (const id of ids) expect(await holdFor(id)).toBeUndefined();
 		// Committed units stay gone — a completion must never return them.
 		for (const { sku } of skus) expect(await h.onHand(sku)).toBe(4);

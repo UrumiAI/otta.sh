@@ -52,10 +52,14 @@ import {
 	ORDERS_COLLECTION,
 	PRODUCT_COMMERCE_COLLECTION,
 	REPORTING_DAILY_COLLECTION,
+	RESERVATION_INDEX_COLLECTION,
+	RESERVATION_KEYS_COLLECTION,
 	type CouponDoc,
 	type InventoryDoc,
 	type OrderDoc,
 	type ProductCommerceDoc,
+	type ReservationIndexDoc,
+	type ReservationKeyDoc,
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
 import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
@@ -332,6 +336,9 @@ async function expiryUnitCost(ids: readonly string[]): Promise<number> {
 	);
 }
 
+/** One hold flip on a SKU that also carries another hold's unarchived decision. */
+const FLIP_WITH_OLDER_DECISION_UNIT = 16;
+
 describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 	test("expire-holds: one hold flip", async () => {
 		const s = counted();
@@ -354,6 +361,141 @@ describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 		const used = await cost(() => s.cartStore.expireHold(held.reservationId, now, now));
 		expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
 	});
+
+	// A hold the sweep is offered but has nothing to expire: it was settled on the SKU
+	// and the copy into the reservation index was interrupted, so the unit finishes that
+	// copy; or its add stopped inside the reserve. Each spends the leg's bite like a
+	// flip does, so each must fit the same estimate. The counts are measured.
+	const SETTLED_OFFERS = [
+		{ origin: "attached line", decision: "committed", calls: 9 },
+		{ origin: "attached line", decision: "released", calls: 9 },
+		{ origin: "interrupted add", decision: "committed", calls: 9 },
+		{ origin: "interrupted add", decision: "released", calls: 9 },
+	] as const;
+
+	/** A hold two TTLs old on its own SKU: with its line, or with only its claim. */
+	async function oldHold(suffix: string, origin: "attached line" | "interrupted add") {
+		const s = counted();
+		const sku = `COST-${suffix}`;
+		const cartId = await s.cartStore.create(currency("USD"));
+		const key = idempotencyKey(`${cartId}:cost-${suffix}`);
+		await s.inventory.seedOnHand(toSku(sku), 5);
+		await s.cartStore.claimMutation({ key, cartId, kind: "add" });
+		const held = await s.inventory.reserve(toSku(sku), 1, key);
+		if (!held.ok) throw new Error(held.reason);
+		if (origin === "attached line") {
+			await s.cartStore.upsertLine({
+				cartId,
+				sku,
+				productId: null,
+				qty: 1,
+				reservationId: held.reservationId,
+				expiresAt: new Date(Date.now() - 30 * MINUTE_MS).toISOString(),
+				key,
+			});
+		}
+		return { s, sku, key, reservationId: held.reservationId };
+	}
+
+	/** Run `body` and stop it just before its first compare-and-set on `collection`. */
+	async function stopBeforeWrite(collection: string, body: () => Promise<unknown>) {
+		beforeCall = async (name, method) => {
+			if (name === collection && method === "compareAndSet") throw new Error("stopped here");
+		};
+		try {
+			await expect(body()).rejects.toThrow("stopped here");
+		} finally {
+			beforeCall = null;
+		}
+	}
+
+	test.each(SETTLED_OFFERS)(
+		"expire-holds: finishing a $decision decision left on the SKU ($origin)",
+		async ({ origin, decision, calls }) => {
+			const { s, sku, reservationId } = await oldHold(
+				`DECIDED-${origin === "attached line" ? "LINE" : "ADD"}-${decision}`,
+				origin,
+			);
+			await stopBeforeWrite(RESERVATION_INDEX_COLLECTION, () =>
+				decision === "committed"
+					? s.inventory.commit(reservationId)
+					: s.inventory.releaseHeld(reservationId),
+			);
+			const now = new Date(Date.now() + HOUR_MS).toISOString();
+			const used = await cost(async () => {
+				expect(await s.cartStore.expireHold(reservationId, now, now)).toBe(false);
+			});
+			const index = collectionOf<ReservationIndexDoc>(storage, RESERVATION_INDEX_COLLECTION);
+			expect((await index.get(reservationId))?.terminalState).toBe(decision);
+			const stock = await collectionOf<InventoryDoc>(storage, INVENTORY_COLLECTION).get(sku);
+			expect(stock?.pendingSettlements).toBeUndefined();
+			expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
+			expect(used).toBe(calls);
+		},
+	);
+
+	// ABOVE the leg's first-unit estimate, like the coupon case below: that is the
+	// common flip, and the gate learns a dearer unit from the first one it sees. A
+	// tick that runs out inside this one loses nothing. The archive, the expiry token
+	// and the release are each durable, and the next tick completes the rest.
+	test("expire-holds: a hold flip that first archives another hold's decision on the SKU", async () => {
+		const { s, sku, reservationId } = await oldHold("FLIP-OLDER", "attached line");
+		const other = await s.inventory.reserve(toSku(sku), 1, idempotencyKey("cost-flip-older-2"));
+		if (!other.ok) throw new Error(other.reason);
+		await stopBeforeWrite(RESERVATION_INDEX_COLLECTION, () =>
+			s.inventory.commit(other.reservationId),
+		);
+		const now = new Date(Date.now() + HOUR_MS).toISOString();
+		const used = await cost(async () => {
+			expect(await s.cartStore.expireHold(reservationId, now, now)).toBe(true);
+		});
+		const index = collectionOf<ReservationIndexDoc>(storage, RESERVATION_INDEX_COLLECTION);
+		expect((await index.get(other.reservationId))?.terminalState).toBe("committed");
+		const stock = await collectionOf<InventoryDoc>(storage, INVENTORY_COLLECTION).get(sku);
+		expect(stock?.pendingSettlements).toBeUndefined();
+		expect(stock?.onHand).toBe(4);
+		expect(used).toBe(FLIP_WITH_OLDER_DECISION_UNIT);
+		expect(used).toBeGreaterThan(LEG_QUERY_COSTS["expire-holds"].unit);
+	});
+
+	test.each([
+		{ shape: "undebited", calls: 12 },
+		{ shape: "refused", calls: 12 },
+		{ shape: "refused with a late hold", calls: 14 },
+	] as const)(
+		"expire-holds: an add interrupted in its reserve ($shape)",
+		async ({ shape, calls }) => {
+			const s = counted();
+			const sku = `COST-STOPPED-${shape.replaceAll(" ", "-")}`;
+			const cartId = await s.cartStore.create(currency("USD"));
+			const key = idempotencyKey(`${cartId}:cost-stopped`);
+			await s.inventory.seedOnHand(toSku(sku), 5);
+			await s.cartStore.claimMutation({ key, cartId, kind: "add" });
+			if (shape === "refused with a late hold") {
+				await s.inventory.reserve(toSku(sku), 1, key);
+			} else {
+				await stopBeforeWrite(INVENTORY_COLLECTION, () => s.inventory.reserve(toSku(sku), 1, key));
+			}
+			const keys = collectionOf<ReservationKeyDoc>(storage, RESERVATION_KEYS_COLLECTION);
+			const reservationId = (await keys.get(key))?.reservationId;
+			if (reservationId == null) throw new Error("the reserve must have minted an id");
+			if (shape !== "undebited") {
+				await keys.put(key, {
+					state: "terminal",
+					result: { ok: false, reason: "OUT_OF_STOCK" },
+					reservationId,
+					recordedAt: new Date().toISOString(),
+				});
+			}
+			const now = new Date(Date.now() + HOUR_MS).toISOString();
+			const used = await cost(() => s.cartStore.expireHold(reservationId, now, now));
+			expect(
+				(await collectionOf<InventoryDoc>(storage, INVENTORY_COLLECTION).get(sku))?.onHand,
+			).toBe(5);
+			expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
+			expect(used).toBe(calls);
+		},
+	);
 
 	test("expire-orders: one order's whole expiry unit (flip, email locator, rollup, hold release, intent stamp)", async () => {
 		const placed = await placeOrder("expire", new Date(Date.now() - 30 * MINUTE_MS).toISOString());

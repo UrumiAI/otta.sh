@@ -446,6 +446,54 @@ export function failCall<T>(
 	};
 }
 
+/** A whole `StorageAccess` that dies after a set number of calls, and its tally. */
+export interface StoppingStorage {
+	readonly storage: StorageAccess;
+	/** How many calls were performed for real. */
+	calls(): number;
+}
+
+/**
+ * Perform the first `limit` storage calls for real, reads and writes on every
+ * collection alike, and throw {@link InjectedCrashError} on each one after that.
+ *
+ * `failCall` stops a process at a seam the test names. This one lets a test stop at
+ * EVERY point of a sequence in turn, so a recovery claim is not limited to the seams
+ * its author thought of. With no `limit` it only counts.
+ */
+export function stoppingStorage(
+	storage: StorageAccess,
+	limit = Number.POSITIVE_INFINITY,
+): StoppingStorage {
+	let used = 0;
+	const next = <R>(method: StorageMethodName, id: string, run: () => Promise<R>): Promise<R> => {
+		if (used >= limit) return Promise.reject(new InjectedCrashError({ method, id }));
+		used++;
+		return run();
+	};
+	return {
+		storage: Object.fromEntries(
+			Object.entries(storage).map(([name, raw]) => [
+				name,
+				{
+					get: (id) => next("get", id, () => raw.get(id)),
+					put: (id, data) => next("put", id, () => raw.put(id, data)),
+					delete: (id) => next("delete", id, () => raw.delete(id)),
+					query: (options) => next("query", "", () => raw.query(options)),
+					count: (where) => next("count", "", () => raw.count(where)),
+					updateIf: (id, args) => next("updateIf", id, () => raw.updateIf(id, args)),
+					getVersioned: (id) => next("getVersioned", id, () => raw.getVersioned(id)),
+					compareAndSet: (id, revision, data) =>
+						next("compareAndSet", id, () => raw.compareAndSet(id, revision, data)),
+					compareAndDelete: (id, revision) =>
+						next("compareAndDelete", id, () => raw.compareAndDelete(id, revision)),
+				} satisfies StorageCollection,
+			]),
+		),
+		calls: () => used,
+	};
+}
+
 /**
  * Resolve a call to its value OR to the error it threw, so a crowd of racers can
  * be settled and classified instead of the first rejection aborting the lot.
