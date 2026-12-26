@@ -180,6 +180,8 @@ export interface TransferOut {
  * lives here, so every invariant is one document's read-modify-write.
  */
 export interface InventoryDoc {
+	/** Identifies the SKU claim that allocated this row for a rename. */
+	renameAllocationId?: string;
 	sku: string;
 	/** Integer units. Never a float; never driven below 0 by any guarded write. */
 	onHand: number;

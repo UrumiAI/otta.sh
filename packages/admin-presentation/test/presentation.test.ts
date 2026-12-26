@@ -269,6 +269,26 @@ describe("the console's one date dialect (INC-13)", () => {
 });
 
 describe("short ids (§1.3) — the property is CROSS-SURFACE", () => {
+	test("every subset of a colliding family matches the shortest distinguishing slice", () => {
+		const family = ["z", "aaaa2", "aaaa", "aaaa1", "aaaa10", "aaaa11", "aaaa1", "aaab", ""];
+		for (let mask = 0; mask < 1 << family.length; mask++) {
+			const ids = family.filter((_, i) => (mask & (1 << i)) !== 0);
+			for (const floor of [4, 5, 7]) {
+				const expected = new Map<string, string>();
+				for (const id of ids) {
+					let length = floor;
+					while (
+						length < id.length &&
+						ids.some((s) => s !== id && s.startsWith(id.slice(0, length)))
+					)
+						length++;
+					expected.set(id, id.slice(0, length));
+				}
+				expect([...shortIdsFor(ids, floor)]).toEqual([...expected]);
+			}
+		}
+	});
+
 	test("a computed prefix is the floor when nothing collides", () => {
 		const ids = ["7e4ce728-aaaa-4000-8000-000000000001", "91b02f13-bbbb-4000-8000-000000000002"];
 		const prefixes = shortIdsFor(ids);
@@ -477,6 +497,50 @@ describe("the list outcome ladder — FIVE outcomes, and both surfaces read them
 		expect(rowCountLine(1234, noun, { complete: true })).toBe("1,234 orders");
 		expect(rowCountLine(0, noun, { complete: true })).toBeUndefined();
 	});
+
+	test.each([
+		{ count: 0, total: undefined, caption: undefined },
+		{ count: 0, total: 0, caption: undefined },
+		{ count: 0, total: 137, caption: undefined },
+		{ count: 1, total: undefined, caption: "1 order" },
+		{ count: 1, total: 0, caption: "1 order" },
+		{ count: 1, total: 1, stated: 1, caption: "1 order" },
+		{ count: 25, total: 1, caption: "25 orders" },
+		{ count: 25, total: 25.5, caption: "25 orders" },
+		{ count: 25, total: Infinity, caption: "25 orders" },
+		{ count: 25, total: 1234, stated: 1234, caption: "1,234 orders" },
+	])(
+		"the count caption agrees with the stated total for $count rows and total $total",
+		(fixture) => {
+			const { count, total, stated, caption } = fixture;
+			const pages = [
+				{ firstPage: true, hasNext: false },
+				{ firstPage: true, hasNext: true },
+				{ firstPage: false, hasNext: false },
+				{ firstPage: false, hasNext: true },
+			];
+			for (const page of pages) {
+				for (const scopeSuffix of [undefined, "loaded so far", ""]) {
+					const complete = page.firstPage && !page.hasNext;
+					const expected =
+						caption !== undefined && stated === undefined && !complete
+							? `${caption} ${scopeSuffix ?? "on this page"}`
+							: caption;
+					const outcome = listOutcome({
+						...base,
+						...page,
+						count,
+						total,
+						filtered: false,
+						scopeSuffix,
+					});
+					expect(outcome.countLine).toBe(expected);
+					expect(outcome.statedTotal).toBe(stated);
+					expect(rowCountLine(count, noun, { complete, total, scopeSuffix })).toBe(expected);
+				}
+			}
+		},
+	);
 });
 
 describe("INC-23's exact count, shared by both surfaces", () => {

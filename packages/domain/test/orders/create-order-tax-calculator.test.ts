@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { cents, idempotencyKey, productId } from "../../src/index.js";
+import {
+	cents,
+	idempotencyKey,
+	LEGACY_TAX_SETTINGS,
+	productId,
+	recordedTaxTotalsDisplay,
+} from "../../src/index.js";
+import { InMemorySettingsStore } from "../../src/testing/index.js";
 import { createOrderFromCart } from "../../src/orders/create-order-from-cart.js";
 import { readOrderTaxSnapshot } from "../../src/orders/order-tax-snapshot.js";
 import type { TaxCalculator, TaxRequest } from "../../src/pricing/tax-calculator.js";
@@ -131,6 +138,46 @@ describe("createOrderFromCart → TaxCalculator", () => {
 		expect(res.order.totals.tax).toBe(300);
 		expect(readOrderTaxSnapshot(res.order.totals.taxBreakdown)?.v).toBe(1);
 	});
+
+	test.each([
+		{ enabled: true, totalsDisplay: "itemized", expectedTax: 150 },
+		{ enabled: true, totalsDisplay: "single", expectedTax: 150 },
+		{ enabled: false, totalsDisplay: "itemized", expectedTax: 0 },
+		{ enabled: false, totalsDisplay: "single", expectedTax: 0 },
+	] as const)(
+		"placement and replay keep the original tax display (enabled=$enabled, $totalsDisplay)",
+		async ({ enabled, totalsDisplay, expectedTax }) => {
+			const settings = new InMemorySettingsStore();
+			const deps = { ...h.createDeps, settings };
+			const saveTax = (on: boolean, display: "itemized" | "single", key: string) =>
+				settings.update(
+					{ tax: { ...LEGACY_TAX_SETTINGS, enabled: on, totalsDisplay: display } },
+					idempotencyKey(key),
+				);
+			await saveTax(enabled, totalsDisplay, "first-options");
+			const item = { sku: "SKU-1", productId: "p1", qty: 1, kind: "physical" } as const;
+			const firstCart = await h.cartWith([item]);
+			const placed = await createOrderFromCart(deps, command(firstCart));
+			if (!placed.ok) throw new Error(placed.reason);
+			expect(placed.order.totals.tax).toBe(expectedTax);
+			expect(recordedTaxTotalsDisplay(placed.order.totals)).toBe(
+				enabled ? totalsDisplay : undefined,
+			);
+
+			const newDisplay = totalsDisplay === "itemized" ? "single" : "itemized";
+			await saveTax(!enabled, newDisplay, "updated-options");
+			const secondCart = await h.cartWith([item]);
+			const next = await createOrderFromCart(deps, command(secondCart));
+			if (!next.ok) throw new Error(next.reason);
+			expect(next.order.totals.tax).toBe(enabled ? 0 : 150);
+			expect(recordedTaxTotalsDisplay(next.order.totals)).toBe(enabled ? undefined : newDisplay);
+
+			const replay = await createOrderFromCart(deps, command(firstCart));
+			if (!replay.ok) throw new Error(replay.reason);
+			expect(replay.order.id).toBe(placed.order.id);
+			expect(replay.order.totals).toEqual(placed.order.totals);
+		},
+	);
 
 	test("an outside calculator is asked for purpose 'order' with the full address, and frozen", async () => {
 		const seen: TaxRequest[] = [];

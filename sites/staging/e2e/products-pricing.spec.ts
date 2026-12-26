@@ -44,6 +44,31 @@ async function settledProductRowCount(page: Page): Promise<number> {
 	return rows.count();
 }
 
+for (const [label, count] of [
+	["an empty collection", 0],
+	["two products", 2],
+] as const) {
+	test(`the fixture waits for a delayed product list with ${label}`, async ({ page }) => {
+		await page.setContent(
+			'<table><thead><tr><th scope="col">Price</th><th scope="col">Stock</th></tr></thead><tbody></tbody></table>',
+		);
+		await expect(page.getByRole("columnheader", { name: "Price" })).toBeVisible();
+		const settled = settledProductRowCount(page);
+		await page.evaluate((rowCount) => {
+			setTimeout(() => {
+				const body = document.querySelector("tbody");
+				if (!body) throw new Error("product list fixture is missing");
+				body.innerHTML =
+					rowCount === 0
+						? '<tr><td colspan="2">No products yet. Create your first one</td></tr>'
+						: "<tr><td>Product</td><td>$2.00</td></tr>".repeat(rowCount);
+			}, 250);
+		}, count);
+		expect(await settled).toBe(count);
+		expect(await page.locator("tbody tr").count()).toBe(Math.max(1, count));
+	});
+}
+
 async function openList(page: Page): Promise<void> {
 	await page.goto(LIST_URL);
 	// On a fresh database EmDash greets the first admin with a modal that opens

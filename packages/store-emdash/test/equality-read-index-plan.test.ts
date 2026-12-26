@@ -17,6 +17,10 @@
  * which is every active grant. It now filters on the scope alone and checks the sku
  * and state in code.
  *
+ * The product and sku-owner batches read by document id through the host's `getMany`,
+ * so the primary key serves them. Their field query remains for a host without
+ * `getMany` and for a legacy id, and must keep its order: both paths are pinned.
+ *
  * Each case drives the store method and pins the plan of the read it sends; each
  * control replays the earlier shape (same `where`, no `orderBy`) and shows it plans
  * onto the list index here, or this suite could not tell the two apart. The indexes
@@ -44,11 +48,13 @@ import { expect, test } from "vitest";
 import type { StorageAccess, WhereClause } from "../src/index.js";
 import {
 	createHostIndexes,
+	keyReadsOn,
 	PLAN_PLUGIN_ID,
 	statementRecorder,
 	type SentStatement,
 } from "./coupon-index-plan.js";
 import type { StorageLayout } from "./describe-each-dialect.js";
+import { withoutGetMany } from "./helpers/fault-injection.js";
 import { makeIdentityHarness } from "./identity-harness.js";
 import { IDENTITY_LAYOUT } from "./identity-collections.js";
 import { MISC_LAYOUT } from "./misc-collections.js";
@@ -74,6 +80,8 @@ interface PlanDb {
 		call: () => Promise<unknown>,
 		only?: RegExp,
 	): Promise<string[]>;
+	/** The plan of every SELECT on `collection` by document id, sent by `call`. */
+	keyPlansOf(collection: string, call: () => Promise<unknown>): Promise<string[]>;
 	/** The plan of a bare `query({ where, limit })` on `collection`: the earlier shape. */
 	unsortedPlan(collection: string, where: WhereClause): Promise<string>;
 }
@@ -124,6 +132,11 @@ async function withPlanDb(layout: StorageLayout, body: (db: PlanDb) => Promise<v
 					.filter((s) => only === undefined || only.test(s.sql))
 					.map(explain);
 			},
+			async keyPlansOf(collection, call) {
+				recorder.take();
+				await call();
+				return keyReadsOn(recorder.take(), collection).map(explain);
+			},
 			async unsortedPlan(collection, where) {
 				recorder.take();
 				await storage[collection]?.query({ where, limit: 50 });
@@ -143,6 +156,14 @@ function searchesField(plan: string, field: string): void {
 		new RegExp(`USING (COVERING )?INDEX idx_plugin_${PLAN_PLUGIN_ID}_\\w+_${field} \\(`),
 	);
 	expect(plan).toContain("<expr>=?");
+	expect(plan).not.toContain("idx_plugin_storage_list");
+}
+
+/** The read SEARCHes the host's primary key down to the document id. */
+function searchesThePrimaryKey(plan: string): void {
+	expect(plan).toMatch(
+		/SEARCH _plugin_storage USING INDEX sqlite_autoindex__plugin_storage_1 \(plugin_id=\? AND collection=\? AND id=\?\)/,
+	);
 	expect(plan).not.toContain("idx_plugin_storage_list");
 }
 
@@ -290,11 +311,18 @@ test("the order search's batch read searches the searchKey index", async () => {
 	});
 });
 
-test("the product batch read searches the productId index", async () => {
+test("the product batch read searches the primary key, and its fallback the productId index", async () => {
 	await withPlanDb(PRODUCT_COMMERCE_LAYOUT, async (db) => {
 		const h = makeProductCommerceHarness(db.storage);
+		const read = () => h.store.listCommerceByIds([productId("p-1"), productId("p-2")]);
+		const byKey = await db.keyPlansOf("product_commerce", read);
+		expect(byKey).toHaveLength(1);
+		searchesThePrimaryKey(byKey[0] ?? "");
+		expect(await db.plansOf("product_commerce", "productId", read)).toEqual([]);
+
+		const older = makeProductCommerceHarness(withoutGetMany(db.storage));
 		const plans = await db.plansOf("product_commerce", "productId", () =>
-			h.store.listCommerceByIds([productId("p-1"), productId("p-2")]),
+			older.store.listCommerceByIds([productId("p-1"), productId("p-2")]),
 		);
 		expect(plans).toHaveLength(1);
 		searchesField(plans[0] ?? "", "productId");
@@ -307,11 +335,24 @@ test("the reporting reads search their indexes: owners, products and day documen
 		const h = makeReportingHarness(db.storage);
 		await h.seedProduct({ sku: "LOW-1", title: "Low" });
 		await h.seedInventory({ sku: "LOW-1", onHand: 1 });
-		const owners = await db.plansOf("sku_owners", "sku", () => h.store.lowStock(5));
+		for (const [collection, field] of [
+			["sku_owners", "sku"],
+			["product_commerce", "productId"],
+		] as const) {
+			const byKey = await db.keyPlansOf(collection, () => h.store.lowStock(5));
+			expect(byKey).toHaveLength(1);
+			searchesThePrimaryKey(byKey[0] ?? "");
+			expect(await db.plansOf(collection, field, () => h.store.lowStock(5))).toEqual([]);
+		}
+
+		const older = makeReportingHarness(withoutGetMany(db.storage));
+		const owners = await db.plansOf("sku_owners", "sku", () => older.store.lowStock(5));
 		expect(owners).toHaveLength(1);
 		searchesField(owners[0] ?? "", "sku");
 		walksTheList(await db.unsortedPlan("sku_owners", { sku: { in: ["LOW-1", "LOW-2"] } }));
-		const products = await db.plansOf("product_commerce", "productId", () => h.store.lowStock(5));
+		const products = await db.plansOf("product_commerce", "productId", () =>
+			older.store.lowStock(5),
+		);
 		expect(products).toHaveLength(1);
 		searchesField(products[0] ?? "", "productId");
 

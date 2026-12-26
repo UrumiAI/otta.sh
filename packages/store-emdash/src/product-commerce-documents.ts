@@ -85,13 +85,9 @@ export interface CollectionIndexDeclaration {
  * a `where`/`orderBy` on an undeclared field is a runtime `StorageQueryError`, so
  * this list and the descriptor's must not drift.
  *
- * `productId` is declared — even though it IS the document id — because the two
- * BATCH reads (`getManyByProductId`, `listCommerceByIds`) fetch a whole batch with
- * one `productId in [...]` query instead of a `get` per id. That is the surviving
- * half of the port's anti-N+1 invariant: a document store has no join, so the stock
- * a view needs is still one read per distinct sku, but the product half stays one
- * statement per 50 ids (D1's 100-parameter bound, issue #578) where the SQL was one
- * statement per batch.
+ * `productId` is the document id. The host's getMany reads it directly.
+ * The field index also serves the reconcile sweep and the batch fallback
+ * for collections without getMany.
  *
  * `lifecycle`, `publishKey`, `productKind` and `taxClass` are the equality axes the
  * admin list and `countByTaxClass` filter on; `createdAt` is what the list
@@ -119,7 +115,7 @@ export interface CollectionIndexDeclaration {
  * `EmdashProductCommerceStore.listProducts`.
  *
  * `sku_owners` declares its natural key, which IS its document id — a lookup
- * plan, never the enforcement. The store reaches it by id alone.
+ * plan, never the enforcement. The store reaches it by document id.
  *
  * Declared as a plain (non-unique) `indexes` entry, NOT `uniqueIndexes`: the
  * host materializes a declared unique index as ONE PHYSICAL SQLITE INDEX per
@@ -336,6 +332,10 @@ export interface SkuOwnerDoc {
 	 * FIRST-SKU ASYMMETRY), so a takeover leaves the sku's stock exactly where it is.
 	 */
 	createsTarget?: boolean;
+	/** Identifies the empty inventory row allocated by this claim. */
+	allocationId?: string;
+	/** A lease holder is withdrawing the unused allocation before releasing the claim. */
+	withdrawing?: true;
 }
 
 /** Who is asking about a sku claim — a product row, or one variant of one. */
@@ -355,6 +355,7 @@ export function newSkuOwnerDoc(
 	ref: SkuOwnerRef,
 	claimedAt: string,
 	createsTarget: boolean,
+	allocationId?: string,
 ): SkuOwnerDoc {
 	return {
 		sku,
@@ -364,26 +365,33 @@ export function newSkuOwnerDoc(
 		live: true,
 		claimedAt,
 		createsTarget,
+		...(allocationId === undefined ? {} : { allocationId }),
 	};
 }
 
 /**
- * Does the claim's owner still OWE a stock carry away from `sku`?
+ * Does the claim's owner still OWE a stock carry away from, or into, the claimed sku?
  *
  * A rename whose move was blocked by a live hold keeps the SOURCE sku's claim while
  * the carry is outstanding. Without that, the sku would look free to a different
  * owner, who would ADOPT its still-present units under THE FIRST-SKU ASYMMETRY — and a
  * later completion of the blocked carry would then zero them out from under it and
  * deposit them in the first product's target.
+ *
+ * The TARGET counts too. A product deleted before its units have landed no longer backs
+ * its new sku, but the units are still on their way there: an owner who took the sku
+ * meanwhile would be handed stock that is not theirs.
  */
-export function owesCarryFrom(doc: ProductCommerceDoc, claim: SkuOwnerDoc, sku: string): boolean {
+export function owesCarry(doc: ProductCommerceDoc, claim: SkuOwnerDoc): boolean {
 	const records =
 		claim.ownerKind === "product"
 			? doc.pendingRenames
 			: claim.variantKey === null
 				? undefined
 				: doc.variants[claim.variantKey]?.pendingRenames;
-	return Object.values(records ?? {}).some((carry) => carry.fromSku === sku);
+	return Object.values(records ?? {}).some(
+		(carry) => carry.fromSku === claim.sku || carry.toSku === claim.sku,
+	);
 }
 
 /**

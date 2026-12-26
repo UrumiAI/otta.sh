@@ -10,6 +10,7 @@
  * actually for sale. Anything else is `null` — never a struck figure that
  * would claim a discount the store is not giving.
  */
+import { createMoneyFormatter } from "@urumi.ai/otta-admin-presentation";
 import { describe, expect, test } from "vitest";
 import type { CatalogProductCommerce } from "../src/catalog/commerce-view.js";
 import { joinProduct, type CmsProductContent } from "../src/catalog/join-product.js";
@@ -17,7 +18,7 @@ import { cents, currency } from "../src/presentation/money.js";
 import { buildProductViewModel } from "../src/storefront/product-view-model.js";
 
 const CONTENT: CmsProductContent = { id: "p1", title: "Otta Tee", slug: "otta-tee" };
-const LOCALE = "en-US";
+const formatPrice = createMoneyFormatter("en-US");
 
 function commerce(overrides: Partial<CatalogProductCommerce> = {}): CatalogProductCommerce {
 	return {
@@ -41,21 +42,21 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 	test("a was-price above the price is carried, formatted through the one money boundary", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ compareAtPrice: was(2000) })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.compareAtPrice).toEqual({ amount: 2000, currency: "USD", formatted: "$20.00" });
 		expect(view.price?.formatted).toBe("$12.00");
 	});
 
 	test("no was-price ⇒ null", () => {
-		const view = buildProductViewModel(joinProduct(CONTENT, commerce()), LOCALE);
+		const view = buildProductViewModel(joinProduct(CONTENT, commerce()), formatPrice);
 		expect(view.compareAtPrice).toBeNull();
 	});
 
 	test("a was-price EQUAL to the price is not a sale ⇒ null", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ compareAtPrice: was(1200) })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.compareAtPrice).toBeNull();
 	});
@@ -63,7 +64,7 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 	test("a was-price BELOW the price (a price rise) is not a sale ⇒ null", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ compareAtPrice: was(900) })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.compareAtPrice).toBeNull();
 	});
@@ -71,7 +72,7 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 	test("a was-price in another currency is not comparable ⇒ null (never compared across currencies)", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ compareAtPrice: was(2000, "EUR") })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.compareAtPrice).toBeNull();
 	});
@@ -79,7 +80,7 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 	test("a product that is not for sale shows no was-price, exactly as it shows no price", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ active: false, compareAtPrice: was(2000) })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.price).toBeNull();
 		expect(view.compareAtPrice).toBeNull();
@@ -88,7 +89,7 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 	test("a sold-out product keeps its was-price — the price is still a fact, and so is the sale", () => {
 		const view = buildProductViewModel(
 			joinProduct(CONTENT, commerce({ inStock: false, compareAtPrice: was(2000) })),
-			LOCALE,
+			formatPrice,
 		);
 		expect(view.compareAtPrice?.formatted).toBe("$20.00");
 	});
@@ -96,7 +97,10 @@ describe("buildProductViewModel — the compare-at (was) price", () => {
 
 describe("buildProductViewModel — a product with no commerce title (#109)", () => {
 	test("renders as not for sale: no price, no availability, no Add to cart", () => {
-		const view = buildProductViewModel(joinProduct(CONTENT, commerce({ title: null })), LOCALE);
+		const view = buildProductViewModel(
+			joinProduct(CONTENT, commerce({ title: null })),
+			formatPrice,
+		);
 		expect(view.purchasable).toBe(false);
 		expect(view.price).toBeNull();
 		expect(view.availability).toBeNull();
@@ -106,7 +110,7 @@ describe("buildProductViewModel — a product with no commerce title (#109)", ()
 	});
 
 	test("the same product WITH a title is for sale (the gate is not over-eager)", () => {
-		const view = buildProductViewModel(joinProduct(CONTENT, commerce()), LOCALE);
+		const view = buildProductViewModel(joinProduct(CONTENT, commerce()), formatPrice);
 		expect(view.purchasable).toBe(true);
 		expect(view.slots.addToCart).not.toBeNull();
 	});

@@ -20,7 +20,8 @@ and it grew with the order count.
    one document. It is rebuilt from the days by the `reporting-heal` cron leg and never moved by
    a delta. A long report reads a CLEAN month document for every whole month it covers, and
    day documents for the partial months at its ends and for any month that is dirty, missing
-   or of another `format`.
+   or of another `format`. Months before 0100-01 are always read by day, because earlier
+   releases summed them over the wrong days.
 2. **Day documents carry top-products lines**: one per `(productId, title)` over the day's
    orders in a revenue-counting state. They are BUILT, by a recompute or by a product-only
    build, because one event can move any number of products and a guarded delta addresses

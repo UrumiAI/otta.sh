@@ -1,3 +1,4 @@
+import { createMoneyFormatter } from "@urumi.ai/otta-admin-presentation";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../src/presentation/money.js";
 import { formatMoney, majorUnits } from "../src/presentation/format-money.js";
@@ -40,6 +41,18 @@ describe("formatMoney", () => {
 		expect(majorUnits(huge, currency("USD"))).toBe("90071992547409.91");
 	});
 });
+
+test.each(["en-US", "de-DE", "ar-EG", "en-x-page"])(
+	"a page formatter matches individual prices in %s",
+	(locale) => {
+		const formatPrice = createMoneyFormatter(locale);
+		for (const code of ["USD", "JPY", "KWD", "HUF"].map(currency)) {
+			for (const amount of [0, 5, 1999, Number.MAX_SAFE_INTEGER].map(cents)) {
+				expect(formatPrice(amount, code)).toBe(formatMoney(amount, code, locale));
+			}
+		}
+	},
+);
 
 describe("majorUnits (locale-independent decimal string — feeds JSON-LD `price`)", () => {
 	test("two-decimal currency", () => {

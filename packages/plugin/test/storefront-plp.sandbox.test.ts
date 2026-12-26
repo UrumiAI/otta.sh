@@ -26,24 +26,9 @@ import { storageBridge } from "./sandbox/storage-bridge.js";
  * Phase 2 §7 step 10 — PLP wiring (plugin-owned public route per ADR-0003),
  * including the headline N+1 proof.
  *
- * WHAT THE N+1 PROOF IS NOW. It used to be an HTTP call count: one page render ⇒
- * exactly ONE commerce-batch request to the commerce service, and ZERO requests
- * to any inventory-only endpoint. INC-D3a deleted that transport — the route
- * reads `product_commerce` in-process over `ctx.storage` — so counting requests
- * would count nothing and prove nothing. The property SURVIVES one layer down
- * and is asserted there instead: one page render issues exactly ONE
- * `product_commerce.query` carrying the whole page's ids, and ZERO per-id
- * `product_commerce.get`s. That is the same claim the batch call was making,
- * against the thing that now does the work.
- *
- * THE INVENTORY HALF CHANGED SHAPE, and is stated honestly rather than dropped.
- * "Zero inventory calls" was a claim about ROUND TRIPS TO A SERVICE: `inStock`
- * arrived joined onto the batch response instead of costing a second hop. The
- * join is still intra-store — the same adapter, the same database, inside the
- * page's one read pass — but it is a document read per DISTINCT SKU, memoized
- * per pass by the store's own stock reader. So the surviving invariant is that
- * the stock reads are bounded by the page's distinct skus and never duplicated,
- * which is what the cases below pin.
+ * Every page fits one primary-key batch of products and one of stock.
+ * Capture the keys on both sides of the join, including repeated page ids,
+ * and reject any extra point reads or scans.
  *
  * HOW THE COUNTING WORKS. The isolate's `ctx.storage` is a proxy to the store
  * this process owns (see `sandbox/storage-bridge.ts`), and the bridge looks each
@@ -70,6 +55,7 @@ interface SeedProduct {
 
 /** One operation log per instrumented collection. */
 interface CollectionCalls {
+	readonly batches: string[][];
 	readonly queries: unknown[];
 	readonly gets: string[];
 	reset(): void;
@@ -99,6 +85,7 @@ function contentItem(id: string): Record<string, unknown> {
 function instrument(name: string): CollectionCalls {
 	const target = storage[name];
 	if (target === undefined) throw new Error(`no '${name}' collection to instrument`);
+	const batches: string[][] = [];
 	const queries: unknown[] = [];
 	const gets: string[] = [];
 	storage[name] = new Proxy(target, {
@@ -106,6 +93,12 @@ function instrument(name: string): CollectionCalls {
 			const value = Reflect.get(target, property) as unknown;
 			if (typeof value !== "function") return value;
 			const bound = (value as (...args: unknown[]) => unknown).bind(target);
+			if (property === "getMany") {
+				return (ids: string[]) => {
+					batches.push(ids);
+					return bound(ids);
+				};
+			}
 			if (property === "query") {
 				return (...args: unknown[]) => {
 					queries.push(args[0]);
@@ -122,19 +115,15 @@ function instrument(name: string): CollectionCalls {
 		},
 	}) as (typeof storage)[string];
 	return {
+		batches,
 		queries,
 		gets,
 		reset() {
+			batches.length = 0;
 			queries.length = 0;
 			gets.length = 0;
 		},
 	};
-}
-
-/** The ids one `product_commerce.query` asked for, in the order it asked. */
-function queriedIds(call: unknown): string[] {
-	const where = (call as { where?: { productId?: { in?: string[] } } }).where;
-	return where?.productId?.in ?? [];
 }
 
 async function seedProduct(product: SeedProduct): Promise<void> {
@@ -208,12 +197,19 @@ describe("storefront PLP route (workerd sandbox)", () => {
 		expect(result["items"]).toHaveLength(25);
 
 		// THE N+1 proof (§1 case 4): one page, one batched read — not 25 lookups.
-		expect(productCalls.queries).toHaveLength(1);
-		expect(queriedIds(productCalls.queries[0])).toEqual(PAGE_IDS);
+		expect(productCalls.batches).toHaveLength(1);
+		expect(productCalls.batches[0]).toEqual(PAGE_IDS);
 		expect(productCalls.gets).toHaveLength(0);
+		expect(productCalls.queries).toHaveLength(0);
+		expect(inventoryCalls.batches).toHaveLength(1);
+		expect(inventoryCalls.batches[0]?.toSorted()).toEqual(
+			PAGE_IDS.map((id) => `SKU-${id}`).toSorted(),
+		);
+		expect(inventoryCalls.queries).toHaveLength(0);
+		expect(inventoryCalls.gets).toHaveLength(0);
 	}, 60_000);
 
-	test("invariant guard: the stock signal is joined INSIDE the one read pass — one document read per distinct sku, never a second pass over the page", async () => {
+	test("one stock batch joins available and sold-out products on the same page", async () => {
 		await seedProduct({ id: "plp-a", sku: "SKU-PLP-A", amount: 100, currency: "USD", onHand: 4 });
 		await seedProduct({ id: "plp-b", sku: "SKU-PLP-B", amount: 200, currency: "USD", onHand: 0 });
 		productCalls.reset();
@@ -224,33 +220,13 @@ describe("storefront PLP route (workerd sandbox)", () => {
 			locale: "en-US",
 		});
 
-		// The §6 intra-store-join invariant as it now stands: the page costs ONE
-		// commerce query plus exactly one stock read per distinct sku — no second
-		// round over the page, and no per-product re-read.
-		expect(productCalls.queries).toHaveLength(1);
-		// SORTED, because the claim is ONE READ PER DISTINCT SKU and not a read
-		// order: the join issues the page's stock reads concurrently, so the log's
-		// order is settlement order and asserting it raw makes this case flake on a
-		// property nothing depends on. Sorting keeps both halves that DO matter —
-		// which skus were read, and that none was read twice.
-		expect(inventoryCalls.gets.toSorted()).toEqual(["SKU-PLP-A", "SKU-PLP-B"]);
-
-		// THE COMBINED COUNT, restored. The transport-era form of this case asserted
-		// `stubServer.requests` had length 1 — a claim about the page's TOTAL cost,
-		// not just about the shape of the one call it expected. Asserting the two
-		// logs separately lets a THIRD kind of read appear (a per-id
-		// `product_commerce.get`, an inventory `query` scanning the collection)
-		// without any existing expectation noticing, which is precisely the N+1
-		// regression this case exists to catch. So the total is pinned too, and the
-		// two reads that are not supposed to happen at all are pinned at zero:
-		expect(productCalls.gets).toHaveLength(0);
-		expect(inventoryCalls.queries).toHaveLength(0);
-		expect(
-			productCalls.queries.length +
-				productCalls.gets.length +
-				inventoryCalls.queries.length +
-				inventoryCalls.gets.length,
-		).toBe(3); // 1 commerce query + 1 stock read per distinct sku (2)
+		expect(productCalls.batches).toEqual([["plp-a", "plp-b"]]);
+		expect(inventoryCalls.batches).toHaveLength(1);
+		expect(inventoryCalls.batches[0]?.toSorted()).toEqual(["SKU-PLP-A", "SKU-PLP-B"]);
+		for (const calls of [productCalls, inventoryCalls]) {
+			expect(calls.gets).toHaveLength(0);
+			expect(calls.queries).toHaveLength(0);
+		}
 
 		// And the stock signal is demonstrably what the join produced.
 		const items = result["items"] as Array<Record<string, unknown>>;
@@ -286,11 +262,11 @@ describe("storefront PLP route (workerd sandbox)", () => {
 
 		expect(result["ok"]).toBe(true);
 		expect(result["query"]).toEqual({ kind: "taxonomy", taxonomy: "category", term: "bottles" });
-		expect(productCalls.queries).toHaveLength(1);
-		expect(queriedIds(productCalls.queries[0])).toEqual(["plp-bottle-1", "plp-bottle-2"]);
+		expect(productCalls.batches).toHaveLength(1);
+		expect(productCalls.batches[0]).toEqual(["plp-bottle-1", "plp-bottle-2"]);
 	});
 
-	test("a search-result PLP (FTS) narrows the CMS content set BEFORE the single batched read", async () => {
+	test("a search-result PLP (FTS) narrows the CMS content set before its commerce read", async () => {
 		await seedProduct({ id: "plp-hit-1", sku: "SKU-H1", amount: 100, currency: "USD", onHand: 1 });
 		productCalls.reset();
 
@@ -302,8 +278,8 @@ describe("storefront PLP route (workerd sandbox)", () => {
 
 		expect(result["ok"]).toBe(true);
 		expect(result["query"]).toEqual({ kind: "search", query: "bamboo" });
-		expect(productCalls.queries).toHaveLength(1);
-		expect(queriedIds(productCalls.queries[0])).toEqual(["plp-hit-1"]);
+		expect(productCalls.gets).toEqual(["plp-hit-1"]);
+		expect(productCalls.batches).toHaveLength(0);
 	});
 
 	test("non-purchasable products still appear in the listing, flagged, without a price slot (shown, not filtered) — both the no-commerce AND the inactive kind", async () => {
@@ -360,27 +336,28 @@ describe("storefront PLP route (workerd sandbox)", () => {
 		});
 	});
 
-	test("duplicate ids within a page collapse into the single batched read — on BOTH sides of the join", async () => {
+	test("duplicate ids share one lookup while both cards keep their page order", async () => {
 		await seedProduct({ id: "plp-dup", sku: "SKU-D", amount: 100, currency: "USD", onHand: 1 });
 		// Both logs, because both halves are under test: seeding reads inventory too.
 		productCalls.reset();
 		inventoryCalls.reset();
 
 		const result = await renderList({
-			items: [contentItem("plp-dup"), contentItem("plp-dup")],
+			items: [
+				{ ...contentItem("plp-dup"), title: "First card" },
+				{ ...contentItem("plp-dup"), title: "Second card" },
+			],
 		});
 
 		expect(result["ok"]).toBe(true);
-		expect(productCalls.queries).toHaveLength(1);
-		expect(queriedIds(productCalls.queries[0])).toEqual(["plp-dup"]);
-
-		// THE INVENTORY SIDE DEDUPES TOO, restored. The commerce half collapsing a
-		// repeated id is only half the claim: the stock join is a document read per
-		// DISTINCT sku, so a page naming one product twice must cost ONE stock read,
-		// not two. Without this, the dedup could quietly move from "the page's ids
-		// are deduped" to "the commerce QUERY's `in` list is deduped" — which reads
-		// identically above and doubles the stock reads on every repeated row.
+		expect(result["items"]).toMatchObject([
+			{ id: "plp-dup", title: "First card", availability: "in_stock" },
+			{ id: "plp-dup", title: "Second card", availability: "in_stock" },
+		]);
+		expect(productCalls.gets).toEqual(["plp-dup"]);
 		expect(inventoryCalls.gets).toEqual(["SKU-D"]);
+		expect(productCalls.batches).toHaveLength(0);
+		expect(inventoryCalls.batches).toHaveLength(0);
 	});
 
 	test("a page at EXACTLY the size cap (48) is accepted and still one batched read — the cap boundary is inclusive", async () => {
@@ -393,8 +370,8 @@ describe("storefront PLP route (workerd sandbox)", () => {
 
 		expect(result["ok"]).toBe(true);
 		expect(result["items"]).toHaveLength(48);
-		expect(productCalls.queries).toHaveLength(1);
-		expect(queriedIds(productCalls.queries[0])).toEqual(ids);
+		expect(productCalls.batches).toHaveLength(1);
+		expect(productCalls.batches[0]).toEqual(ids);
 	});
 
 	test("a page over the PLP size cap is a structured rejection BEFORE any commerce read (the cap keeps one page = one read)", async () => {
@@ -403,20 +380,24 @@ describe("storefront PLP route (workerd sandbox)", () => {
 		const result = await renderList({ items: tooMany });
 
 		expect(result).toEqual({ ok: false, error: "PAGE_TOO_LARGE", max: 48 });
+		expect(productCalls.batches).toHaveLength(0);
 		expect(productCalls.queries).toHaveLength(0);
+		expect(productCalls.gets).toHaveLength(0);
 	});
 
 	test("malformed items are a structured rejection before any commerce read", async () => {
 		const result = await renderList({ items: [{ title: "no id" }] });
 
 		expect(result).toEqual({ ok: false, error: "INVALID_ITEMS" });
+		expect(productCalls.batches).toHaveLength(0);
 		expect(productCalls.queries).toHaveLength(0);
+		expect(productCalls.gets).toHaveLength(0);
 	});
 
 	// #423, in workerd: the store's shop-price display, read once per page, shows
 	// the listing including tax at the base address's rates. Runs LAST and puts
 	// the options back, because the sandbox's store is shared by every case.
-	test("shop prices including tax (#423): the page shows each price with its base-address tax, still in one batched read", async () => {
+	test("shop prices including tax (#423): the page shows its base-address tax", async () => {
 		const settings = new EmdashSettingsStore({ storage, clock: systemClock });
 		const shipping = new EmdashShippingRulesStore({ storage, clock: systemClock });
 		const taxRules = new EmdashTaxRulesStore({ storage, clock: systemClock });
@@ -454,7 +435,8 @@ describe("storefront PLP route (workerd sandbox)", () => {
 				formatted: "$11.99",
 				taxNote: "incl",
 			});
-			expect(productCalls.queries).toHaveLength(1);
+			expect(productCalls.gets).toEqual(["plp-tax"]);
+			expect(productCalls.batches).toHaveLength(0);
 		} finally {
 			await settings.update({ tax: on }, idempotencyKey("plp-tax-off"));
 		}

@@ -267,12 +267,23 @@ function readBounds(input: ReportsRangeInput): { from?: string; to?: string } {
  * DAY: the `to` bound resolves to the END of that day, because the window is
  * inclusive and `…T00:00:00Z` would drop every order placed on the last day asked
  * for. A full ISO string (the `page_load` shape) is taken as given.
+ *
+ * Either way the day it NAMES must exist: `Date` rolls `2026-02-30` into 2 March,
+ * and the page would report on a period the operator never chose.
  */
 function parseBound(value: string, edge: "from" | "to"): Date | undefined {
 	const trimmed = value.trim();
 	if (trimmed.length === 0) return undefined;
 	const at = new Date(edge === "from" ? startOfDay(trimmed) : endOfDay(trimmed));
-	return Number.isNaN(at.getTime()) ? undefined : at;
+	if (Number.isNaN(at.getTime())) return undefined;
+	const named = trimmed.slice(0, 10);
+	return DAY_PATTERN.test(named) && !isRealDay(named) ? undefined : at;
+}
+
+/** Whether a `YYYY-MM-DD` survives a parse unchanged, so is a day the calendar has. */
+function isRealDay(day: string): boolean {
+	const at = new Date(startOfDay(day));
+	return !Number.isNaN(at.getTime()) && dayOf(at) === day;
 }
 
 function trailing(days: number, today: string): ReportPeriod {

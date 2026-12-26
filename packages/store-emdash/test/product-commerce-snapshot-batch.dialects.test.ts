@@ -5,11 +5,11 @@
  *
  * Unlike `listCommerceByIds` there is no stock to pair here — this is the RAW row
  * read — so the SQL invariant ports across intact and the assertion is exact: one
- * indexed `productId in [...]` query for the batch, zero per-id reads. Only the
+ * primary-key `getMany` call for the batch, zero per-id reads. Only the
  * unit changes, from a root SQL statement to a storage-port call.
  *
  * The batch is chunked at 50 ids — not at the host's `limit` ceiling of 100, since
- * D1 binds at most 100 parameters and the host binds three of its own (issue #578)
+ * D1 binds at most 100 parameters and the host binds additional parameters (issue #578)
  * — so a batch LARGER than that is `ceil(N / 50)` calls rather than one; the second
  * case pins that shape, because "one call" silently becoming "one call per row"
  * would be exactly the regression this file exists to catch.
@@ -78,8 +78,9 @@ describeEachDialect("getManyByProductId call count", (ctx) => {
 		const map = await counted.store.getManyByProductId([...ids, ...ids.slice(0, 3)]);
 
 		expect(map.size).toBe(10);
-		expect(counted.counts.of("query")).toBe(1);
+		expect(counted.counts.of("getMany")).toBe(1);
 		expect(counted.counts.of("get")).toBe(0);
+		expect(counted.counts.of("query")).toBe(0);
 	});
 
 	test("a batch past the in-set bound chunks — one call per 50 ids, not one per id", async () => {
@@ -94,8 +95,9 @@ describeEachDialect("getManyByProductId call count", (ctx) => {
 		// equality — a chunk that drifted back up to the page size is the D1 bug of
 		// #578 (fewer calls here, "too many SQL variables" on D1), and one that drifted
 		// to 120 is the per-row regression this case is named for.
-		expect(counted.counts.of("query")).toBe(3);
+		expect(counted.counts.of("getMany")).toBe(3);
 		expect(counted.counts.of("get")).toBe(0);
+		expect(counted.counts.of("query")).toBe(0);
 	});
 
 	test("an empty id batch issues no storage calls at all", async () => {
@@ -103,7 +105,8 @@ describeEachDialect("getManyByProductId call count", (ctx) => {
 		const counted = countedStore(h);
 
 		expect((await counted.store.getManyByProductId([])).size).toBe(0);
-		expect(counted.counts.of("query")).toBe(0);
+		expect(counted.counts.of("getMany")).toBe(0);
 		expect(counted.counts.of("get")).toBe(0);
+		expect(counted.counts.of("query")).toBe(0);
 	});
 });

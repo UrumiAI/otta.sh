@@ -35,7 +35,7 @@
  * - `lowStockThreshold` pairs each candidate with its `inventory` document. There
  *   is no join, so the matching set is resolved ONCE per request: the indexed
  *   axes and `search` pick the candidates that carry a sku, and their stock is
- *   read whichever way is cheaper — one `get` per distinct sku, or the whole
+ *   read whichever way is cheaper — primary-key batches of skus, or the whole
  *   `inventory` collection paged into a map. A list and a count that overlap
  *   share that one resolution (issue #600).
  *
@@ -48,6 +48,7 @@ import {
 	InvalidProductFieldError,
 	isProductTaxStatus,
 	isValidLowStockThreshold,
+	isWellFormedText,
 	MissingProductIdError,
 	MissingVariantKeyError,
 	NO_TITLE,
@@ -90,6 +91,7 @@ import {
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
 import { ScanPageLimitError } from "./errors.js";
+import { uuidIdGen } from "./id-gen.js";
 import {
 	INVENTORY_COLLECTION,
 	INVENTORY_MOVEMENTS_COLLECTION,
@@ -105,7 +107,7 @@ import {
 	newSkuOwnerDoc,
 	newVariantDoc,
 	normalizeProductDoc,
-	owesCarryFrom,
+	owesCarry,
 	PRODUCT_COMMERCE_COLLECTION,
 	publishKeyFor,
 	resolveProductCurrency,
@@ -125,45 +127,21 @@ import {
 	skuTransferToken,
 	type SkuRenameLedgerDoc,
 } from "./sku-stock-transfer.js";
-import type { OrderBy, StorageAccess, StorageCollection, WhereClause } from "./storage-access.js";
+import {
+	IN_BATCH,
+	readIdBatch,
+	readIndexedIds,
+	type OrderBy,
+	type StorageAccess,
+	type StorageCollection,
+	type WhereClause,
+} from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so a scan pages at the ceiling. */
 const LIST_PAGE_SIZE = 100;
 
-/**
- * The most values one `in` query carries — EmDash's own `SQL_BATCH_SIZE`, and a
- * DIFFERENT bound from {@link LIST_PAGE_SIZE}. D1 binds at most 100 parameters per
- * statement and the host binds `plugin_id`, `collection` and the `limit` beside the
- * values (two more on a cursor page), so an `in` set at the page size is over it
- * (issue #578). The well-formed-storage widening (up to 2x values for ill-formed
- * ids) is deliberately not reserved: every entry point refuses ill-formed ids except
- * `getProductIdsBySku`'s stored owner ids, which only a legacy row can hold.
- */
-const IN_BATCH = 50;
-
 /** Default page ceiling for a bounded scan. 1000 × 100 pointers. */
 const MAX_LIST_PAGES = 1000;
-
-/**
- * How many attempts a write spends waiting for a CONTENDED target claim before it
- * refuses.
- *
- * The contended state is "this owner won the sku's claim while the target had no
- * inventory document, and by the time the document was claimed one existed". Only two
- * writers can produce it: a second call renaming the SAME product onto the SAME sku,
- * which must not be refused a conflict the operator never created, and `seedOnHand`
- * slipping into a one-write window, which is a genuine occupancy the port refuses.
- * They are indistinguishable from the documents, so the write waits — the peer case
- * resolves within a round trip, because the peer commits its product document right
- * after claiming — and refuses if it does not.
- *
- * Small on purpose. Each attempt costs one jittered backoff from the shared retry
- * schedule, so the refusal an operator eventually sees is still prompt.
- */
-const TARGET_CLAIM_CONTENTION_ATTEMPTS = 6;
-
-/** A prepared sku axis, or a target claim contended by a peer of the same owner. */
-const CONTENDED = "contended" as const;
 
 /**
  * How old a live sku claim that nothing backs must be before another owner may take
@@ -227,8 +205,6 @@ export interface EmdashProductCommerceStoreOptions {
 interface SkuPreparation {
 	/** The carry to record and then run, or null when this write moves no stock. */
 	readonly carry: PendingRenameDoc | null;
-	/** The source sku's claim to release once the write has committed. */
-	readonly releaseSku: string | null;
 	/**
 	 * The sku claim this write is standing on, to be RE-ASSERTED immediately before the
 	 * product document commits. Null when the write took no claim.
@@ -245,28 +221,14 @@ interface SkuPreparation {
  */
 interface SkuHold {
 	readonly sku: string;
-	revision: string;
-	/** Carried so the heartbeat rewrites the claim without losing what it recorded. */
-	readonly createsTarget: boolean;
+	readonly revision: string;
+	readonly doc: SkuOwnerDoc;
 }
 
-/**
- * The claims one CALL has taken, so a call that never commits can give them back.
- *
- * It lives outside the retry loop on purpose: releasing a claim between attempts
- * would let a peer take the sku and turn the next attempt's honest rename into a
- * spurious refusal, so the undo happens once, at the end, and only if nothing
- * committed.
- */
+/** Tracks the exact revision this call may withdraw if it did not commit. */
 interface SkuClaimLedger {
-	/** A `sku_owners` claim this call created or took over. */
-	claimed: string | null;
-	/** A target inventory document this call created. */
-	createdTarget: string | null;
-	/** Set by the applying branch; suppresses the undo. */
+	claim: SkuHold | null;
 	committed: boolean;
-	/** How many attempts have found the target's claim contended by a peer. */
-	contended: number;
 }
 
 /**
@@ -284,34 +246,9 @@ interface SkuClaimLedger {
  */
 type ClaimStatus = "held" | "owed" | "in-flight" | "abandoned";
 
-/** A live claim this owner held, and the revision it was read at. */
-interface OwnClaim {
-	readonly sku: string;
-	readonly revision: string;
-	readonly doc: SkuOwnerDoc;
-}
-
-/** One resolved sku claim: whether it was already ours, and what it found. */
-interface SkuClaim {
-	/** The claim was ALREADY live and ours before this call touched it. */
-	readonly alreadyOurs: boolean;
-	/** This call created the claim (or took over a released one) and owns the rollback. */
+/** The current claim, and whether this call is responsible for cleanup. */
+interface SkuClaim extends SkuHold {
 	readonly createdNow: boolean;
-	/**
-	 * The target sku already had an inventory document at the moment this owner won
-	 * its claim — so those units belong to nobody living, and "occupied is occupied"
-	 * applies at once rather than being contended with a peer. Always false when there
-	 * is no stock question to ask (a first sku assignment).
-	 */
-	readonly occupiedAtClaim: boolean;
-	/**
-	 * Whether THIS write is the one that creates the sku's inventory document — the
-	 * single source for {@link SkuOwnerDoc.createsTarget}, derived once inside
-	 * `#claimSku` from its own occupancy read rather than re-derived by the caller.
-	 */
-	readonly createsTarget: boolean;
-	/** The claim document's revision as this call last saw it. */
-	readonly revision: string;
 }
 
 export class EmdashProductCommerceStore implements ProductCommerceStore {
@@ -366,9 +303,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * sweeper's entry point for the coupling the port cannot make atomic, and the
 	 * same completion the next ordinary write on this product would perform.
 	 *
-	 * Returns how many recorded carries it was able to finish. A carry whose source
-	 * still has a live hold cannot move yet: it keeps its record, the units stay on
-	 * the source, and it is counted as unfinished rather than reported as done.
+	 * Returns how many recorded carries it was able to finish. A live source hold
+	 * or a full target leaves the carry recorded and the units on the source.
 	 *
 	 * Idempotent, and safe to run concurrently with itself and with a write: the
 	 * move's own token guards the target's credit and the source's clear, so a second
@@ -382,11 +318,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const settle = async (
 			records: Record<string, PendingRenameDoc> | undefined,
 			ref: SkuOwnerRef,
-			clear: (token: string) => Promise<void>,
+			clear: (token: string) => Promise<boolean>,
 		): Promise<void> => {
-			await this.#settleRecorded(records, ref, async (token) => {
+			await this.#settleRecorded(records, ref, (token) => {
 				finished++;
-				await clear(token);
+				return clear(token);
 			});
 		};
 		await settle(normalized.pendingRenames, { kind: "product", productId }, (token) =>
@@ -421,7 +357,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 */
 	async getManyByProductId(productIds: ProductId[]): Promise<Map<ProductId, ProductCommerce>> {
 		const result = new Map<ProductId, ProductCommerce>();
-		for (const doc of await this.#readBatch(productIds)) {
+		for (const doc of await this.#readProductDocs(productIds)) {
 			if (!hasProductRow(doc)) continue;
 			result.set(doc.productId, toProductCommerce(doc));
 		}
@@ -441,18 +377,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async getProductIdsBySku(skus: Sku[]): Promise<Map<Sku, ProductId>> {
 		const unique = [...new Set(skus)];
 		const result = new Map<Sku, ProductId>();
-		if (unique.length === 0) return result;
-		const claims = await Promise.all(unique.map((s) => this.#skuOwners.get(s)));
 		const candidates = new Map<Sku, ProductId>();
-		unique.forEach((s, i) => {
-			const claim = claims[i];
-			if (claim === null || claim === undefined) return;
-			if (!claim.live || claim.ownerKind !== "product") return;
-			candidates.set(s, claim.ownerId);
-		});
+		for (let i = 0; i < unique.length; i += IN_BATCH) {
+			const chunk = unique.slice(i, i + IN_BATCH);
+			const claims = await readIdBatch(this.#skuOwners, chunk);
+			for (const s of chunk) {
+				const claim = claims.get(s);
+				if (claim?.live && claim.ownerKind === "product") candidates.set(s, claim.ownerId);
+			}
+		}
 		if (candidates.size === 0) return result;
 		const docs = new Map(
-			(await this.#readBatch([...candidates.values()])).map((doc) => [doc.productId, doc]),
+			(await this.#readProductDocs([...candidates.values()])).map((doc) => [doc.productId, doc]),
 		);
 		for (const [s, owner] of candidates) {
 			const doc = docs.get(owner);
@@ -476,8 +412,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		// Narrowed by a LOOP rather than by `filter`, so the compiler carries the guard
 		// through: a predicate-filtered array forgets that `sku` and `price` are non-null
 		// and the code would need a cast to say what the guard already proved.
-		const sellable: Omit<ProductCommerceView, "inStock">[] = [];
-		for (const doc of await this.#readBatch(productIds)) {
+		const sellable: ProductCommerceView[] = [];
+		for (const doc of await this.#readCatalogDocs(productIds)) {
 			if (doc.lifecycle !== "live") continue;
 			const { sku, price } = doc;
 			if (sku === null || price === null) continue;
@@ -491,50 +427,38 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// A document written before PR 2b has no status: it was always taxable.
 				taxStatus: isProductTaxStatus(doc.taxStatus) ? doc.taxStatus : "taxable",
 				active: doc.active,
+				inStock: false,
 			});
 		}
-		const stock = this.#stockReader();
-		return Promise.all(
-			sellable.map(async (row) => ({
-				...row,
-				// A missing document (`null`) is coarsely "not in stock", exactly like 0.
-				inStock: ((await stock(row.sku)) ?? 0) > 0,
-			})),
-		);
+		const first = sellable[0];
+		if (productIds.length === 1 && sellable.length === 1 && first !== undefined) {
+			first.inStock = ((await this.#inventory.get(first.sku))?.onHand ?? 0) > 0;
+		} else if (first !== undefined) {
+			const stock = await this.findOnHandBySku(sellable.map((row) => row.sku));
+			for (const row of sellable) row.inStock = (stock.get(row.sku) ?? 0) > 0;
+		}
+		return sellable;
 	}
 
-	/**
-	 * One batch of product documents, read with `productId in [...]` rather than a
-	 * `get` per id — the anti-N+1 shape both batch methods exist for.
-	 *
-	 * Chunked at {@link IN_BATCH} ids, NOT at the page size: D1's 100-parameter
-	 * bound counts the host's own parameters too. A batch of N ids is
-	 * `ceil(N / 50)` statements, so the common case is still ONE. Missing ids are simply
-	 * absent (never a null entry, never an error) and duplicates collapse, because a
-	 * document matches a value set once. The port guarantees no ordering and says to
-	 * look results up by id; the read orders on `productId` anyway (#789), because the
-	 * host's default `created_at` order is one SQLite and D1 serve by walking every
-	 * product row instead of searching the `productId` index.
-	 */
-	async #readBatch(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
-		const unique = [...new Set(productIds)];
-		if (unique.length === 0) return [];
-		const docs: ProductCommerceDoc[] = [];
-		for (let start = 0; start < unique.length; start += IN_BATCH) {
-			const chunk = unique.slice(start, start + IN_BATCH);
-			let cursor: string | undefined;
-			do {
-				const result = await this.#products.query({
-					where: { productId: { in: [...chunk] } },
-					orderBy: { productId: "asc" },
-					limit: LIST_PAGE_SIZE,
-					cursor,
-				});
-				for (const { data } of result.items) docs.push(normalizeProductDoc(data));
-				cursor = result.hasMore ? result.cursor : undefined;
-			} while (cursor !== undefined);
+	/** One clean key can use an equality read. Wrappers and legacy ids keep the field query. */
+	#readCatalogDocs(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
+		const id = productIds[0];
+		if (
+			productIds.length !== 1 ||
+			id === undefined ||
+			!this.#products.getMany ||
+			!isWellFormedText(id)
+		) {
+			return this.#readProductDocs(productIds);
 		}
-		return docs;
+		return this.#products
+			.get(id)
+			.then((doc) => (doc !== null && doc.productId === id ? [doc] : []));
+	}
+
+	/** Read the stored documents. Each read projection applies its own legacy defaults. */
+	#readProductDocs(productIds: readonly ProductId[]): Promise<ProductCommerceDoc[]> {
+		return readIndexedIds(this.#products, "productId", productIds);
 	}
 
 	async listVariants(productId: ProductId): Promise<ProductVariantSummary[]> {
@@ -543,14 +467,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const variants = Object.values(normalizeProductDoc(doc).variants).toSorted((a, b) =>
 			codeUnitAsc(a.variantKey, b.variantKey),
 		);
-		const stock = this.#stockReader();
-		return Promise.all(
-			variants.map(async (variant) =>
-				toVariantSummary(
-					productId,
-					variant,
-					variant.sku === null ? null : await stock(variant.sku),
-				),
+		const stock = await this.findOnHandBySku(skusOf(variants));
+		return variants.map((variant) =>
+			toVariantSummary(
+				productId,
+				variant,
+				variant.sku === null ? null : (stock.get(variant.sku) ?? null),
 			),
 		);
 	}
@@ -573,23 +495,19 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			return pageOf(
 				rows.filter((doc) => isAfterCursor(doc, cursor)),
 				page.limit,
-				async (sku) => onHand.get(sku) ?? null,
+				async () => onHand,
 			);
 		}
-		const stock = this.#stockReader();
-		const keep = async (doc: ProductCommerceDoc): Promise<boolean> =>
-			isAfterCursor(doc, cursor) && (await matchesInMemory(doc, filter, stock));
-
 		const scanned = await this.#scanProducts(
 			"listProducts",
 			productListWhere(filter, cursor),
 			{ createdAt: "desc" },
 			wanted,
-			keep,
+			(doc) => isAfterCursor(doc, cursor) && matchesSearch(doc, filter),
 		);
 		// The scan drained past its boundary tie group, so the code-unit slice in
 		// `pageOf` cannot drop a tied row the host's collation ordered differently.
-		return pageOf(scanned, page.limit, stock);
+		return pageOf(scanned, page.limit, (skus) => this.findOnHandBySku(skus));
 	}
 
 	/**
@@ -610,13 +528,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		if (filter.lowStockThreshold !== undefined) {
 			return (await this.#lowStockMatches(filter)).rows.length;
 		}
-		const stock = this.#stockReader();
 		const matched = await this.#scanProducts(
 			"countProducts",
 			where,
 			{ createdAt: "desc" },
 			Number.POSITIVE_INFINITY,
-			(doc) => matchesInMemory(doc, filter, stock),
+			(doc) => matchesSearch(doc, filter),
 		);
 		return matched.length;
 	}
@@ -639,7 +556,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		where: WhereClause,
 		orderBy: OrderBy,
 		need: number,
-		keep: (doc: ProductCommerceDoc) => Promise<boolean>,
+		keep: (doc: ProductCommerceDoc) => boolean,
 	): Promise<ProductCommerceDoc[]> {
 		const collected: ProductCommerceDoc[] = [];
 		// The `createdAt` of the row that reached `need`. Once set, the scan keeps
@@ -653,7 +570,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			for (const { data } of result.items) {
 				const doc = normalizeProductDoc(data);
 				if (boundary !== null && doc.createdAt !== boundary) return collected;
-				if (!(await keep(doc))) continue;
+				if (!keep(doc)) continue;
 				collected.push(doc);
 				if (boundary === null && collected.length >= need) boundary = doc.createdAt;
 			}
@@ -661,24 +578,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			cursor = result.cursor;
 		}
 		throw new ScanPageLimitError(operation, this.#maxListPages, collected.length, "maxListPages");
-	}
-
-	/**
-	 * One memoized `inventory` read per sku per call.
-	 *
-	 * `null` is "no inventory document for this sku" and `0` is "a document holding
-	 * nothing" — the port keeps them apart on every projection, and collapsing them
-	 * would invent an out-of-stock claim (or hide one).
-	 */
-	#stockReader(): (sku: string) => Promise<number | null> {
-		const seen = new Map<string, Promise<number | null>>();
-		return (sku) => {
-			const cached = seen.get(sku);
-			if (cached !== undefined) return cached;
-			const read = this.#inventory.get(sku).then((doc) => (doc === null ? null : doc.onHand));
-			seen.set(sku, read);
-			return read;
-		};
 	}
 
 	/**
@@ -705,7 +604,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	/**
 	 * The candidates are the rows the indexed axes and `search` accept that carry a
 	 * sku — a row with none is unknown stock and never low, so it costs no read.
-	 * Their stock is then read the CHEAPER way: one `get` per distinct sku, or the
+	 * Their stock is then read the CHEAPER way: batches of distinct skus, or the
 	 * whole `inventory` collection paged at the ceiling into a map (as
 	 * `EmdashReportingStore.lowStock` reads it), decided against the collection's
 	 * `count()` read beside the candidate scan. Either way a sku with no document
@@ -720,17 +619,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				productListWhere(filter, null),
 				{ createdAt: "desc" },
 				Number.POSITIVE_INFINITY,
-				async (doc) => doc.sku !== null && matchesSearch(doc, filter),
+				(doc) => doc.sku !== null && matchesSearch(doc, filter),
 			),
 		]);
-		const skus = [...new Set(candidates.flatMap((doc) => (doc.sku === null ? [] : [doc.sku])))];
+		const skus = [...new Set(skusOf(candidates))];
+		const batches = this.#inventory.getMany ? Math.ceil(skus.length / IN_BATCH) : skus.length;
 		const mapPages = Math.max(1, Math.ceil(inventoryDocs / LIST_PAGE_SIZE));
 		const onHand =
 			skus.length === 0
 				? new Map<string, number>()
-				: mapPages <= skus.length && mapPages <= this.#maxListPages
+				: mapPages <= batches && mapPages <= this.#maxListPages
 					? await this.#readStockMap()
-					: await this.#readStockOf(skus);
+					: await this.findOnHandBySku(skus);
 		const rows = candidates.filter((doc) => {
 			const count = doc.sku === null ? undefined : onHand.get(doc.sku);
 			return count !== undefined && count <= threshold;
@@ -751,16 +651,14 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		throw new ScanPageLimitError("lowStockMap", this.#maxListPages, onHand.size, "maxListPages");
 	}
 
-	/** The on-hand count of each of `skus` that has a document, a page of reads at a time. */
-	async #readStockOf(skus: readonly string[]): Promise<ReadonlyMap<string, number>> {
+	/** Batch stock for catalog projections and admin summaries. A missing
+	 *  inventory row has no entry, distinct from a known count of zero. */
+	async findOnHandBySku(skus: readonly string[]): Promise<ReadonlyMap<string, number>> {
+		const unique = [...new Set(skus)];
 		const onHand = new Map<string, number>();
-		for (let at = 0; at < skus.length; at += LIST_PAGE_SIZE) {
-			const batch = skus.slice(at, at + LIST_PAGE_SIZE);
-			const docs = await Promise.all(batch.map((sku) => this.#inventory.get(sku)));
-			docs.forEach((doc, i) => {
-				const sku = batch[i];
-				if (doc !== null && sku !== undefined) onHand.set(sku, doc.onHand);
-			});
+		for (let at = 0; at < unique.length; at += IN_BATCH) {
+			const docs = await readIdBatch(this.#inventory, unique.slice(at, at + IN_BATCH));
+			for (const [sku, doc] of docs) onHand.set(sku, doc.onHand);
 		}
 		return onHand;
 	}
@@ -785,10 +683,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		}
 		const ref: SkuOwnerRef = { kind: "product", productId: input.productId };
 		const ledger: SkuClaimLedger = {
-			claimed: null,
-			createdTarget: null,
+			claim: null,
 			committed: false,
-			contended: 0,
 		};
 		try {
 			return await this.#upsertApplying(input, key, ref, ledger);
@@ -803,15 +699,17 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductCommerce> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearProductStamp(input.productId, token);
 		return this.#cas("upsertProduct", async () => {
 			const current = await this.#products.getVersioned(input.productId);
 			const doc = current === null ? null : normalizeProductDoc(current.value);
 
 			if (doc !== null && hasProductRow(doc)) {
-				// Replay with the stored key: a provable no-op.
-				if (doc.idempotencyKey === key) return casDone(toProductCommerce(doc));
+				if (doc.idempotencyKey === key) {
+					await this.#settleRecorded(doc.pendingRenames, ref, clearStamp, key);
+					return casDone(toProductCommerce(doc));
+				}
 				// A strictly older content watermark is a delayed/re-ordered delivery; it
 				// never overwrites fresher data.
 				if (
@@ -857,7 +755,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				const owed = await this.#settleRecorded(doc.pendingRenames, ref, clearStamp);
 				EmdashProductCommerceStore.#refuseWhileOwed(owed, doc.sku, input.sku);
 				const prepared = await this.#prepareSku(ledger, ref, doc.sku, input.sku, key);
-				if (prepared === CONTENDED) return CAS_RETRY;
+				if (prepared === null) return CAS_RETRY;
 				const next: ProductCommerceDoc = {
 					...applied,
 					pendingRenames: EmdashProductCommerceStore.#withRecord(
@@ -870,7 +768,10 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// The claim is re-asserted HERE, adjacent to the commit, so a takeover that
 				// happened while this call was in flight refuses it instead of letting two
 				// live rows name one sku.
-				if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
+				if (
+					prepared.hold !== null &&
+					(await this.#heartbeatClaim(prepared.hold, ledger)) === null
+				) {
 					return CAS_RETRY;
 				}
 				const written = await this.#products.compareAndSet(input.productId, current.revision, next);
@@ -886,7 +787,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const now = clock.toISOString();
 			const updatedAt = nextWatermarkIso(doc?.updatedAt ?? null, clock);
 			const prepared = await this.#prepareSku(ledger, ref, null, input.sku, key);
-			if (prepared === CONTENDED) return CAS_RETRY;
+			if (prepared === null) return CAS_RETRY;
 			const base = doc ?? newShellProductDoc(input.productId, now);
 			const created: ProductCommerceDoc = {
 				...base,
@@ -919,7 +820,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				// A shell a variant wrote already carries a stamp; never step behind it.
 				updatedAt,
 			};
-			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
+			if (prepared.hold !== null && (await this.#heartbeatClaim(prepared.hold, ledger)) === null) {
 				return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(
@@ -957,10 +858,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	): Promise<ProductCommerceUpdateResult> {
 		const ref: SkuOwnerRef = { kind: "product", productId: input.productId };
 		const ledger: SkuClaimLedger = {
-			claimed: null,
-			createdTarget: null,
+			claim: null,
 			committed: false,
-			contended: 0,
 		};
 		try {
 			return await this.#editApplying(input, key, expectedUpdatedAt, ref, ledger);
@@ -976,7 +875,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductCommerceUpdateResult> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearProductStamp(input.productId, token);
 		return this.#cas("updateCommerceFields", async () => {
 			const current = await this.#products.getVersioned(input.productId);
@@ -992,6 +891,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			// 2. Replay precedence over the CAS, so a double-submitted rename moves the
 			//    units exactly once.
 			if (doc.idempotencyKey === key) {
+				await this.#settleRecorded(doc.pendingRenames, ref, clearStamp, key);
 				return casDone<ProductCommerceUpdateResult>({ ok: true, product: toProductCommerce(doc) });
 			}
 			// 3. The port's lost-update guard.
@@ -1030,7 +930,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const owed = await this.#settleRecorded(doc.pendingRenames, ref, clearStamp);
 			EmdashProductCommerceStore.#refuseWhileOwed(owed, doc.sku, input.sku);
 			const prepared = await this.#prepareSku(ledger, ref, doc.sku, input.sku, key);
-			if (prepared === CONTENDED) return CAS_RETRY;
+			if (prepared === null) return CAS_RETRY;
 			const next: ProductCommerceDoc = {
 				...doc,
 				pendingRenames: EmdashProductCommerceStore.#withRecord(doc.pendingRenames, prepared.carry),
@@ -1054,7 +954,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				idempotencyKey: key,
 				updatedAt,
 			};
-			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
+			if (prepared.hold !== null && (await this.#heartbeatClaim(prepared.hold, ledger)) === null) {
 				return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(input.productId, current.revision, next);
@@ -1135,6 +1035,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * sku was reusable at once, and the claim document has to say so out loud. The
 	 * release is pinned to the claim revision read before the tombstone, so a restore
 	 * that lands between the two keeps its claim (`#releaseClaimAt`).
+	 *
+	 * A sku whose units are still on their way to it stays claimed until they land; see
+	 * `owesCarry`. Nothing backs the claim after that, so the lease frees it.
 	 */
 	async softDelete(productId: ProductId, key: IdempotencyKey): Promise<void> {
 		const ref: SkuOwnerRef = { kind: "product", productId };
@@ -1145,7 +1048,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			if (doc.lifecycle !== "live") return casDone(undefined);
 			// Read BEFORE the tombstone, inside the step so a retry re-reads it; see
 			// `#releaseClaimAt` for why the release is pinned to this revision.
-			const claim = doc.sku === null ? null : await this.#readOwnClaim(doc.sku, ref);
+			const claim = await this.#releasableClaim(doc, doc.sku, ref);
 			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1200,19 +1103,14 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const updatedAt = nextWatermarkIso(doc.updatedAt, validateCommerceClock(this.#clock.now()));
 			const reclaimed = doc.sku === null ? null : await this.#reclaimSku(doc.sku, ref);
 			if (reclaimed !== null) {
-				let held: boolean;
+				let held: SkuHold | null;
 				try {
-					held = await this.#heartbeatClaim(reclaimed, ref, {
-						claimed: null,
-						createdTarget: null,
-						committed: false,
-						contended: 0,
-					});
+					held = await this.#heartbeatClaim(reclaimed);
 				} catch (err) {
 					if (!(err instanceof SkuConflictError)) throw err;
 					return CAS_RETRY;
 				}
-				if (!held) return CAS_RETRY;
+				if (held === null) return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1357,19 +1255,14 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			// re-runs, `#reclaimSku` reports the sku unavailable, and the resurrect hands it
 			// back as absent. The CMS channel still never fails.
 			if (reclaimed !== null) {
-				let held: boolean;
+				let held: SkuHold | null;
 				try {
-					held = await this.#heartbeatClaim(reclaimed, ref, {
-						claimed: null,
-						createdTarget: null,
-						committed: false,
-						contended: 0,
-					});
+					held = await this.#heartbeatClaim(reclaimed);
 				} catch (err) {
 					if (!(err instanceof SkuConflictError)) throw err;
 					return CAS_RETRY;
 				}
-				if (!held) return CAS_RETRY;
+				if (held === null) return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(input.productId, current.revision, {
 				...doc,
@@ -1402,10 +1295,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			variantKey: input.variantKey,
 		};
 		const ledger: SkuClaimLedger = {
-			claimed: null,
-			createdTarget: null,
+			claim: null,
 			committed: false,
-			contended: 0,
 		};
 		try {
 			return await this.#variantEditApplying(input, key, expectedUpdatedAt, ref, ledger);
@@ -1421,7 +1312,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		ref: SkuOwnerRef,
 		ledger: SkuClaimLedger,
 	): Promise<ProductVariantUpdateResult> {
-		const clearStamp = (token: string): Promise<void> =>
+		const clearStamp = (token: string): Promise<boolean> =>
 			this.#clearVariantStamp(input.productId, input.variantKey, token);
 		return this.#cas("updateVariantFields", async () => {
 			const current = await this.#products.getVersioned(input.productId);
@@ -1432,6 +1323,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 			if (current === null) throw new Error("unreachable: a read row has a revision");
 			if (existing.idempotencyKey === key) {
+				await this.#settleRecorded(existing.pendingRenames, ref, clearStamp, key);
 				return casDone<ProductVariantUpdateResult>({
 					ok: true,
 					variant: toProductVariant(input.productId, existing),
@@ -1468,7 +1360,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const owed = await this.#settleRecorded(existing.pendingRenames, ref, clearStamp);
 			EmdashProductCommerceStore.#refuseWhileOwed(owed, existing.sku, input.sku);
 			const prepared = await this.#prepareSku(ledger, ref, existing.sku, input.sku, key);
-			if (prepared === CONTENDED) return CAS_RETRY;
+			if (prepared === null) return CAS_RETRY;
 			const updated: ProductVariantDoc = {
 				...existing,
 				pendingRenames: EmdashProductCommerceStore.#withRecord(
@@ -1480,7 +1372,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				idempotencyKey: key,
 				updatedAt,
 			};
-			if (prepared.hold !== null && !(await this.#heartbeatClaim(prepared.hold, ref, ledger))) {
+			if (prepared.hold !== null && (await this.#heartbeatClaim(prepared.hold, ledger)) === null) {
 				return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(input.productId, current.revision, {
@@ -1531,7 +1423,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 			// Read BEFORE the orphaning write, as `softDelete` does: a resurrect can land
 			// between that write and the release. See `#releaseClaimAt`.
-			const claim = existing.sku === null ? null : await this.#readOwnClaim(existing.sku, ref);
+			const claim = await this.#releasableClaim(doc, existing.sku, ref);
 			const at = validateCommerceClock(this.#clock.now()).toISOString();
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -1644,7 +1536,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 
 			// 2. The drop set, from this same read — `deactivateVariant`'s guards.
-			const releases: OwnClaim[] = [];
+			const releases: SkuHold[] = [];
 			if (input.orphanKey !== null) {
 				const declared = new Set(input.declares.map((declare) => declare.variantKey));
 				for (const existing of Object.values(variants)) {
@@ -1655,10 +1547,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						continue;
 					}
 					// Read BEFORE the orphaning write, exactly as `deactivateVariant` does.
-					const claim =
-						existing.sku === null
-							? null
-							: await this.#readOwnClaim(existing.sku, refOf(existing.variantKey));
+					const claim = await this.#releasableClaim(doc, existing.sku, refOf(existing.variantKey));
 					if (claim !== null) releases.push(claim);
 					variants[existing.variantKey] = {
 						...existing,
@@ -1674,30 +1563,24 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			if (!changed) return casDone(undefined);
 			// Every edit token is assigned by now, so an exhausted one has already refused
 			// the save. Only then does a resurrect take its sku back.
-			const reclaimed: Array<{ hold: SkuHold; ref: SkuOwnerRef }> = [];
+			const reclaimed: SkuHold[] = [];
 			for (const [variantKey, sku] of reclaim) {
-				const ref = refOf(variantKey);
-				const hold = await this.#reclaimSku(sku, ref);
+				const hold = await this.#reclaimSku(sku, refOf(variantKey));
 				const resurrected = variants[variantKey];
-				if (hold !== null) reclaimed.push({ hold, ref });
+				if (hold !== null) reclaimed.push(hold);
 				// Reused while it was gone: the size comes back without it.
 				else if (resurrected !== undefined) variants[variantKey] = { ...resurrected, sku: null };
 			}
 			// The re-assertion every resurrect owes before it commits (see `upsertVariant`).
-			for (const { hold, ref } of reclaimed) {
-				let held: boolean;
+			for (const hold of reclaimed) {
+				let held: SkuHold | null;
 				try {
-					held = await this.#heartbeatClaim(hold, ref, {
-						claimed: null,
-						createdTarget: null,
-						committed: false,
-						contended: 0,
-					});
+					held = await this.#heartbeatClaim(hold);
 				} catch (err) {
 					if (!(err instanceof SkuConflictError)) throw err;
 					return CAS_RETRY;
 				}
-				if (!held) return CAS_RETRY;
+				if (held === null) return CAS_RETRY;
 			}
 			const written = await this.#products.compareAndSet(productId, current?.revision ?? null, {
 				...doc,
@@ -1752,39 +1635,20 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		currentSku: Sku | null,
 		nextSku: Sku | undefined,
 		commandKey: string,
-	): Promise<SkuPreparation | typeof CONTENDED> {
-		if (nextSku === undefined) return { carry: null, releaseSku: null, hold: null };
+	): Promise<SkuPreparation | null> {
+		if (nextSku === undefined) return { carry: null, hold: null };
 		const claim = await this.#claimSku(nextSku, ref, currentSku);
-		if (claim.createdNow) ledger.claimed = nextSku;
-		const hold: SkuHold = {
-			sku: nextSku,
-			revision: claim.revision,
-			createsTarget: claim.createsTarget,
-		};
+		if (claim.createdNow) ledger.claim = claim;
 		if (currentSku === null || currentSku === nextSku) {
-			return { carry: null, releaseSku: null, hold };
+			return { carry: null, hold: claim };
 		}
-		let outcome: "created" | "adopted" | "contended";
-		try {
-			outcome = await this.#transfer.prepare(currentSku, nextSku, {
-				targetIsOurs: claim.alreadyOurs,
-				occupiedAtClaim: claim.occupiedAtClaim,
-			});
-		} catch (err) {
-			// A refusal ends the call, so the claim goes back at once rather than waiting
-			// for the undo: the operator's next attempt must find the sku free.
-			await this.#undoClaims(ledger, ref);
-			throw err;
+		// Register a peer before it can create or adopt the target. Otherwise the
+		// original claimant can withdraw and release it while the peer is allocating it.
+		const hold = claim.createdNow ? claim : await this.#heartbeatClaim(claim, ledger);
+		if (hold === null) return null;
+		if (!(await this.#transfer.prepare(currentSku, nextSku, hold.doc))) {
+			throw new SkuStockConflictError(currentSku, nextSku);
 		}
-		if (outcome === "contended") {
-			ledger.contended++;
-			if (ledger.contended > TARGET_CLAIM_CONTENTION_ATTEMPTS) {
-				await this.#undoClaims(ledger, ref);
-				throw new SkuStockConflictError(currentSku, nextSku);
-			}
-			return CONTENDED;
-		}
-		if (outcome === "created") ledger.createdTarget = nextSku;
 		return {
 			carry: {
 				token: skuTransferToken(commandKey, currentSku, nextSku),
@@ -1792,7 +1656,6 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				toSku: nextSku,
 				commandKey,
 			},
-			releaseSku: currentSku,
 			hold,
 		};
 	}
@@ -1817,7 +1680,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * a contended document — keeps its claim instead of being reaped for being busy. It
 	 * runs on EVERY attempt of the retry loop, for that reason.
 	 *
-	 * Returns false when the claim moved but is still ours (a peer of the same owner
+	 * Returns null when the claim moved but is still ours (a peer of the same owner
 	 * heartbeat it first): the step re-runs. Throws `SkuConflictError` — the port's
 	 * own live-sku refusal, already mapped to 409 at the boundary — when it is gone,
 	 * and the product document is NOT written.
@@ -1840,26 +1703,31 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * instead of committing a second live row. Skew therefore costs a merchant a
 	 * spurious retry, never a sku with two owners.
 	 */
-	async #heartbeatClaim(hold: SkuHold, ref: SkuOwnerRef, ledger: SkuClaimLedger): Promise<boolean> {
-		const at = this.#clock.now().toISOString();
-		const written = await this.#skuOwners.compareAndSet(
-			hold.sku,
-			hold.revision,
-			newSkuOwnerDoc(hold.sku, ref, at, hold.createsTarget),
-		);
+	async #heartbeatClaim(hold: SkuHold, ledger?: SkuClaimLedger): Promise<SkuHold | null> {
+		const at = validateCommerceClock(this.#clock.now()).toISOString();
+		const expected = hold.revision;
+		const written = await this.#skuOwners.compareAndSet(hold.sku, expected, {
+			...hold.doc,
+			claimedAt: at,
+		});
 		if (written.applied) {
-			hold.revision = written.revision;
-			return true;
+			const renewed = { ...hold, revision: written.revision };
+			if (ledger?.claim?.sku === hold.sku && ledger.claim.revision === expected) {
+				ledger.claim = renewed;
+			}
+			return renewed;
 		}
 		const current = await this.#skuOwners.get(hold.sku);
-		// Still ours, at a revision we had not seen: a peer of this same owner got there
-		// first. Nothing is lost — the step re-reads and re-decides.
-		if (current !== null && current.live && isOwnedBy(current, ref)) return false;
-		// Gone. Neither the claim nor anything under it is ours to give back now, so the
-		// undo must not touch them: releasing a claim we no longer hold is a no-op, but
-		// withdrawing an inventory document the newcomer has adopted would not be.
-		ledger.claimed = null;
-		ledger.createdTarget = null;
+		// A peer of the same owner moved the claim. Re-read both documents.
+		if (
+			current !== null &&
+			current.live &&
+			current.ownerId === hold.doc.ownerId &&
+			current.ownerKind === hold.doc.ownerKind &&
+			current.variantKey === hold.doc.variantKey
+		) {
+			return null;
+		}
 		throw new SkuConflictError(hold.sku);
 	}
 
@@ -1870,8 +1738,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * A `SkuHeldStockError` here is not a refusal — the rename is already committed —
 	 * but a hold that arrived between the decision and the move. The recorded intent is
 	 * LEFT IN PLACE and the sweeper (or the next write on this product) completes the
-	 * move once the hold resolves. Stock is conserved throughout: the units are still on
-	 * the source, and the source still names where they are going.
+	 * move once the hold resolves. A full target also leaves the carry recorded.
+	 * In both cases, the source accounts for the units until the target credits them.
 	 *
 	 * **And the SOURCE's claim is kept, which is the half that is easy to get wrong.**
 	 * Releasing it while the carry is owed would leave a sku that still HOLDS units
@@ -1884,20 +1752,55 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async #settleWrite(
 		prepared: SkuPreparation,
 		ref: SkuOwnerRef,
-		clearStamp: (token: string) => Promise<void>,
+		clearStamp: (token: string) => Promise<boolean>,
 	): Promise<void> {
-		if (prepared.carry !== null) {
-			const carry = prepared.carry;
-			try {
-				await this.#transfer.move(carry.fromSku, carry.toSku, carry.token, carry.commandKey);
-				await clearStamp(carry.token);
-			} catch (err) {
-				if (!(err instanceof SkuHeldStockError)) throw err;
-				// Owed, not done: the source keeps its units AND its claim.
-				return;
-			}
+		if (prepared.carry === null) return;
+		try {
+			await this.#finishCarry(prepared.carry, ref, clearStamp);
+		} catch (err) {
+			// Owed, not done: the source keeps its units AND its claim.
+			if (!(err instanceof SkuHeldStockError)) throw err;
 		}
-		if (prepared.releaseSku !== null) await this.#releaseSku(prepared.releaseSku, ref);
+	}
+
+	/**
+	 * Move one recorded carry's stock, drop its record, then give back the source's
+	 * claim. Returns false, with the record and the claim kept, when the target has no
+	 * room.
+	 *
+	 * The three are separate writes, and once the record is gone the same product may
+	 * be renamed BACK onto the source. A caller that stalled here must not disturb that:
+	 *
+	 * - The units move only while the record is still there; see
+	 *   {@link SkuStockTransfer.move}.
+	 * - The claim is released only by the call that removed the record, and only at the
+	 *   revision it had BEFORE that. A rename back starts from a document without the
+	 *   record and renews the claim before it commits, so the revision no longer matches.
+	 *   A release that re-read the claim would see "live and ours" and free the claim the
+	 *   product now stands on, and another product could take the sku and its stock.
+	 *
+	 * A release skipped this way costs at most one lease ({@link CLAIM_ABANDON_AFTER_MS})
+	 * before another product can take the sku.
+	 */
+	async #finishCarry(
+		carry: PendingRenameDoc,
+		ref: SkuOwnerRef,
+		clearStamp: (token: string) => Promise<boolean>,
+	): Promise<boolean> {
+		const moved = await this.#transfer.move(carry, () => this.#recordsCarry(ref, carry.token));
+		if (!moved) return false;
+		const source = await this.#readOwnClaim(carry.fromSku, ref);
+		if ((await clearStamp(carry.token)) && source !== null) await this.#releaseClaimAt(source);
+		return true;
+	}
+
+	/** Does `ref` still record this carry? */
+	async #recordsCarry(ref: SkuOwnerRef, token: string): Promise<boolean> {
+		const stored = await this.#products.get(ref.productId);
+		if (stored === null) return false;
+		const doc = normalizeProductDoc(stored);
+		const unit = ref.kind === "product" ? doc : doc.variants[ref.variantKey];
+		return unit?.pendingRenames?.[token] !== undefined;
 	}
 
 	/**
@@ -1905,25 +1808,22 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * skus — the "any replayer completes it" half of the intent-claim, reached on the
 	 * ordinary write path rather than only by a sweeper.
 	 *
-	 * Best-effort and never fatal: a carry that still cannot move (a live hold on its
-	 * source) keeps its record and is tried again by the next write or the sweep. The
-	 * records are a MAP keyed by token, so settling one never disturbs another and a
-	 * new write never destroys an outstanding one.
+	 * A carry blocked by a live source hold or a full target keeps its record.
+	 * The same command, a later write or the sweep can retry it.
 	 */
 	async #settleRecorded(
 		records: Record<string, PendingRenameDoc> | undefined,
 		ref: SkuOwnerRef,
-		clearStamp: (token: string) => Promise<void>,
-	): Promise<SkuHeldStockError | undefined> {
-		let blocked: SkuHeldStockError | undefined;
+		clearStamp: (token: string) => Promise<boolean>,
+		replayKey?: IdempotencyKey,
+	): Promise<SkuHeldStockError | SkuStockConflictError | undefined> {
+		let blocked: SkuHeldStockError | SkuStockConflictError | undefined;
 		for (const carry of Object.values(records ?? {})) {
+			if (replayKey !== undefined && carry.commandKey !== replayKey) continue;
 			try {
-				await this.#transfer.move(carry.fromSku, carry.toSku, carry.token, carry.commandKey);
-				await clearStamp(carry.token);
-				// The source is empty at last, so the sku it was holding onto is free. This
-				// is the ONLY place a blocked rename's source claim is given back, which is
-				// what keeps another owner from adopting units the carry had not yet moved.
-				await this.#releaseSku(carry.fromSku, ref);
+				if (!(await this.#finishCarry(carry, ref, clearStamp))) {
+					blocked ??= new SkuStockConflictError(carry.fromSku, carry.toSku);
+				}
 			} catch (err) {
 				if (!(err instanceof SkuHeldStockError)) throw err;
 				blocked ??= err;
@@ -1941,12 +1841,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * under a name no longer in use.
 	 *
 	 * The refusal reports the error that blocked the outstanding carry, which is the
-	 * true reason and the one that clears by itself: the product's units are mid-move
-	 * and cannot move again until the hold on the source resolves. Writes that do NOT
-	 * touch the sku are unaffected — a title sync must never be refused by this.
+	 * true reason: the hold on the source must resolve, or the target must gain
+	 * enough capacity. Writes that leave the SKU alone can still proceed.
 	 */
 	static #refuseWhileOwed(
-		blocked: SkuHeldStockError | undefined,
+		blocked: SkuHeldStockError | SkuStockConflictError | undefined,
 		currentSku: Sku | null,
 		nextSku: Sku | undefined,
 	): void {
@@ -1956,45 +1855,73 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	}
 
 	/**
-	 * Give back what a call took but never committed.
-	 *
-	 * Only ever undoes writes THIS call made: a `sku_owners` claim it created (back to
-	 * released, so the next claimant takes it over) and a target inventory document it
-	 * created that has never held a unit. Anything a peer has since touched is left
-	 * alone by the guards inside each step.
+	 * Roll back only this call's unused claim. A thrown product CAS can have
+	 * committed, and a peer can have committed (or be about to) on the same claim.
+	 * Read the catalog, then pin the claim revision before touching inventory.
 	 */
 	async #undoClaims(ledger: SkuClaimLedger, ref: SkuOwnerRef): Promise<void> {
-		const { claimed, createdTarget } = ledger;
-		ledger.claimed = null;
-		ledger.createdTarget = null;
-		if (createdTarget !== null) await this.#transfer.withdrawPristineClaim(createdTarget);
-		if (claimed !== null) await this.#releaseSku(claimed, ref);
+		if (ledger.claim === null) return;
+		try {
+			const claim = await this.#readOwnClaim(ledger.claim.sku, ref);
+			if (claim?.revision !== ledger.claim.revision) return;
+			const stored = await this.#products.get(ref.productId);
+			if (stored !== null) {
+				const doc = normalizeProductDoc(stored);
+				if (this.#namesClaimedSku(doc, claim.doc) || owesCarry(doc, claim.doc)) {
+					return;
+				}
+			}
+			await this.#retireClaim(claim, true);
+		} catch {
+			// Keep the original result. An unreadable or partly withdrawn claim
+			// stays recoverable through the lease.
+		}
 	}
 
-	/** Drop one recorded carry from a product document, once its units have landed. */
-	async #clearProductStamp(productId: ProductId, token: string): Promise<void> {
-		await this.#cas<void>("clearRenameRecord", async () => {
+	/** Block new heartbeats and acquisitions until the inventory cleanup finishes. */
+	async #retireClaim(claim: SkuHold, withdraw: boolean): Promise<void> {
+		if (withdraw && claim.doc.createsTarget === true) {
+			const locking: SkuOwnerDoc = {
+				...claim.doc,
+				withdrawing: true,
+				claimedAt: validateCommerceClock(this.#clock.now()).toISOString(),
+			};
+			const locked = await this.#skuOwners.compareAndSet(claim.sku, claim.revision, locking);
+			if (!locked.applied) return;
+			await this.#transfer.withdrawPristineClaim(claim.sku, claim.doc.allocationId);
+			await this.#releaseClaimAt({ ...claim, revision: locked.revision, doc: locking });
+		} else {
+			await this.#releaseClaimAt(claim);
+		}
+	}
+
+	/**
+	 * Drop one recorded carry from a product document, once its units have landed.
+	 * Returns whether THIS call removed it.
+	 */
+	#clearProductStamp(productId: ProductId, token: string): Promise<boolean> {
+		return this.#cas<boolean>("clearRenameRecord", async () => {
 			const current = await this.#products.getVersioned(productId);
-			if (current === null) return casDone(undefined);
+			if (current === null) return casDone(false);
 			const doc = normalizeProductDoc(current.value);
-			if (doc.pendingRenames?.[token] === undefined) return casDone(undefined);
+			if (doc.pendingRenames?.[token] === undefined) return casDone(false);
 			const { [token]: _done, ...rest } = doc.pendingRenames;
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
 				pendingRenames: Object.keys(rest).length === 0 ? undefined : rest,
 			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(true) : CAS_RETRY;
 		});
 	}
 
 	/** The same, for a carry recorded on one embedded variant. */
-	async #clearVariantStamp(productId: ProductId, variantKey: string, token: string): Promise<void> {
-		await this.#cas<void>("clearRenameRecord", async () => {
+	#clearVariantStamp(productId: ProductId, variantKey: string, token: string): Promise<boolean> {
+		return this.#cas<boolean>("clearRenameRecord", async () => {
 			const current = await this.#products.getVersioned(productId);
-			if (current === null) return casDone(undefined);
+			if (current === null) return casDone(false);
 			const doc = normalizeProductDoc(current.value);
 			const variant = doc.variants[variantKey];
-			if (variant?.pendingRenames?.[token] === undefined) return casDone(undefined);
+			if (variant?.pendingRenames?.[token] === undefined) return casDone(false);
 			const { [token]: _done, ...rest } = variant.pendingRenames;
 			const written = await this.#products.compareAndSet(productId, current.revision, {
 				...doc,
@@ -2006,7 +1933,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 					},
 				},
 			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(true) : CAS_RETRY;
 		});
 	}
 
@@ -2019,157 +1946,75 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		return { ...records, [carry.token]: carry };
 	}
 
-	/**
-	 * Claim `sku` for `ref`, or refuse.
-	 *
-	 * Outcomes, and the distinctions are all load-bearing:
-	 *  - no document ⇒ create-if-absent, which is a DB-level
-	 *    `INSERT … ON CONFLICT DO NOTHING` and therefore race-safe;
-	 *  - a RELEASED document (`live: false`) ⇒ taken over by compare-and-set on its
-	 *    revision, which is how a sku freed by a soft delete or an orphaning is reused;
-	 *  - a LIVE document already held by `ref` ⇒ nothing to do, and the caller is told
-	 *    it was already ours;
-	 *  - a LIVE document held by somebody else ⇒ see {@link ClaimStatus}: `held` and
-	 *    `owed` refuse, `in-flight` refuses, and `abandoned` is taken over.
-	 *
-	 * **Why a live claim's backing is examined at all.** The claim is written one round
-	 * trip before the document that will hold the sku, so for that round trip a live
-	 * claim can exist that no committed row backs. Answering `SkuConflictError` there
-	 * would state something false — "another live product holds this sku" — about a peer
-	 * holding nothing. So an unbacked live claim falls through to the stock question:
-	 * with an inventory document present and a source sku to name, the honest refusal is
-	 * `SkuStockConflictError`, which is what the operator can act on and what the SQL
-	 * adapter answered, its partial unique index having had nothing to say about a sku no
-	 * live row held.
-	 *
-	 * **And why an abandoned one is taken over.** That same round trip is durable if the
-	 * process dies inside it. See {@link CLAIM_ABANDON_AFTER_MS} for the lease, and
-	 * {@link SkuOwnerDoc.createsTarget} for the inventory residue a takeover also clears.
-	 *
-	 * `fromSku` is the sku the write is moving away from, needed to name both ends of a
-	 * stock refusal; `null` for a first assignment, which has no stock question.
-	 */
+	/** Claim a free SKU, or re-use the same owner's live claim. */
 	#claimSku(sku: string, ref: SkuOwnerRef, fromSku: Sku | null): Promise<SkuClaim> {
 		return this.#cas<SkuClaim>("claimSku", async () => {
 			const current = await this.#skuOwners.getVersioned(sku);
-			// Read BEFORE the claim is written, so the answer can travel IN it: a takeover
-			// has to know whether the claim it is replacing created an inventory document,
-			// and a claim cannot record that about itself after the fact without a second
-			// write on every rename.
-			const occupied = await this.#occupiedNow(sku, fromSku);
-			const at = this.#clock.now().toISOString();
-			// ONE derivation, used both for the document written and for the answer
-			// returned, so the persisted flag and the caller's copy cannot disagree. A
-			// claim creates the target only when this write is a rename AND the sku had no
-			// inventory document when the claim was won.
-			const creates = (occupiedNow: boolean): boolean =>
-				fromSku !== null && fromSku !== sku && !occupiedNow;
-
-			if (current === null) {
-				const createsTarget = creates(occupied);
-				const written = await this.#skuOwners.compareAndSet(
+			const renaming = fromSku !== null && fromSku !== sku;
+			const occupied = renaming && (await this.#inventory.get(sku)) !== null;
+			const allocation = () =>
+				newSkuOwnerDoc(
 					sku,
-					null,
-					newSkuOwnerDoc(sku, ref, at, createsTarget),
+					ref,
+					validateCommerceClock(this.#clock.now()).toISOString(),
+					renaming && !occupied,
+					renaming && !occupied ? uuidIdGen.newId() : undefined,
 				);
-				if (!written.applied) return CAS_RETRY;
-				return casDone<SkuClaim>({
-					alreadyOurs: false,
-					createdNow: true,
-					occupiedAtClaim: occupied,
-					createsTarget,
-					revision: written.revision,
-				});
-			}
-			if (current.value.live) {
-				if (isOwnedBy(current.value, ref)) {
-					return casDone<SkuClaim>({
-						alreadyOurs: true,
-						createdNow: false,
-						// Already ours means the occupancy question was settled when the claim
-						// was won, so there is nothing here for the carry to refuse on. The
-						// creation question is NOT settled the same way, and must come from
-						// the fresh read: a peer of this owner — or `seedOnHand` — may have
-						// created the document since, in which case this write creates
-						// nothing and a later takeover must not withdraw what it finds.
-						occupiedAtClaim: false,
-						createsTarget: creates(occupied),
-						revision: current.revision,
-					});
-				}
-				const status = await this.#claimStatus(current.value, sku);
-				if (status !== "abandoned") {
-					if (status === "held") throw new SkuConflictError(sku);
-					// `owed` and `in-flight` are both "somebody else's, right now". With units
-					// under the sku and a source to name, the stock refusal is the more
-					// specific true one.
-					if (fromSku !== null && (await this.#inventory.get(sku)) !== null) {
-						throw new SkuStockConflictError(fromSku, sku);
+			if (current?.value.live) {
+				const doc = current.value;
+				const hold = { sku, revision: current.revision, doc };
+				const ours = isOwnedBy(doc, ref);
+				if (ours && doc.withdrawing !== true) {
+					if (renaming && !occupied && doc.createsTarget !== true) {
+						const revised = allocation();
+						const written = await this.#skuOwners.compareAndSet(sku, hold.revision, revised);
+						return written.applied
+							? casDone({ sku, revision: written.revision, doc: revised, createdNow: false })
+							: CAS_RETRY;
 					}
-					throw new SkuConflictError(sku);
+					return casDone({ ...hold, createdNow: false });
 				}
-				// An abandoned claim's inventory residue goes with it, or the sku stays
-				// wedged behind a document that only a dead writer ever wanted.
-				if (current.value.createsTarget === true) {
-					await this.#transfer.withdrawPristineClaim(sku);
+				const stored = await this.#products.get(doc.ownerId);
+				const product = stored === null ? null : normalizeProductDoc(stored);
+				const status = this.#claimStatus(doc, product);
+				if (status === "abandoned") {
+					await this.#retireClaim(hold, product === null || !this.#namesClaimedSku(product, doc));
+					return CAS_RETRY;
 				}
+				if (ours) return CAS_RETRY;
+				if (status !== "held" && occupied && fromSku !== null) {
+					throw new SkuStockConflictError(fromSku, sku);
+				}
+				throw new SkuConflictError(sku);
 			}
-			// Re-read: a takeover that just withdrew a residue must not remember the
-			// document it removed, as an occupancy or as something it did not create.
-			const afterOccupied = await this.#occupiedNow(sku, fromSku);
-			const createsTarget = creates(afterOccupied);
-			const written = await this.#skuOwners.compareAndSet(
-				sku,
-				current.revision,
-				newSkuOwnerDoc(sku, ref, at, createsTarget),
-			);
-			if (!written.applied) return CAS_RETRY;
-			return casDone<SkuClaim>({
-				alreadyOurs: false,
-				createdNow: true,
-				occupiedAtClaim: afterOccupied,
-				createsTarget,
-				revision: written.revision,
-			});
+
+			const doc = allocation();
+			const written = await this.#skuOwners.compareAndSet(sku, current?.revision ?? null, doc);
+			return written.applied
+				? casDone({ sku, revision: written.revision, doc, createdNow: true })
+				: CAS_RETRY;
 		});
 	}
 
-	/**
-	 * Does the sku have an inventory document RIGHT NOW — read the instant this owner
-	 * wins its claim, which is what makes a later lost claim decidable.
-	 *
-	 * `false` without reading when there is no source sku: a first assignment moves no
-	 * stock, so there is no occupancy question and the document it finds is the one it
-	 * ADOPTS (THE FIRST-SKU ASYMMETRY).
-	 */
-	async #occupiedNow(sku: string, fromSku: Sku | null): Promise<boolean> {
-		if (fromSku === null || fromSku === sku) return false;
-		return (await this.#inventory.get(sku)) !== null;
-	}
-
-	/** What a live claim held by another owner means; see {@link ClaimStatus}. */
-	async #claimStatus(claim: SkuOwnerDoc, sku: string): Promise<ClaimStatus> {
-		const stored = await this.#products.get(claim.ownerId);
-		if (stored !== null) {
-			const doc = normalizeProductDoc(stored);
-			if (this.#claimIsBacked(doc, claim, sku)) return "held";
-			if (owesCarryFrom(doc, claim, sku)) return "owed";
+	/** Classify the catalog backing before consulting the lease. */
+	#claimStatus(claim: SkuOwnerDoc, doc: ProductCommerceDoc | null): ClaimStatus {
+		if (doc !== null) {
+			if (this.#claimIsBacked(doc, claim)) return "held";
+			if (owesCarry(doc, claim)) return "owed";
 		}
 		const age = this.#clock.now().getTime() - new Date(claim.claimedAt).getTime();
 		return age >= this.#claimAbandonAfterMs ? "abandoned" : "in-flight";
 	}
 
-	/**
-	 * Does the document this claim names actually hold this sku, committed?
-	 *
-	 * A claim whose owner holds the sku on a live product row (or a non-orphaned
-	 * variant) is BACKED, and refusing it is a statement of fact.
-	 */
-	#claimIsBacked(doc: ProductCommerceDoc, claim: SkuOwnerDoc, sku: string): boolean {
-		if (claim.ownerKind === "product") return doc.lifecycle === "live" && doc.sku === sku;
-		if (claim.variantKey === null) return false;
-		const variant = doc.variants[claim.variantKey];
-		return variant !== undefined && variant.orphanedAt === null && variant.sku === sku;
+	#claimIsBacked(doc: ProductCommerceDoc, claim: SkuOwnerDoc): boolean {
+		if (!this.#namesClaimedSku(doc, claim)) return false;
+		if (claim.ownerKind === "product") return doc.lifecycle === "live";
+		return claim.variantKey !== null && doc.variants[claim.variantKey]?.orphanedAt === null;
+	}
+
+	#namesClaimedSku(doc: ProductCommerceDoc, claim: SkuOwnerDoc): boolean {
+		if (claim.ownerKind === "product") return doc.sku === claim.sku;
+		return claim.variantKey !== null && doc.variants[claim.variantKey]?.sku === claim.sku;
 	}
 
 	/**
@@ -2187,46 +2032,38 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		try {
 			// `null` as the source: a resurrect moves no stock, so there is no stock
 			// question and a refusal here can only be the sku conflict it reports.
-			const claim = await this.#claimSku(sku, ref, null);
-			return { sku, revision: claim.revision, createsTarget: claim.createsTarget };
+			return await this.#claimSku(sku, ref, null);
 		} catch (err) {
 			if (err instanceof SkuConflictError) return null;
 			throw err;
 		}
 	}
 
-	/**
-	 * Release `ref`'s claim on `sku` — a soft delete, an orphaning, a rename away,
-	 * or the rollback of a refused rename.
-	 *
-	 * The document is RETAINED with `live: false` rather than deleted, so the next
-	 * claimant takes it over in one guarded write instead of a delete-then-insert
-	 * with a window in the middle. A claim that is not ours (somebody already took
-	 * it over) is left alone.
-	 */
-	async #releaseSku(sku: string, ref: SkuOwnerRef): Promise<void> {
-		await this.#cas<void>("releaseSku", async () => {
-			const current = await this.#skuOwners.getVersioned(sku);
-			if (current === null) return casDone(undefined);
-			if (!current.value.live || !isOwnedBy(current.value, ref)) return casDone(undefined);
-			const written = await this.#skuOwners.compareAndSet(sku, current.revision, {
-				...current.value,
-				live: false,
-			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
-		});
-	}
-
 	/** `ref`'s live claim on `sku` as it stands now, or `null` when it holds none. */
-	async #readOwnClaim(sku: string, ref: SkuOwnerRef): Promise<OwnClaim | null> {
+	async #readOwnClaim(sku: string, ref: SkuOwnerRef): Promise<SkuHold | null> {
 		const current = await this.#skuOwners.getVersioned(sku);
 		if (current === null || !current.value.live || !isOwnedBy(current.value, ref)) return null;
 		return { sku, revision: current.revision, doc: current.value };
 	}
 
+	/** The claim a tombstone of `ref` gives back, or `null` when it must keep it. */
+	async #releasableClaim(
+		doc: ProductCommerceDoc,
+		sku: Sku | null,
+		ref: SkuOwnerRef,
+	): Promise<SkuHold | null> {
+		const claim = sku === null ? null : await this.#readOwnClaim(sku, ref);
+		return claim === null || owesCarry(doc, claim.doc) ? null : claim;
+	}
+
 	/**
 	 * Release a claim read BEFORE a tombstone (a soft delete, an orphaning) at exactly
 	 * that revision, once the tombstone has committed — and do nothing on a mismatch.
+	 * A finished rename gives its source back the same way; see `#finishCarry`.
+	 *
+	 * The document is RETAINED with `live: false` rather than deleted, so the next
+	 * claimant takes it over in one guarded write instead of a delete-then-insert
+	 * with a window in the middle.
 	 *
 	 * The tombstone and the release are two writes, and a restore (or a variant
 	 * resurrect) can run between them: it finds the claim still live and ours,
@@ -2240,7 +2077,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * lease ({@link CLAIM_ABANDON_AFTER_MS}) lets the next claimant take it over: the
 	 * cost of skipping is at most one lease of refusals, never a sku held for good.
 	 */
-	async #releaseClaimAt(claim: OwnClaim): Promise<void> {
+	async #releaseClaimAt(claim: SkuHold): Promise<void> {
 		await this.#skuOwners.compareAndSet(claim.sku, claim.revision, { ...claim.doc, live: false });
 	}
 
@@ -2278,7 +2115,7 @@ function lowStockKey(filter: ProductListFilter): string {
 async function pageOf(
 	rows: readonly ProductCommerceDoc[],
 	limit: number,
-	stock: (sku: string) => Promise<number | null>,
+	readStock: (skus: string[]) => Promise<ReadonlyMap<string, number>>,
 ): Promise<ProductListResult> {
 	const merged = rows.toSorted(byNewestFirst).slice(0, limit + 1);
 	const returned = merged.length > limit ? merged.slice(0, limit) : merged;
@@ -2287,10 +2124,9 @@ async function pageOf(
 		merged.length > limit && last !== undefined
 			? { createdAt: last.createdAt, productId: last.productId }
 			: null;
-	const products = await Promise.all(
-		returned.map(async (doc) =>
-			toProductSummary(doc, doc.sku === null ? null : await stock(doc.sku)),
-		),
+	const stock = await readStock(skusOf(returned));
+	const products = returned.map((doc) =>
+		toProductSummary(doc, doc.sku === null ? null : (stock.get(doc.sku) ?? null)),
 	);
 	return { products, nextCursor };
 }
@@ -2349,40 +2185,17 @@ function byNewestFirst(a: ProductCommerceDoc, b: ProductCommerceDoc): number {
 		: codeUnitDesc(a.createdAt, b.createdAt);
 }
 
-/** The `search` half of {@link matchesInMemory}; an absent `search` accepts every row. */
+function skusOf(rows: readonly { sku: string | null }[]): string[] {
+	return rows.flatMap(({ sku }) => (sku === null ? [] : [sku]));
+}
+
+/** Match exact SKU or title substring, both case-insensitive. */
 function matchesSearch(doc: ProductCommerceDoc, filter: ProductListFilter): boolean {
 	if (filter.search === undefined) return true;
 	const needle = filter.search.toLowerCase();
 	const bySku = doc.sku !== null && doc.sku.toLowerCase() === needle;
 	const byTitle = doc.title !== null && doc.title.toLowerCase().includes(needle);
 	return bySku || byTitle;
-}
-
-/**
- * The two axes the filter algebra cannot express, applied to a document the
- * indexed axes already accepted.
- *
- * `search` is an OR: an EXACT case-insensitive sku match, or a case-insensitive
- * SUBSTRING of the title. A row whose sku or title is null simply cannot match
- * that half — never a throw — and the query string is compared as plain text, so
- * a `%` or `_` in it is a literal character rather than a wildcard.
- *
- * `lowStockThreshold` matches iff the sku resolves to a KNOWN inventory document
- * whose count is at or below the threshold, INCLUSIVE. Absent is not zero: a
- * product with no sku, or a sku with no document, is UNKNOWN stock and never
- * "low".
- */
-async function matchesInMemory(
-	doc: ProductCommerceDoc,
-	filter: ProductListFilter,
-	stock: (sku: string) => Promise<number | null>,
-): Promise<boolean> {
-	if (!matchesSearch(doc, filter)) return false;
-	if (filter.lowStockThreshold !== undefined) {
-		const onHand = doc.sku === null ? null : await stock(doc.sku);
-		if (onHand === null || onHand > filter.lowStockThreshold) return false;
-	}
-	return true;
 }
 
 /**

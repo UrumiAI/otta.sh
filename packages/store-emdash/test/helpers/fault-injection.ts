@@ -21,7 +21,7 @@
  *   "durably landed" half of the seam is asserted rather than assumed.
  *
  * Both wrappers are built from {@link delegatingCollection}, which is also the
- * honest way to write a one-method decorator: the other eight methods pass
+ * honest way to write a one-method decorator: the other methods pass
  * straight through, so a wrapper cannot accidentally become a fake by forgetting
  * one.
  *
@@ -115,7 +115,7 @@ export class InjectedCrashError extends Error {
 }
 
 /**
- * A collection that forwards all nine methods to `raw`, with the given methods
+ * A collection that forwards all methods to `raw`, with the given methods
  * replaced. Used by every wrapper below so that decorating one method can never
  * silently drop another.
  */
@@ -125,6 +125,7 @@ export function delegatingCollection<T>(
 ): StorageCollection<T> {
 	return {
 		get: (id) => raw.get(id),
+		...(raw.getMany && { getMany: raw.getMany.bind(raw) }),
 		put: (id, data) => raw.put(id, data),
 		delete: (id) => raw.delete(id),
 		query: (options) => raw.query(options),
@@ -135,6 +136,17 @@ export function delegatingCollection<T>(
 		compareAndDelete: (id, revision) => raw.compareAndDelete(id, revision),
 		...overrides,
 	};
+}
+
+/** The storage of a host that predates `getMany`: every other method passes through. */
+export function withoutGetMany(storage: StorageAccess): StorageAccess {
+	return Object.fromEntries(
+		Object.entries(storage).map(([name, raw]) => {
+			const wrapper = delegatingCollection(raw, {});
+			delete wrapper.getMany;
+			return [name, wrapper];
+		}),
+	);
 }
 
 /** Replace one collection of a `StorageAccess`, leaving the rest untouched. */
@@ -434,6 +446,39 @@ export function failCall<T>(
 	};
 }
 
+/** Run `before` ahead of every call on every collection. If it rejects, the call is not made. */
+function interceptStorage(
+	storage: StorageAccess,
+	before: (call: { method: StorageMethodName; id: string }) => Promise<void>,
+): StorageAccess {
+	const next = async <R>(
+		method: StorageMethodName,
+		id: string,
+		run: () => Promise<R>,
+	): Promise<R> => {
+		await before({ method, id });
+		return run();
+	};
+	return Object.fromEntries(
+		Object.entries(storage).map(([name, raw]) => [
+			name,
+			{
+				get: (id) => next("get", id, () => raw.get(id)),
+				put: (id, data) => next("put", id, () => raw.put(id, data)),
+				delete: (id) => next("delete", id, () => raw.delete(id)),
+				query: (options) => next("query", "", () => raw.query(options)),
+				count: (where) => next("count", "", () => raw.count(where)),
+				updateIf: (id, args) => next("updateIf", id, () => raw.updateIf(id, args)),
+				getVersioned: (id) => next("getVersioned", id, () => raw.getVersioned(id)),
+				compareAndSet: (id, revision, data) =>
+					next("compareAndSet", id, () => raw.compareAndSet(id, revision, data)),
+				compareAndDelete: (id, revision) =>
+					next("compareAndDelete", id, () => raw.compareAndDelete(id, revision)),
+			} satisfies StorageCollection,
+		]),
+	);
+}
+
 /** A whole `StorageAccess` that dies after a set number of calls, and its tally. */
 export interface StoppingStorage {
 	readonly storage: StorageAccess;
@@ -454,31 +499,49 @@ export function stoppingStorage(
 	limit = Number.POSITIVE_INFINITY,
 ): StoppingStorage {
 	let used = 0;
-	const next = <R>(method: StorageMethodName, id: string, run: () => Promise<R>): Promise<R> => {
-		if (used >= limit) return Promise.reject(new InjectedCrashError({ method, id }));
-		used++;
-		return run();
-	};
 	return {
-		storage: Object.fromEntries(
-			Object.entries(storage).map(([name, raw]) => [
-				name,
-				{
-					get: (id) => next("get", id, () => raw.get(id)),
-					put: (id, data) => next("put", id, () => raw.put(id, data)),
-					delete: (id) => next("delete", id, () => raw.delete(id)),
-					query: (options) => next("query", "", () => raw.query(options)),
-					count: (where) => next("count", "", () => raw.count(where)),
-					updateIf: (id, args) => next("updateIf", id, () => raw.updateIf(id, args)),
-					getVersioned: (id) => next("getVersioned", id, () => raw.getVersioned(id)),
-					compareAndSet: (id, revision, data) =>
-						next("compareAndSet", id, () => raw.compareAndSet(id, revision, data)),
-					compareAndDelete: (id, revision) =>
-						next("compareAndDelete", id, () => raw.compareAndDelete(id, revision)),
-				} satisfies StorageCollection,
-			]),
-		),
+		storage: interceptStorage(storage, async (call) => {
+			if (used >= limit) throw new InjectedCrashError(call);
+			used++;
+		}),
 		calls: () => used,
+	};
+}
+
+/** A whole `StorageAccess` that waits after a set number of calls. */
+export interface PausingStorage {
+	readonly storage: StorageAccess;
+	/** Resolves once the caller is waiting. Never does if it needs no more calls. */
+	readonly paused: Promise<void>;
+	/** Let it go on, for real and without waiting again. */
+	resume(): void;
+}
+
+/**
+ * Perform the first `after` storage calls, then hold the next one until `resume`.
+ *
+ * The counterpart of {@link stoppingStorage} for a caller that is slow, not dead: what
+ * it has read is out of date by the time it goes on. Walking `after` over a sequence
+ * tries every read it could be holding.
+ */
+export function pausingStorage(storage: StorageAccess, after: number): PausingStorage {
+	let used = 0;
+	let announce: (() => void) | undefined;
+	let release: (() => void) | undefined;
+	const paused = new Promise<void>((resolve) => {
+		announce = resolve;
+	});
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return {
+		storage: interceptStorage(storage, async () => {
+			if (used++ !== after) return;
+			announce?.();
+			await gate;
+		}),
+		paused,
+		resume: () => release?.(),
 	};
 }
 
@@ -548,6 +611,7 @@ export interface CountingCollection<T> {
  */
 export function countingCollection<T>(raw: StorageCollection<T>): CountingCollection<T> {
 	const calls = new Map<StorageMethodName, string[]>();
+	const getMany = raw.getMany?.bind(raw);
 	let inFlight = 0;
 	let peak = 0;
 	const record = (method: StorageMethodName, id: string): void => {
@@ -568,6 +632,7 @@ export function countingCollection<T>(raw: StorageCollection<T>): CountingCollec
 	return {
 		collection: delegatingCollection(raw, {
 			get: (id) => track("get", id, () => raw.get(id)),
+			...(getMany && { getMany: (ids: string[]) => track("getMany", "", () => getMany(ids)) }),
 			getVersioned: (id) => track("getVersioned", id, () => raw.getVersioned(id)),
 			query: (options) => track("query", "", () => raw.query(options)),
 			count: (where) => track("count", "", () => raw.count(where)),
