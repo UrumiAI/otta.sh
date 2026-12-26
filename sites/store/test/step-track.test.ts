@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { chromium } from "@playwright/test";
 import { experimental_AstroContainer as AstroContainer } from "astro/container";
 import { beforeAll, describe, expect, test } from "vitest";
 import StepTrack, { CHECKOUT_STEPS } from "../src/components/StepTrack.astro";
@@ -125,3 +126,83 @@ describe("StepTrack — a halted step is quiet, not crossed out", () => {
 		expect(source).not.toMatch(/line-through/);
 	});
 });
+
+test.skipIf(process.env.OTTA_TEST_STEP_TRACK_BROWSER !== "1")(
+	"checkout progress keeps all labels and dots in view at narrow widths and larger text",
+	async () => {
+		// Astro's test container renders the real markup and omits component CSS.
+		// Apply that CSS alongside the theme stylesheet for Chromium's layout pass.
+		const component = readFileSync(
+			new URL("../src/components/StepTrack.astro", import.meta.url),
+			"utf8",
+		);
+		const theme = readFileSync(
+			new URL("../src/themes/tempered/theme.css", import.meta.url),
+			"utf8",
+		);
+		const style = component.match(/<style>([\s\S]+)<\/style>/)?.[1];
+		expect(style).toBeDefined();
+		const markup = await Promise.all(CHECKOUT_STEPS.map((step) => track(step.id)));
+		const browser = await chromium.launch();
+		try {
+			const page = await browser.newPage();
+			await page.setContent(
+				`<!doctype html><style>${theme}\n${style}</style><main style="padding-inline: 16px">${markup.join("")}</main>`,
+			);
+
+			for (const fontSize of [16, 24, 32]) {
+				await page.evaluate((size) => {
+					document.documentElement.style.fontSize = `${size}px`;
+				}, fontSize);
+				await page.evaluate(() => document.fonts.ready.then(() => undefined));
+				for (const width of [195, 319, 320, 390, 415, 416, 417, 768]) {
+					await page.setViewportSize({ width, height: 900 });
+					const layouts = await page
+						.getByRole("list", { name: "Checkout progress" })
+						.evaluateAll((tracks) =>
+							tracks.map((element) => {
+								const bounds = element.getBoundingClientRect().toJSON();
+								const boxes = Array.from(element.querySelectorAll(".label, .dot"), (part) => {
+									const range = document.createRange();
+									range.selectNodeContents(part);
+									return (
+										part.classList.contains("label")
+											? range.getBoundingClientRect()
+											: part.getBoundingClientRect()
+									).toJSON();
+								});
+								return { bounds, boxes };
+							}),
+						);
+					expect(layouts, `${width}px viewport, ${fontSize}px root text`).toHaveLength(4);
+					for (const { bounds, boxes } of layouts) {
+						const context = `${width}px viewport, ${fontSize}px root text`;
+						expect(boxes, context).toHaveLength(8);
+						expect(bounds.left, context).toBeGreaterThanOrEqual(0);
+						expect(bounds.right, context).toBeLessThanOrEqual(width);
+						for (const [index, box] of boxes.entries()) {
+							expect(box.width, context).toBeGreaterThan(0);
+							expect(box.height, context).toBeGreaterThan(0);
+							expect(box.left, context).toBeGreaterThanOrEqual(bounds.left);
+							expect(box.right, context).toBeLessThanOrEqual(bounds.right + 0.5);
+							expect(box.top, context).toBeGreaterThanOrEqual(bounds.top);
+							expect(box.bottom, context).toBeLessThanOrEqual(bounds.bottom + 0.5);
+							for (const other of boxes.slice(index + 1)) {
+								expect(
+									box.right <= other.left ||
+										other.right <= box.left ||
+										box.bottom <= other.top ||
+										other.bottom <= box.top,
+									context,
+								).toBe(true);
+							}
+						}
+					}
+				}
+			}
+		} finally {
+			await browser.close();
+		}
+	},
+	30_000,
+);

@@ -128,12 +128,7 @@ export interface InProcessCommerceStores {
 export const MISSING_STORAGE_MESSAGE =
 	"in-process commerce needs the plugin's document store; declare the commerce collections so the host injects it";
 
-/** Construct every commerce store over `ctx.storage`, sharing one clock and one
- *  id source. Throws {@link MISSING_STORAGE_MESSAGE} when the context has none. */
-export function createInProcessCommerceStores(
-	ctx: PluginContext,
-	options: InProcessCommerceStoresOptions = {},
-): InProcessCommerceStores {
+function requireStorage(ctx: PluginContext): AdapterStorageAccess {
 	/**
 	 * THE ONE PLACE THE TWO SHAPES MEET, and the reason the plugin's context can
 	 * describe the document store without naming the host's types. `ctx.storage` is
@@ -155,7 +150,29 @@ export function createInProcessCommerceStores(
 	// the mirror, so neither shape can quietly gain or lose a method.
 	const mirrored: PluginStorageAccess = storage;
 	void mirrored;
+	return storage;
+}
 
+function catalogStores(storage: AdapterStorageAccess, clock: Clock) {
+	return {
+		productCommerce: new EmdashProductCommerceStore({ storage, clock }),
+		shippingRules: new EmdashShippingRulesStore({ storage, clock }),
+		taxRules: new EmdashTaxRulesStore({ storage, clock }),
+		settingsStore: new EmdashSettingsStore({ storage, clock }),
+	};
+}
+
+export function createCatalogCommerceStores(ctx: PluginContext) {
+	return catalogStores(requireStorage(ctx), systemClock);
+}
+
+/** Construct every commerce store over `ctx.storage`, sharing one clock and one
+ * id source. Throws {@link MISSING_STORAGE_MESSAGE} when the context has none. */
+export function createInProcessCommerceStores(
+	ctx: PluginContext,
+	options: InProcessCommerceStoresOptions = {},
+): InProcessCommerceStores {
+	const storage = requireStorage(ctx);
 	const clock = options.clock ?? systemClock;
 	const idGen = options.idGen ?? uuidIdGen;
 
@@ -169,6 +186,7 @@ export function createInProcessCommerceStores(
 	return {
 		clock,
 		idGen,
+		...catalogStores(storage, clock),
 		inventory,
 		cartStore: new EmdashCartStore({ storage, inventory, idGen, clock }),
 		// The rollup writer travels with the order store, so every transition and
@@ -181,10 +199,7 @@ export function createInProcessCommerceStores(
 			reporting: reportingStore,
 		}),
 		orderNotesStore: new EmdashOrderNotesStore({ storage, idGen, clock }),
-		productCommerce: new EmdashProductCommerceStore({ storage, clock }),
 		couponStore: new EmdashCouponStore({ storage, idGen, clock }),
-		shippingRules: new EmdashShippingRulesStore({ storage, clock }),
-		taxRules: new EmdashTaxRulesStore({ storage, clock }),
 		entitlementStore: new EmdashEntitlementStore({ storage, idGen, clock }),
 		paymentEventStore: new EmdashPaymentEventStore({ storage }),
 		customerStore,
@@ -213,6 +228,5 @@ export function createInProcessCommerceStores(
 			maxAttempts: RESUME_EMAIL_ORDER_MAX_ATTEMPTS,
 		}),
 		reportingStore,
-		settingsStore: new EmdashSettingsStore({ storage, clock }),
 	};
 }

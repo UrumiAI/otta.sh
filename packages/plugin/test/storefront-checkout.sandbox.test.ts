@@ -93,8 +93,8 @@ const PUBLISHED_AT = "2026-01-01T00:00:00.000Z";
 let sandboxHandle: SandboxHandle;
 let storage: StorageAccess;
 let orderStore: EmdashOrderStore;
-let productQueries: unknown[];
-let productGets: string[];
+/** Product reads in call order, with the point key, batch keys, or query argument. */
+const productReads: [method: "get" | "getMany" | "query", argument: unknown][] = [];
 /** Every method name the plugin invoked on the `orders` collection — the store
  *  work a route that rejects its input must not have done. */
 let orderOps: string[];
@@ -382,12 +382,6 @@ function instrument(
 	}) as (typeof storage)[string];
 }
 
-/** The ids one `product_commerce.query` asked for. */
-function queriedIds(call: unknown): string[] {
-	const where = (call as { where?: { productId?: { in?: string[] } } }).where;
-	return where?.productId?.in ?? [];
-}
-
 interface SeedProduct {
 	readonly id: string;
 	readonly sku: string;
@@ -546,12 +540,11 @@ async function summary(input: Record<string, unknown>): Promise<Record<string, u
 
 beforeAll(async () => {
 	({ storage } = await storageBridge());
-	productQueries = [];
-	productGets = [];
 	orderOps = [];
 	instrument(PRODUCT_COMMERCE_COLLECTION, (method, args) => {
-		if (method === "query") productQueries.push(args[0]);
-		if (method === "get") productGets.push(String(args[0]));
+		if (method === "get" || method === "getMany" || method === "query") {
+			productReads.push([method, args[0]]);
+		}
 	});
 	instrument(ORDERS_COLLECTION, (method) => {
 		orderOps.push(method);
@@ -601,8 +594,7 @@ beforeEach(async () => {
 	}
 	// Arrangement runs through the instrumented collection too, so the counters
 	// are cleared immediately before each exercise rather than after each case.
-	productQueries.length = 0;
-	productGets.length = 0;
+	productReads.length = 0;
 	orderOps.length = 0;
 });
 
@@ -613,21 +605,20 @@ const isCancel = (req: StripeRecordedRequest) =>
 describe("storefront/checkout/summary (workerd sandbox)", () => {
 	test("a MULTI-line cart costs ONE batched commerce read per leg and ZERO per-line reads (the N+1 guard)", async () => {
 		const cartId = await seedThreeLineCart();
-		productQueries.length = 0;
-		productGets.length = 0;
+		productReads.length = 0;
 
 		const result = await summary({ cartId });
 
 		expect(result["ok"]).toBe(true);
 		// The route's two commerce legs — the display join and the quote's own
-		// price resolution — each read the whole cart in ONE query carrying every
+		// price resolution — each read the whole cart in ONE batch carrying every
 		// product id. That is what "one batch, never one call per line" means now
 		// that the batch is a store read rather than an HTTP POST.
-		expect(productQueries).toHaveLength(2);
-		for (const call of productQueries) {
-			expect(queriedIds(call).toSorted()).toEqual([...LINE_PRODUCT_IDS].toSorted());
+		expect(productReads).toHaveLength(2);
+		for (const [method, ids] of productReads) {
+			expect(method).toBe("getMany");
+			expect((ids as string[]).toSorted()).toEqual([...LINE_PRODUCT_IDS].toSorted());
 		}
-		expect(productGets).toHaveLength(0);
 	});
 
 	test("returns the QUOTE's totals as authoritative, with honest 'Not calculated' shipping/tax and per-line formatted money", async () => {
@@ -749,14 +740,13 @@ describe("storefront/checkout/summary (workerd sandbox)", () => {
 		const result = await summary({ cartId: `no-such-cart-${NS}` });
 		expect(result).toEqual({ ok: false, reason: "CART_NOT_FOUND" });
 		// The cart leg is first and it short-circuits: nothing downstream of it ran.
-		expect(productQueries).toHaveLength(0);
-		expect(productGets).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 	});
 
 	test("a blank cartId is rejected BEFORE any store work", async () => {
 		const result = await summary({});
 		expect(result).toEqual({ ok: false, error: "INVALID_INPUT" });
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 	});
 });
 
@@ -775,9 +765,9 @@ describe("storefront/checkout/summary — the buyer's selection (workerd sandbox
 	};
 	const totalsOf = (result: Record<string, unknown>) => result["totals"] as Totals;
 
-	test("a valid couponCode discounts the quote — and still costs exactly 2 product queries", async () => {
+	test("a valid couponCode discounts the quote — and still costs exactly 2 product reads", async () => {
 		const cartId = await seedThreeLineCart();
-		productQueries.length = 0;
+		productReads.length = 0;
 
 		const result = await summary({ cartId, couponCode: "CK-SAVE5" });
 
@@ -793,7 +783,7 @@ describe("storefront/checkout/summary — the buyer's selection (workerd sandbox
 		});
 		expect(result["selectionErrors"]).toEqual({});
 		expect(result["orderCreated"]).toBe(false);
-		expect(productQueries).toHaveLength(2);
+		expect(productReads).toHaveLength(2);
 	});
 
 	test("coupon codes are matched case-INSENSITIVELY — the typed code is trimmed and the merchant's spelling is what applies", async () => {
@@ -958,7 +948,7 @@ describe("storefront/checkout/summary — the buyer's selection (workerd sandbox
 	test("both selections bad ⇒ both reported, bare totals, and the retry is BOUNDED (1 display read + 3 quotes)", async () => {
 		const cartId = await seedThreeLineCart();
 		const bare = await summary({ cartId, destination: US });
-		productQueries.length = 0;
+		productReads.length = 0;
 
 		const result = await summary({
 			cartId,
@@ -973,7 +963,7 @@ describe("storefront/checkout/summary — the buyer's selection (workerd sandbox
 		});
 		expect(result["totals"]).toEqual(bare["totals"]);
 		// The zone has three methods, so nothing is preselected: no fourth quote.
-		expect(productQueries).toHaveLength(4);
+		expect(productReads).toHaveLength(4);
 	});
 
 	test('a client-supplied shippingZoneId is IGNORED — with no destination, a zone with a 10% rate still yields tax "Not calculated" and total = subtotal', async () => {
@@ -998,10 +988,10 @@ describe("storefront/checkout/summary — the buyer's selection (workerd sandbox
 		["a shippingMethodId with whitespace", { shippingMethodId: "a b" }],
 	])("%s is INVALID_INPUT before any store work", async (_label, extra) => {
 		const cartId = await seedThreeLineCart();
-		productQueries.length = 0;
+		productReads.length = 0;
 
 		expect(await summary({ cartId, ...extra })).toEqual({ ok: false, error: "INVALID_INPUT" });
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 	});
 });
 
@@ -1194,13 +1184,13 @@ describe("storefront/checkout/summary — the zone derived from the destination 
 
 	test("a region that is not even code-shaped (DE, Bavaria) is INVALID_INPUT before any store work", async () => {
 		const cartId = await p2Cart();
-		productQueries.length = 0;
+		productReads.length = 0;
 
 		expect(await summary({ cartId, destination: { country: "DE", region: "Bavaria" } })).toEqual({
 			ok: false,
 			error: "INVALID_INPUT",
 		});
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 	});
 
 	test("B3: a destination in DE with a US method → matched DE, DE's options, SHIPPING_METHOD_NOT_IN_ZONE, DE's 19% tax", async () => {
@@ -1286,10 +1276,14 @@ describe("storefront/checkout/summary — the zone derived from the destination 
 
 	test("a matched zone with NO priced option (FR): noOptions, not ready to place — and no preselect is even attempted", async () => {
 		const cartId = await p2Cart();
-		productQueries.length = 0;
+		productReads.length = 0;
 		const result = await summary({ cartId, destination: { country: "FR" } });
-		// 1 display join + 1 quote: a lone UNPRICED option is never tried.
-		expect(productQueries).toHaveLength(2);
+		// The display join makes one point read and the quote makes one batch read.
+		// The unpriced option does not trigger a preselect quote.
+		expect(productReads).toEqual([
+			["get", P2_PRODUCT.id],
+			["getMany", [P2_PRODUCT.id]],
+		]);
 
 		expect(result).toMatchObject({
 			ok: true,
@@ -1371,7 +1365,7 @@ describe("storefront/checkout/summary — the zone derived from the destination 
 
 	test("the WORST fallback path is bounded: method NOT_IN_ZONE → coupon refused → bare → preselect = 4 quotes, 5 product reads", async () => {
 		const cartId = await p2Cart();
-		productQueries.length = 0;
+		productReads.length = 0;
 
 		const result = await summary({
 			cartId,
@@ -1385,8 +1379,13 @@ describe("storefront/checkout/summary — the zone derived from the destination 
 			selection: { shippingMethodId: P2.CA_STD, couponCode: null },
 			selectionErrors: { coupon: { code: "CK-NO-SUCH-CODE", reason: "COUPON_NOT_FOUND" } },
 		});
-		// 1 display join + 4 quotes, each ONE batched read.
-		expect(productQueries).toHaveLength(5);
+		expect(productReads).toEqual([
+			["get", P2_PRODUCT.id], // display join
+			["getMany", [P2_PRODUCT.id]], // requested method and coupon
+			["getMany", [P2_PRODUCT.id]], // coupon only
+			["getMany", [P2_PRODUCT.id]], // bare quote
+			["getMany", [P2_PRODUCT.id]], // preselected method
+		]);
 	});
 });
 
@@ -1704,7 +1703,7 @@ describe("storefront/checkout/place (workerd sandbox)", () => {
 	])("%s is rejected BEFORE any store work", async (_label, input) => {
 		const result = resultOf(await sandboxHandle.invokeRoute("storefront/checkout/place", input));
 		expect(result).toEqual({ ok: false, error: "INVALID_INPUT" });
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 		// ...and no order was minted on the way to refusing, which is the half the
 		// old `stubServer.requests` count carried.
 		expect(orderOps).toEqual([]);
@@ -1739,7 +1738,7 @@ describe("storefront/checkout/place (workerd sandbox)", () => {
 			}),
 		);
 		expect(result).toEqual({ ok: false, reason: "INVALID_SHIPPING_ADDRESS" });
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 		expect(orderOps).toEqual([]);
 	});
 
@@ -2675,7 +2674,7 @@ describe("storefront/checkout/place success path (workerd sandbox, Stripe stubbe
 			await seedCoupon({ id: `${NS}-lock`, code: "CK-LOCK", amount: 500 });
 			const cartId = await seedThreeLineCart();
 			const placed = await placeCart(cartId, { couponCode: "CK-LOCK" });
-			productQueries.length = 0;
+			productReads.length = 0;
 
 			const locked = await summary({ cartId, couponCode: "CK-SAVE5", shippingMethodId: METHOD_ID });
 
@@ -2712,7 +2711,7 @@ describe("storefront/checkout/place success path (workerd sandbox, Stripe stubbe
 			]);
 			expect(lines.find((l) => l.sku === LINE_SKUS[1])!.lineTotal.formatted).toBe("$20.00");
 			// Nothing was priced from the live catalogue at all.
-			expect(productQueries).toHaveLength(0);
+			expect(productReads).toHaveLength(0);
 		});
 
 		test("a locked summary survives the product being unpublished AFTER the order — it renders the order, not PRODUCT_NOT_PRICED", async () => {
@@ -3486,7 +3485,7 @@ describe("storefront/order (workerd sandbox)", () => {
 		// method call on it is recorded (see `instrument`), and a guard that ran
 		// AFTER the read would show up here as a `get`.
 		expect(orderOps).toEqual([]);
-		expect(productQueries).toHaveLength(0);
+		expect(productReads).toHaveLength(0);
 	});
 });
 

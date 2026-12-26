@@ -21,7 +21,7 @@
  *   "durably landed" half of the seam is asserted rather than assumed.
  *
  * Both wrappers are built from {@link delegatingCollection}, which is also the
- * honest way to write a one-method decorator: the other eight methods pass
+ * honest way to write a one-method decorator: the other methods pass
  * straight through, so a wrapper cannot accidentally become a fake by forgetting
  * one.
  *
@@ -115,7 +115,7 @@ export class InjectedCrashError extends Error {
 }
 
 /**
- * A collection that forwards all nine methods to `raw`, with the given methods
+ * A collection that forwards all methods to `raw`, with the given methods
  * replaced. Used by every wrapper below so that decorating one method can never
  * silently drop another.
  */
@@ -125,6 +125,7 @@ export function delegatingCollection<T>(
 ): StorageCollection<T> {
 	return {
 		get: (id) => raw.get(id),
+		...(raw.getMany && { getMany: raw.getMany.bind(raw) }),
 		put: (id, data) => raw.put(id, data),
 		delete: (id) => raw.delete(id),
 		query: (options) => raw.query(options),
@@ -135,6 +136,17 @@ export function delegatingCollection<T>(
 		compareAndDelete: (id, revision) => raw.compareAndDelete(id, revision),
 		...overrides,
 	};
+}
+
+/** The storage of a host that predates `getMany`: every other method passes through. */
+export function withoutGetMany(storage: StorageAccess): StorageAccess {
+	return Object.fromEntries(
+		Object.entries(storage).map(([name, raw]) => {
+			const wrapper = delegatingCollection(raw, {});
+			delete wrapper.getMany;
+			return [name, wrapper];
+		}),
+	);
 }
 
 /** Replace one collection of a `StorageAccess`, leaving the rest untouched. */
@@ -548,6 +560,7 @@ export interface CountingCollection<T> {
  */
 export function countingCollection<T>(raw: StorageCollection<T>): CountingCollection<T> {
 	const calls = new Map<StorageMethodName, string[]>();
+	const getMany = raw.getMany?.bind(raw);
 	let inFlight = 0;
 	let peak = 0;
 	const record = (method: StorageMethodName, id: string): void => {
@@ -568,6 +581,7 @@ export function countingCollection<T>(raw: StorageCollection<T>): CountingCollec
 	return {
 		collection: delegatingCollection(raw, {
 			get: (id) => track("get", id, () => raw.get(id)),
+			...(getMany && { getMany: (ids: string[]) => track("getMany", "", () => getMany(ids)) }),
 			getVersioned: (id) => track("getVersioned", id, () => raw.getVersioned(id)),
 			query: (options) => track("query", "", () => raw.query(options)),
 			count: (where) => track("count", "", () => raw.count(where)),

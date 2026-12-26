@@ -197,11 +197,12 @@ export interface RefundLedgerFacts {
  * back (it may still void — review round 1). Never below zero.
  */
 export function unrefundedCapturedCents(facts: RefundLedgerFacts): number {
-	let captured = 0;
-	for (const p of facts.payments) if (p.status === "succeeded") captured += p.amount;
-	let returned = 0;
-	for (const r of facts.refunds) if (r.status === "recorded") returned += r.amount;
-	return Math.max(0, captured - returned);
+	// The individual rows can be safe while their sums are not. Subtract
+	// before converting back, so a small outstanding balance cannot vanish.
+	let balance = 0n;
+	for (const p of facts.payments) if (p.status === "succeeded") balance += BigInt(p.amount);
+	for (const r of facts.refunds) if (r.status === "recorded") balance -= BigInt(r.amount);
+	return balance > 0n ? Number(balance) : 0;
 }
 
 /**

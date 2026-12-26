@@ -148,6 +148,8 @@ import {
 	requireBoundedText,
 	requireCurrencyCode,
 	requireIdToken,
+	requireInstant,
+	utcInstant,
 } from "../commerce/commerce-input.js";
 import {
 	createInProcessCommerceStores,
@@ -187,15 +189,16 @@ import type {
 	RevokeDownloadAccessResult,
 	TransitionOrderResult,
 } from "./admin-orders-surface.js";
+import { isCursorSearch, listCursor } from "./list-cursor.js";
 
-/** The page-size bounds the list query schema enforced (`ordersListQuery`:
- *  `min(1).max(100)`, default 25). Mirrored, not imported — the service package
- *  goes away. */
-const MAX_LIMIT = 100;
+const orderCursor = listCursor<OrderListCursor, OrderListFilter>(
+	"id",
+	(createdAt, id) => ({ createdAt, id: toOrderId(id) }),
+	revalidateFilter,
+);
 
 /** One day, for the auto-cancel date (the sweep's own `cutoff` arithmetic). */
 const DAY_MS = 86_400_000;
-const DEFAULT_LIMIT = 25;
 
 /** The refund amount ceiling the request schema carried (`refundOrderBody`: a
  *  positive integer no greater than this). A sanity bound on the WIRE value —
@@ -317,38 +320,31 @@ export class InProcessAdminOrdersClient implements AdminOrdersSurface {
 		}
 	}
 
-	/**
-	 * The admin orders page, its exact total, and the cursor for the next one.
-	 *
-	 * THE FILTER TRAVELS BESIDE THE CURSOR, and the two are compared as
-	 * PREDICATES. A token whose filter or limit disagrees with the caller's is
-	 * REFUSED, exactly as the route refuses it — and the refusal is then handled
-	 * the way the HTTP client handles it: page one is re-issued with the caller's
-	 * own parameters, once, and comes back flagged `cursorRejected` so a console
-	 * can say out loud that it did not get the page it asked for.
-	 *
-	 * A malformed filter value REJECTS rather than resolving, because the other
-	 * transport's schema answers 400 and its client throws on a non-cursor 400.
-	 */
 	async listOrders(
 		filter: OrdersListFilter,
 		opts: { cursor?: string; limit?: number } = {},
 	): Promise<OrdersListResult> {
-		const asked = toDomainFilter(filter);
-		const askedLimit = requireLimit(opts.limit);
-		const token = opts.cursor !== undefined && opts.cursor.length > 0 ? opts.cursor : null;
-		if (token === null) return this.#page(asked, null, askedLimit);
-
-		const honoured = this.#resolveCursor(token, asked, opts.limit, askedLimit);
-		if (honoured !== null) return this.#page(honoured.filter, honoured.pos, honoured.limit);
-
-		// THE PRESCRIBED RECOVERY, at the tier the HTTP client performs it at: drop
-		// the token, re-issue page one with the same parameters, once, and say so.
-		// The request is still made even for a caller that will discard the rows —
-		// the flag needs a page behind it, and this tier cannot know which caller it
-		// has.
-		const retried = await this.#page(asked, null, askedLimit);
-		return { ...retried, cursorRejected: true };
+		const {
+			filter: active,
+			pos,
+			limit,
+			rejected,
+		} = orderCursor.resolve(toDomainFilter(filter), opts, canonicalFilter);
+		// A SKU count can exhaust the query budget (#601). Keep a successful
+		// page usable in that case, omitting the total so the caption stays honest.
+		const [result, total] = await Promise.all([
+			this.#stores.orderStore.listOrders(active, { cursor: pos, limit }),
+			this.#stores.orderStore.countOrders(active).catch((err: unknown) => {
+				console.error("[otta] orders count failed:", err);
+				return undefined;
+			}),
+		]);
+		return {
+			orders: result.orders.map(toOrderSummaryWire),
+			nextCursor: orderCursor.encode(result.nextCursor, active, limit),
+			...(total === undefined ? {} : { total }),
+			...(rejected ? { cursorRejected: true } : {}),
+		};
 	}
 
 	/** GET one order plus the outbound transitions an admin may make from its
@@ -1058,69 +1054,6 @@ export class InProcessAdminOrdersClient implements AdminOrdersSurface {
 				return { ok: false, status: 400, reason: "INVALID_INPUT" };
 		}
 	}
-
-	// -- internals -------------------------------------------------------------
-
-	/**
-	 * Decode a cursor token and decide whether it may be honoured.
-	 *
-	 * Returns the page to read, or `null` for a REFUSAL — which is every one of
-	 * the route's own fail-closed cases: an undecodable or tampered token, a
-	 * position that is not a position, a decoded filter that does not re-validate,
-	 * a filter the caller SPELLED OUT that disagrees with the token's, and a limit
-	 * the caller spelled out that disagrees with the token's clamped one.
-	 */
-	#resolveCursor(
-		token: string,
-		asked: OrderListFilter,
-		askedLimitRaw: number | undefined,
-		askedLimit: number,
-	): { filter: OrderListFilter; pos: OrderListCursor; limit: number } | null {
-		const decoded = decodeOrderCursor(token);
-		if (decoded === null) return null;
-		const pos = orderCursorPosOf(decoded.pos);
-		if (pos === null) return null;
-		const tokenFilter = revalidateFilter(decoded.filter);
-		if (tokenFilter === null) return null;
-		const limit = clampLimit(decoded.limit, askedLimit);
-		// PRESENCE, not value: a caller that named no axis claims nothing, so a
-		// cursor-alone request is never compared against the filter its token
-		// carries.
-		if (hasFilterAxes(asked) && canonicalFilter(asked) !== canonicalFilter(tokenFilter)) {
-			return null;
-		}
-		if (askedLimitRaw !== undefined && askedLimitRaw !== limit) return null;
-		return { filter: tokenFilter, pos, limit };
-	}
-
-	/** The page and its EXACT count, under ONE filter — sharing the filter is what
-	 *  lets the count describe the page it captions.
-	 *
-	 *  The two run in parallel, and a count that fails is logged and dropped
-	 *  rather than failing the page: the count is the costlier
-	 *  read (a sku search resolves every order that ever bought the sku, issue
-	 *  #601), so past a store's query budget it is the half that gives out, and a
-	 *  page of rows with no total — which the console captions page-scoped — beats
-	 *  an "unavailable" pane. A failing LIST still fails the page. */
-	async #page(
-		filter: OrderListFilter,
-		pos: OrderListCursor | null,
-		limit: number,
-	): Promise<OrdersListResult> {
-		const [result, total] = await Promise.all([
-			this.#stores.orderStore.listOrders(filter, { cursor: pos, limit }),
-			this.#stores.orderStore.countOrders(filter).catch((err: unknown) => {
-				console.error("[otta] orders count failed:", err);
-				return undefined;
-			}),
-		]);
-		return {
-			orders: result.orders.map(toOrderSummaryWire),
-			nextCursor:
-				result.nextCursor === null ? null : encodeOrderCursor(result.nextCursor, filter, limit),
-			...(total === undefined ? {} : { total }),
-		};
-	}
 }
 
 /** An outbox row that is the STATE email for `state` — never a notice row, whatever
@@ -1440,9 +1373,10 @@ function toDomainFilter(filter: OrdersListFilter): OrderListFilter {
 		out.states = filter.states.map((s) => requireOrderState("states", s));
 	}
 	if (filter.from !== undefined && filter.from.length > 0) {
-		out.from = requireInstant("from", filter.from);
+		out.from = requireInstant("from", filter.from, "ceil");
 	}
-	if (filter.to !== undefined && filter.to.length > 0) out.to = requireInstant("to", filter.to);
+	if (filter.to !== undefined && filter.to.length > 0)
+		out.to = requireInstant("to", filter.to, "ceil");
 	// Trimmed ONCE, here, so every arm — id, buyer, sku — sees the same text.
 	const search = filter.search?.trim();
 	if (search !== undefined && search.length > 0) {
@@ -1509,80 +1443,6 @@ function requireRefundAmount(value: number): number {
 	return value;
 }
 
-/** The page size the caller asked for, bounded as the query schema bounded it.
- *  Absent ⇒ the schema's own default. */
-function requireLimit(limit: number | undefined): number {
-	if (limit === undefined) return DEFAULT_LIMIT;
-	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-		throw new CommerceInputError("limit", `must be an integer between 1 and ${String(MAX_LIMIT)}`);
-	}
-	return limit;
-}
-
-/**
- * Exactly what `z.string().datetime()` accepts — the validator the service's own
- * query and cursor schemas put in front of every instant field: an RFC-3339
- * instant in UTC, optional fractional seconds, a literal `Z` and no numeric
- * offset.
- *
- * MIRRORED RATHER THAN APPROXIMATED, because these values are compared
- * LEXICOGRAPHICALLY by the store's window and keyset predicates. `Date.parse`
- * alone accepts `"Jan 5, 2026"` and `"2026-01-01"` — real instants, neither of
- * them `toISOString()`-shaped — and one of those reaching the store would page
- * or window from somewhere the operator never asked for. A divergence in the
- * fail-OPEN direction is the one kind this boundary must not have.
- */
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-
-function requireInstant(field: string, value: string): string {
-	if (!ISO_INSTANT.test(value) || Number.isNaN(Date.parse(value))) {
-		throw new CommerceInputError(field, "must be an ISO-8601 UTC instant");
-	}
-	return value;
-}
-
-// ── the opaque cursor, ported from the route ──────────────────────────────
-
-interface DecodedCursor {
-	pos: unknown;
-	filter: unknown;
-	limit: unknown;
-}
-
-/** Encode the keyset position + the ACTIVE filter + the clamped limit, so paging
- *  preserves both. */
-function encodeOrderCursor(pos: OrderListCursor, filter: OrderListFilter, limit: number): string {
-	const payload = { pos: { createdAt: pos.createdAt, id: pos.id }, filter, limit };
-	return toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-}
-
-/** Decode a token; `null` on ANY malformed/tampered/garbage input, so a bad token
- *  is a refusal rather than a throw. */
-function decodeOrderCursor(token: string): DecodedCursor | null {
-	try {
-		const json = new TextDecoder().decode(fromBase64Url(token));
-		const parsed = JSON.parse(json) as unknown;
-		if (parsed === null || typeof parsed !== "object") return null;
-		const p = parsed as DecodedCursor;
-		return { pos: p.pos, filter: p.filter, limit: p.limit };
-	} catch {
-		return null;
-	}
-}
-
-/** `cursorPosOf`'s twin: `{ createdAt: <ISO instant>, id: <opaque, bounded> }`,
- *  or null when malformed. The regex pins the spelling the keyset comparison
- *  depends on; `Date.parse` rejects the shapes that match it and name no real day
- *  (`2026-02-31`). */
-function orderCursorPosOf(pos: unknown): OrderListCursor | null {
-	if (pos === null || typeof pos !== "object") return null;
-	const p = pos as { createdAt?: unknown; id?: unknown };
-	if (typeof p.createdAt !== "string" || !ISO_INSTANT.test(p.createdAt)) return null;
-	if (Number.isNaN(Date.parse(p.createdAt))) return null;
-	if (typeof p.id !== "string" || p.id.length === 0 || p.id.length > 200) return null;
-	return { createdAt: p.createdAt, id: toOrderId(p.id) };
-}
-
 /**
  * RE-VALIDATE the decoded filter before trusting it — the token is
  * operator-round-tripped input like any other. `null` ⇒ refuse.
@@ -1595,9 +1455,7 @@ function orderCursorPosOf(pos: unknown): OrderListCursor | null {
  * visible, flagged, recoverable. So this side stays narrower ON PURPOSE; the only
  * way to reach it at all is a hand-made or edited token.
  */
-function revalidateFilter(filter: unknown): OrderListFilter | null {
-	if (filter === null || typeof filter !== "object") return null;
-	const f = filter as Record<string, unknown>;
+function revalidateFilter(f: Record<string, unknown>): OrderListFilter | null {
 	const out: OrderListFilter = {};
 	for (const key of Object.keys(f)) {
 		if (!ORDER_FILTER_AXES.includes(key as (typeof ORDER_FILTER_AXES)[number])) return null;
@@ -1615,22 +1473,18 @@ function revalidateFilter(filter: unknown): OrderListFilter | null {
 	for (const bound of ["from", "to"] as const) {
 		const value = f[bound];
 		if (value === undefined) continue;
-		if (typeof value !== "string" || !ISO_INSTANT.test(value) || Number.isNaN(Date.parse(value))) {
-			return null;
-		}
-		out[bound] = value;
+		const instant = utcInstant(value, "ceil");
+		if (instant === null) return null;
+		out[bound] = instant;
 	}
 	if (f["search"] !== undefined) {
 		const search = f["search"];
-		if (typeof search !== "string" || search.length === 0 || search.length > 200) return null;
+		if (!isCursorSearch(search)) return null;
 		out.search = search;
 	}
 	return out;
 }
 
-/** Every FILTER axis — written out so that adding one without teaching the
- *  presence check about it is a compile error, not a silently unguarded axis a
- *  cursor request could then contradict for free. */
 const ORDER_FILTER_AXES = [
 	"states",
 	"from",
@@ -1638,58 +1492,8 @@ const ORDER_FILTER_AXES = [
 	"search",
 ] as const satisfies readonly (keyof OrderListFilter)[];
 
-/** Did the caller SPELL OUT any filter axis? Presence, not value. */
-function hasFilterAxes(filter: OrderListFilter): boolean {
-	return ORDER_FILTER_AXES.some((axis) => filter[axis] !== undefined);
-}
-
-/**
- * A filter rendered so two filters compare as PREDICATES rather than as JSON
- * text: key order is irrelevant, an absent axis and an `undefined` one are the
- * same thing, an OR-able array is a SET (sorted, deduped — `states=paid,cancelled`
- * and `states=cancelled,paid,paid` select the same rows), and a window bound is an
- * INSTANT rather than a spelling (`…T00:00:00Z` and `…T00:00:00.000Z` are the same
- * moment). Case is deliberately not folded: the store's own case-insensitivity is
- * the store's business, and a token round-trips whatever the caller said.
- *
- * There is no order-side `isNoOpAxis`: the one axis with a no-op value
- * (`deleted: false`) is a PRODUCTS axis. Orders have no tombstone filter.
- */
-function canonicalFilter(filter: OrderListFilter): string {
-	const entries = (Object.entries(filter) as [string, unknown][])
-		.filter(([, value]) => value !== undefined)
-		.map(([key, value]): [string, unknown] => [key, canonicalFilterValue(key, value)])
-		.toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	return JSON.stringify(entries);
-}
-
-function canonicalFilterValue(key: string, value: unknown): unknown {
-	if (Array.isArray(value)) return [...new Set(value as unknown[])].toSorted();
-	if ((key === "from" || key === "to") && typeof value === "string") {
-		const ms = Date.parse(value);
-		return Number.isNaN(ms) ? value : new Date(ms).toISOString();
-	}
-	return value;
-}
-
-/** Clamp a decoded limit into [1, 100] — a token's limit is RE-CLAMPED, never
- *  honoured past the max. Falls back to the caller's own bounded limit. */
-function clampLimit(decoded: unknown, askedLimit: number): number {
-	const raw = typeof decoded === "number" && Number.isFinite(decoded) ? decoded : askedLimit;
-	return Math.min(Math.max(Math.trunc(raw), 1), MAX_LIMIT);
-}
-
-// Portable base64url (Node + workerd both provide btoa/atob + TextEncoder).
-function toBase64Url(bytes: Uint8Array): string {
-	let bin = "";
-	for (const b of bytes) bin += String.fromCharCode(b);
-	return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(token: string): Uint8Array {
-	const b64 = token.replace(/-/g, "+").replace(/_/g, "/");
-	const bin = atob(b64); // throws on invalid base64 ⇒ caught by decodeOrderCursor
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-	return out;
+/** Dates are already canonical at the boundary. The states axis is a set,
+ * so order and repeats must not invalidate a cursor. */
+function canonicalFilter({ states, from, to, search }: OrderListFilter): string {
+	return JSON.stringify({ states: states && [...new Set(states)].toSorted(), from, to, search });
 }

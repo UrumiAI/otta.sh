@@ -9,6 +9,9 @@
  * from its own list index: every row of the collection, for one customer's lookup.
  * Ordered on the field it filters on, each reads about its own rows.
  *
+ * The product and sku-owner batches read by primary key through the host's `getMany`;
+ * their ordered field query is measured on a host without it.
+ *
  * Every collection holds {@link OTHER} rows that are NOT the read's: what a bad plan
  * reads through. The physical indexes are built the way the host builds them (see
  * `coupon-index-plan.ts`), for every collection in the layout; each read is replayed
@@ -35,10 +38,12 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import type { StorageAccess } from "../../src/index.js";
 import {
 	createHostIndexes,
+	keyReadsOn,
 	PLAN_PLUGIN_ID,
 	type SentStatement,
 	statementRecorder,
 } from "../coupon-index-plan.js";
+import { withoutGetMany } from "../helpers/fault-injection.js";
 import { IDENTITY_LAYOUT } from "../identity-collections.js";
 import { makeIdentityHarness, type IdentityHarness } from "../identity-harness.js";
 import { MISC_LAYOUT } from "../misc-collections.js";
@@ -102,6 +107,9 @@ let misc: MiscHarness;
 let orders: OrderHarness;
 let products: ProductCommerceHarness;
 let reporting: ReportingHarness;
+/** The same stores on a host without `getMany`: the ordered field query. */
+let olderProducts: ProductCommerceHarness;
+let olderReporting: ReportingHarness;
 
 /** Rows D1 reads to answer each statement, replayed as sent. */
 async function rowsRead(statements: readonly SentStatement[]): Promise<number[]> {
@@ -143,6 +151,17 @@ async function measure(
 	const read = await rowsRead(reads);
 	// The number the PR's before/after table records.
 	console.log(`rows read: ${collection} by ${field}: ${read.join(", ")}`);
+	return read;
+}
+
+/** Rows read by the one primary-key batch `call` sent to `collection`. */
+async function measureKeyBatch(collection: string, call: () => Promise<unknown>): Promise<number> {
+	recorder.take();
+	await call();
+	const reads = keyReadsOn(recorder.take(), collection);
+	expect(reads).toHaveLength(1);
+	const [read = Number.POSITIVE_INFINITY] = await rowsRead(reads);
+	console.log(`rows read: ${collection} by primary key: ${String(read)}`);
 	return read;
 }
 
@@ -204,6 +223,8 @@ beforeAll(async () => {
 	orders = makeOrderHarness(storage);
 	products = makeProductCommerceHarness(storage);
 	reporting = makeReportingHarness(storage);
+	olderProducts = makeProductCommerceHarness(withoutGetMany(storage));
+	olderReporting = makeReportingHarness(withoutGetMany(storage));
 }, 300_000);
 
 afterAll(async () => {
@@ -295,8 +316,13 @@ test("the order search's batch read reads about the orders it names", async () =
 });
 
 test("the product batch read reads about the products it names", async () => {
+	const ids = [productId("p-none-1"), productId("p-none-2")];
+	const byKey = await measureKeyBatch("product_commerce", () =>
+		products.store.listCommerceByIds(ids),
+	);
+	expect(byKey).toBeLessThanOrEqual(2);
 	const read = await measure("product_commerce", "productId", () =>
-		products.store.listCommerceByIds([productId("p-none-1"), productId("p-none-2")]),
+		olderProducts.store.listCommerceByIds(ids),
 	);
 	for (const rows of read) expect(rows).toBeLessThanOrEqual(3);
 });
@@ -304,8 +330,14 @@ test("the product batch read reads about the products it names", async () => {
 test("the reporting reads read about their own rows", async () => {
 	await reporting.seedProduct({ sku: "LOW-1", title: "Low" });
 	await reporting.seedInventory({ sku: "LOW-1", onHand: 1 });
-	const owners = await measure("sku_owners", "sku", () => reporting.store.lowStock(5));
-	const owned = await measure("product_commerce", "productId", () => reporting.store.lowStock(5));
+	for (const collection of ["sku_owners", "product_commerce"]) {
+		const byKey = await measureKeyBatch(collection, () => reporting.store.lowStock(5));
+		expect(byKey).toBeLessThanOrEqual(2);
+	}
+	const owners = await measure("sku_owners", "sku", () => olderReporting.store.lowStock(5));
+	const owned = await measure("product_commerce", "productId", () =>
+		olderReporting.store.lowStock(5),
+	);
 	const day = "2026-07-09";
 	const pages = await measure("reporting_daily", "date", () => reporting.store.dayBuildPages(day));
 	const range = { from: `${day}T00:00:00.000Z`, to: `${day}T23:59:59.999Z` };

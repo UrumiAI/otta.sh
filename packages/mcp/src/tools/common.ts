@@ -16,7 +16,7 @@ export const cursorInput = z
 	.optional()
 	.describe("The `nextCursor` from the previous page. Omit for the first page.");
 
-/** ISO-8601 UTC instant, e.g. 2026-01-31T00:00:00.000Z. Ranges are half-open [from, to). */
+/** ISO-8601 UTC instant, e.g. 2026-01-31T00:00:00.000Z. Each tool states whether its end is included. */
 export const instantInput = (what: string) =>
 	z.string().min(1).describe(`${what} as an ISO-8601 UTC instant, e.g. 2026-01-01T00:00:00.000Z.`);
 

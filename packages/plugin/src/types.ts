@@ -68,11 +68,12 @@ export type HttpResponse = Pick<Response, "status" | "ok" | "headers" | "text" |
  * types.ts:163-168`). VERIFIED: `kv` is NOT capability-gated in EmDash
  * (`context.ts:1002-1003` builds it unconditionally; the sandbox bridge's
  * `kv/*` cases call no `requireCapability`, unlike `http/fetch`) — so using it
- * needs no manifest capability and keeps the sandbox-clean guard green. It is
- * last-writer-wins with NO CAS/uniqueness guarantee, which is exactly why the
- * settings design (§5.1) reserves it for cosmetic, display-only prefs the
- * SERVICE never reads (`storeDisplayName`) and never for anything the domain
- * depends on. Keys are transparently namespaced `plugin:<id>:` by the host;
+ * needs no manifest capability and keeps the sandbox-clean guard green. Its `set`
+ * is last-writer-wins, which is exactly why the settings design (§5.1) reserves it
+ * for cosmetic, display-only prefs the SERVICE never reads (`storeDisplayName`) and
+ * never for anything the domain depends on. Where two writers can overlap, use the
+ * conditional pair below instead, as the cron's bookmarks do
+ * (`cron/sweep-cursor-store.ts`). Keys are transparently namespaced `plugin:<id>:` by the host;
  * the convention is `settings:*` for user-configurable prefs (em-dash
  * `types.ts:159-162`). SECRETS MUST NEVER be written here (§5). Method is
  * `set` (not `put`) — verified against em-dash.
@@ -206,6 +207,8 @@ export type StorageUpdateIfResult<T> = { applied: true; data: T } | { applied: f
  */
 export interface StorageCollection<T = unknown> {
 	get(id: string): Promise<T | null>;
+	/** Optional on older wrappers. EmDash batches up to 50 ids per statement. */
+	getMany?(ids: string[]): Promise<Map<string, T>>;
 	put(id: string, data: T): Promise<void>;
 	delete(id: string): Promise<boolean>;
 	query(options?: StorageQueryOptions): Promise<StorageQueryPage<T>>;

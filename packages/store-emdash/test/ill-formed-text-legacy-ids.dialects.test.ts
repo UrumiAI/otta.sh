@@ -43,6 +43,19 @@ describeEachDialect("ill-formed text: ids built from legacy stored text", (ctx) 
 	});
 	const raw = <T>(name: string) => bound.storage[name] as StorageCollection<T>;
 
+	test("a legacy id does not lose its key or poison other rows in a bulk read", async () => {
+		const owners = collectionOf<{ label: string }>(bound.storage, "owners");
+		await owners.put("valid", { label: "ordinary" });
+		await owners.put("s\uFFFD", { label: "replacement" });
+		const keys = ["valid", "s\uD800", "s\uFFFD", "missing", "nul\u0000"];
+		const expected = new Map<string, { label: string }>();
+		for (const key of keys) {
+			const row = await owners.get(key);
+			if (row !== null) expected.set(key, row);
+		}
+		expect(await owners.getMany?.(keys)).toEqual(expected);
+	});
+
 	// Node 26+ only: its better-sqlite3 binds a lone surrogate as U+FFFD while SQLite
 	// keeps it raw, so a SQLite lookup by a legacy lone-surrogate value misses its row
 	// (#478, #489). Runs on 22 and 24, and on every other dialect.

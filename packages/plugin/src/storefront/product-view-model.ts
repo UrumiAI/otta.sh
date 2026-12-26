@@ -12,10 +12,10 @@
  * theme translates tokens through its own i18n layer, so no English string
  * is baked into the plugin's output.
  */
+import type { MoneyFormatter } from "@urumi.ai/otta-admin-presentation";
 import type { CatalogProductCommerce } from "../catalog/commerce-view.js";
 import type { JoinedProduct } from "../catalog/join-product.js";
 import type { ShopPriceDisplayWire } from "../product-commerce/commerce-client.js";
-import { formatMoney } from "../presentation/format-money.js";
 import { STOREFRONT_CART_LINE_ADD_ROUTE } from "./cart-routes.js";
 import { renderedAddToCartKey } from "./rendered-add-key.js";
 import type { ButtonElement, Element, NumberInputElement } from "../types.js";
@@ -141,7 +141,7 @@ export interface ProductViewModel {
 /** The was-price worth striking, or null — see `ProductViewModel.compareAtPrice`. */
 function saleWasPrice(
 	commerce: CatalogProductCommerce,
-	locale: string,
+	formatPrice: MoneyFormatter,
 ): ProductPriceViewModel | null {
 	const was = commerce.compareAtPrice;
 	if (was === null) return null;
@@ -152,13 +152,13 @@ function saleWasPrice(
 	return {
 		amount: was.amount,
 		currency: was.currency,
-		formatted: formatMoney(was.amount, was.currency, locale),
+		formatted: formatPrice(was.amount, was.currency),
 	};
 }
 
 export function buildProductViewModel(
 	joined: JoinedProduct,
-	locale: string,
+	formatPrice: MoneyFormatter,
 	/** The shop-price display the join was re-priced with (#423); it only adds
 	 *  `price.taxNote`. Absent ⇒ as entered. */
 	display?: ShopPriceDisplayWire,
@@ -179,12 +179,12 @@ export function buildProductViewModel(
 				: {
 						amount: sellable.price.amount,
 						currency: sellable.price.currency,
-						formatted: formatMoney(sellable.price.amount, sellable.price.currency, locale),
+						formatted: formatPrice(sellable.price.amount, sellable.price.currency),
 						...(display !== undefined && display.mode !== "entered"
 							? { taxNote: display.mode }
 							: {}),
 					},
-		compareAtPrice: sellable === null ? null : saleWasPrice(sellable, locale),
+		compareAtPrice: sellable === null ? null : saleWasPrice(sellable, formatPrice),
 		availability: sellable === null ? null : sellable.inStock ? "in_stock" : "out_of_stock",
 		// The affordance needs a sku to submit; gating on `sellable` (not just
 		// `purchasable`) means an inconsistent purchasable-but-no-sku state
