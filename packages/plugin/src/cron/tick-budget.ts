@@ -64,8 +64,9 @@ const CEILING_RESERVE = 1;
 /**
  * The largest commit window any leg opens (`allowCommit`): an intent withdrawal's
  * record. Kept OUT of the ceiling the units see (review of QA3 N2), so a record
- * that runs past that ceiling still lands inside the configured budget: a tick's
- * worst case is the budget, never more.
+ * that runs past that ceiling still lands inside the configured budget: from a budget
+ * of 34 up a tick's worst case is the budget, never more. A smaller one keeps back
+ * only part of it ({@link commitReserveFor}).
  */
 export const MAX_COMMIT_WINDOW = 4;
 
@@ -75,9 +76,28 @@ export const MAX_COMMIT_WINDOW = 4;
  * window that only opens when an estimate is wrong cost a quarter of the Free
  * expiry pace in the backlog simulation; instead a Free tick's worst case is 34
  * calls, which the 20 of Workers Free's 50 the preset leaves the host absorbs
- * (DEPLOYMENT.md §5). Every larger budget keeps the window inside it.
+ * (DEPLOYMENT.md §5). Above it the window is kept back a call at a time
+ * ({@link commitReserveFor}).
  */
 export const COMMIT_WINDOW_EXEMPT_BUDGET = 30;
+
+/**
+ * How much of the commit window a budget of `queries` keeps out of the units'
+ * ceiling: what it has past the exempt budget, up to the whole window. Graded, so a
+ * larger budget never leaves the legs less than a smaller one: 31 to 34 all plan
+ * against 30, and every call past 34 goes to the legs. What a budget does not keep
+ * back may be spent past it, so the worst case is 34 calls from 30 to 34 and the
+ * budget itself above that.
+ */
+export function commitReserveFor(queries: number): number {
+	return Math.min(MAX_COMMIT_WINDOW, Math.max(0, queries - COMMIT_WINDOW_EXEMPT_BUDGET));
+}
+
+/** The calls the legs plan against at a budget of `queries`: the budget less
+ *  {@link commitReserveFor}. */
+export function unitQueriesFor(queries: number): number {
+	return queries - commitReserveFor(queries);
+}
 
 /**
  * The call that would have passed the tick's query budget, refused BEFORE it was
@@ -151,9 +171,11 @@ export class TickBudget {
 		if (
 			this.#queries >= ceiling &&
 			this.#commitLeft > 0 &&
-			// Within the budget when the window is reserved; on the Free preset, past it
-			// by at most the window (see COMMIT_WINDOW_EXEMPT_BUDGET).
-			(this.#commitReserve() === 0 || this.#queries < this.#limits.queries - CEILING_RESERVE)
+			// Within the budget when the whole window is kept back. A budget too small for
+			// that lets the record past it by what it did not keep: a record cut short is
+			// an email sent twice (see commitReserveFor).
+			(this.#commitReserve() < MAX_COMMIT_WINDOW ||
+				this.#queries < this.#limits.queries - CEILING_RESERVE)
 		) {
 			// The record of an external action already taken (QA3 N2): allowed past the
 			// ceiling, within the window `allowCommit` opened, and counted as overrun.
@@ -202,21 +224,22 @@ export class TickBudget {
 	 *  for the cadence-state write while the legs are still running. */
 	ceiling(): number {
 		// After the legs, the cadence-state write may use the call kept for it — moved
-		// on by any window overrun on the Free preset, so a recorded email never costs
-		// the tick its state.
-		if (this.#legsDone) return this.#limits.queries + this.#overrun;
+		// on by whatever the window spent past a small budget, so a recorded email never
+		// costs the tick its state.
+		if (this.#legsDone) {
+			return this.#limits.queries + Math.max(0, this.#overrun - this.#commitReserve());
+		}
 		return this.#limits.queries - CEILING_RESERVE - this.#commitReserve();
 	}
 
-	/** The commit window kept out of the units' ceiling (see `MAX_COMMIT_WINDOW`). */
+	/** The part of the commit window kept out of the units' ceiling. */
 	#commitReserve(): number {
-		return this.#limits.queries > COMMIT_WINDOW_EXEMPT_BUDGET ? MAX_COMMIT_WINDOW : 0;
+		return commitReserveFor(this.#limits.queries);
 	}
 
-	/** What the legs' own checks plan against: the budget less the commit window
-	 *  every record may need (see `MAX_COMMIT_WINDOW`). */
+	/** What the legs' own checks plan against (see {@link unitQueriesFor}). */
 	unitQueries(): number {
-		return this.#limits.queries - this.#commitReserve();
+		return unitQueriesFor(this.#limits.queries);
 	}
 
 	/** The legs are done: the trailing write may use the last call. */

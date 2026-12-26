@@ -283,13 +283,13 @@ import {
 	type ReconcileRows,
 } from "./product-reconcile.js";
 import {
-	COMMIT_WINDOW_EXEMPT_BUDGET,
 	isSweepQueryCeilingError,
 	MAX_COMMIT_WINDOW,
 	SweepQueryCeilingError,
 	type LegBudget,
 	type LegShare,
 	TickBudget,
+	unitQueriesFor,
 	WHOLE_TICK,
 } from "./tick-budget.js";
 
@@ -1951,7 +1951,7 @@ export async function runCommerceSweeps(
 					if (scan.error instanceof CartExpiryCursorError) reportCartCursorReset(scan.error);
 					else if (scan.error !== undefined) {
 						console.error(
-							"[otta] cron sweep expire-holds had an interrupted cart or entry read:",
+							"[otta] cron sweep expire-holds could not read or mark a cart or entry:",
 							scan.error,
 						);
 					}
@@ -2179,7 +2179,7 @@ export async function runCommerceSweeps(
 	// budget that cannot hold that plus one late-refund unit is one where that leg
 	// can never run behind the others — so there, and only there, it leads.
 	const lateRefundsMustLead =
-		queryBudget <
+		unitQueriesFor(queryBudget) <
 		IDLE_TICK_QUERIES +
 			1 +
 			LEG_QUERY_COSTS["late-refunds"].entry +
@@ -4734,9 +4734,9 @@ const REPORTING_REFRESH_ENTRY_CALLS = 4;
  */
 export function reportingDayBuildUnits(queryBudget: number): number {
 	const share = LEG_SHARES["reporting-heal"]?.queries ?? 1;
-	const unitQueries =
-		queryBudget > COMMIT_WINDOW_EXEMPT_BUDGET ? queryBudget - MAX_COMMIT_WINDOW : queryBudget;
-	return reconcileUnitsFor(Math.floor(unitQueries * share) - REPORTING_REFRESH_ENTRY_CALLS);
+	return reconcileUnitsFor(
+		Math.floor(unitQueriesFor(queryBudget) * share) - REPORTING_REFRESH_ENTRY_CALLS,
+	);
 }
 
 /**

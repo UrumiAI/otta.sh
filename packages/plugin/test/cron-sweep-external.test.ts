@@ -43,7 +43,11 @@ import {
 } from "./cron-sweep-fixtures.js";
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 import type { PluginContext } from "../src/types.js";
-import { COMMIT_WINDOW_EXEMPT_BUDGET, MAX_COMMIT_WINDOW } from "../src/cron/tick-budget.js";
+import {
+	COMMIT_WINDOW_EXEMPT_BUDGET,
+	commitReserveFor,
+	MAX_COMMIT_WINDOW,
+} from "../src/cron/tick-budget.js";
 
 test("the window is reserved above the Workers Free preset", () => {
 	expect(COMMIT_WINDOW_EXEMPT_BUDGET).toBe(30);
@@ -200,10 +204,10 @@ describe("a commit window never takes a tick past its configured budget (review)
 	// email's record lands past the ceiling and runs in the commit window. The record
 	// still runs (no duplicate) — and the tick still stays within its configured
 	// budget, because the window is kept out of the ceiling the units see.
-	// Every budget above the Workers Free preset keeps the window inside the budget;
-	// the Free preset may pass it by at most the window (COMMIT_WINDOW_EXEMPT_BUDGET).
+	// A budget from 34 up keeps the whole window inside it. A smaller one may pass it by
+	// the part it did not keep back: all of it on the Free preset (commitReserveFor).
 	test.each(Array.from({ length: 58 }, (_, i) => i + 3))(
-		"ceiling at %i calls: the tick uses at most its budget (Free: plus the window), and sends once",
+		"ceiling at %i calls: the tick uses at most its budget (below 34: plus the window's rest), and sends once",
 		async (budget) => {
 			vi.useFakeTimers({ toFake: ["Date"] });
 			const { storage } = await makeSqliteStorage(commerceStorageLayout());
@@ -229,7 +233,7 @@ describe("a commit window never takes a tick past its configured budget (review)
 				true,
 			);
 			vi.useRealTimers();
-			const allowance = budget <= 30 ? MAX_COMMIT_WINDOW : 0;
+			const allowance = MAX_COMMIT_WINDOW - commitReserveFor(budget);
 			expect(used, `tick at budget ${String(budget)}`).toBeLessThanOrEqual(budget + allowance);
 			expect(sent).toHaveLength(1);
 		},

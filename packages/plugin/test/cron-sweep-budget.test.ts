@@ -40,6 +40,7 @@ import {
 } from "@urumi.ai/otta-domain";
 import { CountingIdGen, FixedClock } from "@urumi.ai/otta-domain/testing";
 import {
+	CART_ADD_CLAIM_MAX_AGE_MS,
 	CART_MUTATION_INDEX_COLLECTION,
 	CARTS_COLLECTION,
 	collectionOf,
@@ -672,6 +673,25 @@ function breakBookmarks(
 	h.bookmarks.after = (method) => {
 		if (method === "compareAndSet" && fault === "commit then throw") down();
 	};
+}
+
+/** `count` carts, each with one lapsed hold on a sku of its own (`LAPSED-<n>`). */
+async function lapsedHolds(
+	h: {
+		readonly carts: EmdashCartStore;
+		readonly inventory: EmdashInventoryStore;
+		reserve(sku: string, key: string): Promise<string>;
+		attach(sku: string, key: string, reservationId: string, cartId: string): Promise<void>;
+	},
+	count: number,
+): Promise<void> {
+	for (let n = 0; n < count; n++) {
+		const id = await h.carts.create(currency("USD"));
+		const sku = `LAPSED-${n}`;
+		await h.inventory.seedOnHand(toSku(sku), 1);
+		await h.carts.claimMutation({ cartId: id, key: idempotencyKey(sku), kind: "add" });
+		await h.attach(sku, sku, await h.reserve(sku, sku), id);
+	}
 }
 
 /** `OTTA_CRON_TRACE=1` prints each tick's queries, releases and maintenance units. */
@@ -1518,6 +1538,74 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 		},
 		120_000,
 	);
+
+	// A release needs all an idle Free tick has left. A budget just above 30 that kept the
+	// whole commit window back left the legs less than 30 does, and released a hold only
+	// on the ticks a leg led: 80 ticks for these 20 holds.
+	test.each([30, 31, 32, 33, 34, 35, 60])(
+		"a budget of %i releases a backlog no slower than the Free preset does",
+		async (queries) => {
+			const h = await fixture("healthy", undefined, queries);
+			try {
+				await lapsedHolds(h, 20);
+				let released = 0;
+				let ticks = 0;
+				for (; ticks < 90 && released < 20; ticks++) released += (await h.tick()).count;
+				report(`20 holds at ${String(queries)}`, [], { ticks, released });
+				expect(released).toBe(20);
+				expect(ticks).toBeLessThanOrEqual(26);
+			} finally {
+				await h.db.close();
+			}
+		},
+		120_000,
+	);
+
+	// Adds that stopped before taking stock are looked at on every lap. Forgotten once they
+	// are a day old, they cannot go on piling up ahead of the holds behind them.
+	test("adds that waited a day leave the scan, and the store is idle again", async () => {
+		const h = await fixture();
+		try {
+			const docs = collectionOf<CartDoc>(h.db.storage, CARTS_COLLECTION);
+			const old = new EmdashCartStore({
+				storage: h.db.storage,
+				inventory: h.inventory,
+				idGen: new CountingIdGen("waiting-cart"),
+				clock: new FixedClock(new Date(h.now.getTime() - CART_ADD_CLAIM_MAX_AGE_MS)),
+			});
+			const waiting: string[] = [];
+			for (let cart = 0; cart < 4; cart++) {
+				const id = await old.create(currency("USD"));
+				waiting.push(id);
+				for (let n = 0; n < 10; n++) {
+					const key = idempotencyKey(`waiting-${cart}-${n}`);
+					await old.claimMutation({ cartId: id, key, kind: "add" });
+				}
+			}
+			await lapsedHolds(h, 1);
+			const behind = toSku("LAPSED-0");
+			const due = async () =>
+				(await Promise.all(waiting.map((id) => docs.get(id)))).filter(
+					(doc) => doc?.holdExpiresAt !== null,
+				).length;
+			let ticks = 0;
+			while (ticks < 60 && ((await due()) > 0 || (await h.inventory.getOnHand(behind)) === 0)) {
+				await h.tick();
+				ticks++;
+			}
+			report("40 adds a day old", [], { ticks });
+			expect(await due()).toBe(0);
+			expect(await h.inventory.getOnHand(behind)).toBe(1);
+			for (const id of waiting) expect((await docs.get(id))?.mutations).toEqual({});
+			// Nothing is due, so the leg asks once a tick and no tick moves the saved place.
+			await h.tick();
+			expect(await h.tick()).toMatchObject({ count: 0, queries: 1 });
+			const state = JSON.parse(String(await h.bookmarks.get(stateKey))) as object;
+			expect(state).not.toHaveProperty("cartExpiryPosition");
+		} finally {
+			await h.db.close();
+		}
+	}, 120_000);
 
 	// The floors are what a tick released before the listing also read each hold's SKU.
 	// Listing more holds than the tick has time to release costs releases.

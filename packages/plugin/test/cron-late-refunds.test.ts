@@ -192,6 +192,32 @@ describe("cron late-refunds", () => {
 		expect(refunds.map((r) => r.status)).toEqual(["recorded"]);
 	});
 
+	// 31 to 36 leave the legs no more than 32 calls: the commit window comes out first.
+	test.each([
+		{ queryBudget: 32, leads: true },
+		{ queryBudget: 34, leads: true },
+		{ queryBudget: 36, leads: true },
+		{ queryBudget: 37, leads: false },
+	])(
+		"at a budget of $queryBudget, leading a tick: $leads, by what the legs have rather than by the setting",
+		async ({ queryBudget, leads }) => {
+			const stripe = new FakePaymentGateway({ id: "stripe" });
+			await stuckLateRefund(`lr-custom-${String(queryBudget)}`, stripe);
+			stripe.clearRefundResult();
+			const cursors = memoryCursors();
+			await runCommerceSweeps(h.ctx, SWEEP_TASK_NAME, {
+				now: new Date(Date.now() + 2 * 3_600_000),
+				queryBudget,
+				gateways: { stripe },
+				cursors,
+			});
+			const state = JSON.parse(cursors.data.get("state") ?? "{}") as {
+				lastRun?: Record<string, string>;
+			};
+			expect(state.lastRun?.["late-refunds"] !== undefined).toBe(leads);
+		},
+	);
+
 	test("while the cadence state cannot be read no refund LEADS a Free tick, and a stale one is still ESCALATED", async () => {
 		const stripe = new FakePaymentGateway({ id: "stripe" });
 		await stuckLateRefund("lr-unread", stripe);

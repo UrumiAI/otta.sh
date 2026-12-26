@@ -1757,9 +1757,10 @@ withdrawal comes first, in the same tick or the one before. And a provider call 
 recorded. An email is sent, or an intent withdrawn, only with room left for its record, and
 the record can finish in a bounded commit window. The same window protects a guarded coupon
 release, and a single call can save the cart-prune or stranded-hold bookmark after a ceiling stop.
-Above a budget of 30, the four-call reserve fits inside the configured limit. The Free preset
-lets a commit use those calls beyond 30 when a unit costs more than its estimate. The tick summary
-reports the actual total. The worst case is 34 of Workers Free's 50, leaving 16 for the host.
+That window is four calls. A budget keeps back what it has above 30, up to all four, so from 34 up
+the window fits inside the configured limit. From 30 to 33 a commit may use the rest of it beyond
+the limit when a unit costs more than its estimate. The tick summary reports the actual total. The
+worst case for each of those is 34 of Workers Free's 50, leaving 16 for the host.
 **If you set a custom budget, keep it at least 4 under your plan's per-invocation limit after the
 host's own share.**
 
@@ -1770,8 +1771,11 @@ ticks. Five deferrals in a row of the same leg log a warning.
 **Interrupted adds.** An add to cart that died before it took stock stays on its cart, because a
 retry of it may still take that stock. `expire-holds` looks at such adds again and again: it reads
 them, writes nothing to their carts, and saves in the cadence state where it stopped, so the next
-tick carries on from there and the holds behind them get their turn. A cart with an add like that is
-never pruned. The saved position includes the remaining cart IDs from one page.
+tick carries on from there and the holds behind them get their turn. An add still like that a day
+after it was started is forgotten: its record is taken off the cart, and no stock moves because it
+never took any. So these adds cannot pile up, and an empty cart that held one can be pruned like any
+other. If the shopper sends that request again later, it runs as a new add. The saved position
+includes the remaining cart IDs from one page.
 If older carts becoming due push a saved cart off that page, a budgeted point read
 can continue from its saved entry. Work behind the current position gets its
 turn when the scan wraps. Free can attempt one hold per admitted tick, so
@@ -1804,8 +1808,9 @@ bookmark, and none when it is lost or nothing changed (read from `meta.rows_writ
 `cron-bookmark-d1-rows.test.ts`). An idle store on the Free preset saved 482–585 bookmarks a day,
 482–594 rows, in a two-day simulation on SQLite, with and without a CMS. With 60 interrupted adds
 that never resumed, the cart scan moved on every tick, so the cadence state was saved every minute:
-1,524–1,528 bookmarks a day, at most 1,537 rows. Those runs had no shopper traffic and were not
-measured on a deployed store.
+1,524–1,528 bookmarks a day, at most 1,537 rows. That simulation predates forgetting such adds after a
+day, so it now describes only their first day. Those runs had no shopper traffic and were not measured
+on a deployed store.
 
 There is no second copy of a bookmark, in a document or in memory: while the conditional calls
 fail, nothing remembers where a scan stopped.
@@ -1912,9 +1917,9 @@ allowance left for it, and on Paid the 600 preset leaves 400 of the 1000.
   release starts only when the tick has room for the dearest one, 22 calls with the reads that
   find it, so it is not cut off part-way. That is all an idle Free tick has left: in simulation
   20 expired holds take 26 ticks to release, two more than before the cart scan kept its place.
-- **Never set 31, 32 or 33.** Above 30, four calls are kept back to record provider calls, so
-  these leave the legs less than 30 does. In the same simulation the 20 holds take about 80
-  ticks. 34 is back to 26.
+- **31 to 34 gain nothing over 30.** The first four calls above 30 are kept back to record provider
+  calls, so the legs still get 30, and the same 20 holds still take 26 ticks. From 35 on the legs
+  get more.
 - **On Workers Paid, choose 600.** That clears tens of expiries and emails a tick and leaves 400
   of D1's 1000 per-invocation queries for the host. Anything up to 900 is accepted, for a store
   that measured its host share; past that the 9.5 s time budget, not the query count, ends a
