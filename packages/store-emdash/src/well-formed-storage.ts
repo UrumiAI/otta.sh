@@ -128,7 +128,13 @@ import {
 	toWellFormedText,
 } from "@urumi.ai/otta-domain";
 import { CAS_MAX_ATTEMPTS } from "./cas-retry.js";
-import type { QueryOptions, StorageCollection, WhereClause, WhereValue } from "./storage-access.js";
+import {
+	readIdBatch,
+	type QueryOptions,
+	type StorageCollection,
+	type WhereClause,
+	type WhereValue,
+} from "./storage-access.js";
 
 /** The heal walk's page budget PER CALL: 1000 pages of 100 documents. A walk that
  *  reaches it resumes on the next failing call (see the module doc). */
@@ -603,8 +609,19 @@ export function guardWellFormed<T>(
 				})
 			: op();
 
+	const get = (id: string) => addressing(id, () => inner.get(id), null);
+	const bulk = inner.getMany?.bind(inner);
 	return {
-		get: (id) => addressing(id, () => inner.get(id), null),
+		get,
+		...(bulk && {
+			async getMany(ids: string[]) {
+				if (ids.every(isWellFormedText)) return bulk(ids);
+				// Postgres rejects a NUL parameter and folds lone surrogates, which
+				// would either fail the entire batch or return a different Map key.
+				// Keep legacy ids under the same addressing rule as a single read.
+				return readIdBatch({ get }, ids);
+			},
+		}),
 		getVersioned: (id) => addressing(id, () => inner.getVersioned(id), null),
 		delete: (id) => addressing(id, () => inner.delete(id), false),
 		compareAndDelete: (id, expectedRevision) =>
