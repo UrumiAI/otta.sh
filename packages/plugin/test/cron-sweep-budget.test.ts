@@ -976,11 +976,14 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			cartId: ids[0],
 			suffix: { ids, next: source.cursor },
 		};
-		const seed = async (position: CartExpiryPosition) => {
+		const seed = async (
+			position: CartExpiryPosition,
+			savedAt: string | null = now.toISOString(),
+		) => {
 			await kv.set(
 				stateKey,
 				JSON.stringify({
-					savedAt: now.toISOString(),
+					savedAt,
 					cartExpiryPosition: position,
 					indexLayout: INDEX_LAYOUT,
 					lastRun: Object.fromEntries(MAINTENANCE_LEGS.map((leg) => [leg, now.toISOString()])),
@@ -1089,7 +1092,7 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			counter?.mockRestore();
 			await db.close();
 		};
-		return { db, docs, inventory, run, seed, initial, a, b, tail, afterA, close };
+		return { db, now, docs, inventory, run, seed, initial, a, b, tail, afterA, close };
 	}
 
 	test.each([
@@ -1606,6 +1609,42 @@ describe("multi-line cart expiry on the default Workers Free budget", () => {
 			await h.db.close();
 		}
 	}, 120_000);
+
+	describe("how old a saved position may be", () => {
+		// The saved place is past a waiting cart, at a hold on its own. A tick that trusts it
+		// starts with that cart; one that drops it reads the first page.
+		const FIVE = 5 * MINUTE_MS;
+		test.each([
+			{ savedAt: "just now", ago: 0, kept: true },
+			{ savedAt: "just under five minutes ago", ago: FIVE - 1, kept: true },
+			{ savedAt: "five minutes ago", ago: FIVE, kept: false },
+			{ savedAt: "an hour ago", ago: HOUR_MS, kept: false },
+			// Another isolate's clock, or a scheduled minute replayed.
+			{ savedAt: "just under five minutes ahead", ago: 1 - FIVE, kept: true },
+			{ savedAt: "five minutes ahead", ago: -FIVE, kept: false },
+			{ savedAt: "a day ahead", ago: -DAY_MS, kept: false },
+			{ savedAt: "never", ago: null, kept: false },
+			{ savedAt: "at no date", ago: "yesterday", kept: false },
+		])("saved $savedAt: kept $kept", async ({ ago, kept }) => {
+			const h = await displacedFixture({});
+			try {
+				const position: CartExpiryPosition = {
+					cartId: h.b,
+					direct: true,
+					suffix: { ids: [h.b], terminal: true },
+				};
+				await h.seed(
+					position,
+					typeof ago === "number" ? new Date(h.now.getTime() - ago).toISOString() : ago,
+				);
+				const { trace } = await h.run();
+				expect(trace.includes("carts.query")).toBe(!kept);
+				expect(await h.inventory.getOnHand(toSku("B1"))).toBe(kept ? 1 : 0);
+			} finally {
+				await h.close();
+			}
+		});
+	});
 
 	// The floors are what a tick released before the listing also read each hold's SKU.
 	// Listing more holds than the tick has time to release costs releases.

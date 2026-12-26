@@ -79,6 +79,7 @@ import {
 	legStartCalls,
 	MAINTENANCE_LEGS,
 	NEVER_AHEAD_OF_CANCELS,
+	ORDINARY_HOLD_FLIP_CALLS,
 	PRODUCT_ORPHAN_DELETE_CALLS,
 	REPORTING_LINES_BUILD_CALLS,
 	REPORTING_MONTH_BUILD_CALLS,
@@ -359,6 +360,8 @@ describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 		});
 		const now = new Date().toISOString();
 		const used = await cost(() => s.cartStore.expireHold(held.reservationId, now, now));
+		// What the per-tick bite is sized from; the gate's estimate is the dearest flip.
+		expect(used).toBe(ORDINARY_HOLD_FLIP_CALLS);
 		expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
 	});
 

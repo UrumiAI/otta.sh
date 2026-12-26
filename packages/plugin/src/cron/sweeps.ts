@@ -967,6 +967,16 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 	};
 
 /**
+ * What an ORDINARY hold expiry costs: the flip, and its share of the listing. The
+ * per-tick bite is sized from these (`batchesFor`), because they are what a backlog
+ * is made of. `LEG_QUERY_COSTS["expire-holds"].unit` is the dearest flip instead: it
+ * decides whether one may start, and sizing the bite from it would shrink every Paid
+ * tick for a case that is rare. The flip is measured in cron-leg-costs.test.ts.
+ */
+export const ORDINARY_HOLD_FLIP_CALLS = 14;
+const HOLD_LIST_CALLS = 2;
+
+/**
  * Most stale COD orders one tick cancels (ADR-0044 §6): a few, whatever the budget,
  * so lowering the window cancels a backlog over ticks rather than taking one whole.
  */
@@ -1086,9 +1096,7 @@ export function batchesFor(queryBudget: number): {
 	lateRefunds: number;
 	intentCancels: number;
 } {
-	// Size throughput from an ordinary flip and its list reads. The gate
-	// admits each flip using the estimate that includes interrupted archival.
-	const holds = 14 + 2;
+	const holds = ORDINARY_HOLD_FLIP_CALLS + HOLD_LIST_CALLS;
 	const emails = LEG_QUERY_COSTS["order-emails"].unit;
 	const holdShare = LEG_SHARES["expire-holds"]?.queries ?? 1;
 	const emailShare = LEG_SHARES["order-emails"]?.queries ?? 1;
@@ -1460,9 +1468,7 @@ export async function runCommerceSweeps(
 	// A tick that moves the scan, or passes a leg over, saves the state. One that has not
 	// been saved for this long means saves are failing, and a place nothing can move
 	// would hide every hold before it. Start from the first page, as with no place saved.
-	if (!(now.getTime() - Date.parse(state.savedAt ?? "") <= EXPIRY_POSITION_MAX_AGE_MS)) {
-		delete state.cartExpiryPosition;
-	}
+	if (!expiryPositionIsFresh(state.savedAt, now)) delete state.cartExpiryPosition;
 	const indexBuildHold =
 		queryBudget <= WORKERS_FREE_MAX_QUERY_BUDGET && state.indexBuildDay === nowIso.slice(0, 10);
 	const legs: Omit<SweepLegOutcome, "queries">[] = [];
@@ -2731,8 +2737,18 @@ export function tickOrder(waits: Partial<Record<SweepLeg, number>>): SweepLeg[] 
 const MAINTENANCE_LEADS = ["product-reconcile", "product-orphans", "prune-carts"] as const;
 const MAINTENANCE_LEAD_INTERVAL_MS = 4 * 60_000;
 
-/** How long a saved cart position is trusted without the state being saved again. */
+/** A saved cart position this old, with the state not saved again since, is dropped. */
 const EXPIRY_POSITION_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * Whether the state was saved less than `EXPIRY_POSITION_MAX_AGE_MS` from `now`. A
+ * stamp a little ahead (another isolate's clock, a minute replayed) is as good as one
+ * behind. One further ahead is not: while saves fail it would keep the position trusted
+ * until the clock caught up. No stamp, or one that is not a date, is never fresh.
+ */
+function expiryPositionIsFresh(savedAt: string | undefined, now: Date): boolean {
+	return Math.abs(now.getTime() - Date.parse(savedAt ?? "")) < EXPIRY_POSITION_MAX_AGE_MS;
+}
 
 function urgentLegsDrained(legs: readonly Omit<SweepLegOutcome, "queries">[]): boolean {
 	return (["cancel-intents", "expire-orders", "order-emails", "hold-intents"] as const).every(
