@@ -215,8 +215,8 @@ interrupted grouped commit. The outstanding marker count remains bounded by the
 largest unfinished batch on that SKU. A marker holds no units and is absent
 from live hold reads. The original reservation id can be replayed to finish archival even
 on an otherwise quiet SKU. Cart lifecycle reads and expiry recognize the SKU
-marker before archival. The expiry listing reads only the index, so a hold whose
-copy was interrupted is still offered. Expiry then finishes the copy, mints no
+marker before archival. The expiry listing offers a hold whose copy was
+interrupted. Expiry then finishes the copy, mints no
 token and moves no stock. Left alone, that hold would be offered on every tick and,
 at a small limit, keep live holds behind it waiting. An expiry that already has a
 token still completes. A hold found under a refused reserve key is rolled back,
@@ -474,7 +474,9 @@ stays `HOLD_EXPIRED`. If the release fails, the error propagates instead, becaus
 `HOLD_EXPIRED` sends the shopper to a fresh key and only a retry of the old one
 returns those units. The same holds for a process that dies between that debit and
 the release once the claim is retired: the sweep no longer lists it, so the units
-wait for one more retry. Under an unfinished token the next sweep returns them.
+wait for one more retry. Under an unfinished token the next sweep returns them only
+if that expiry has not already run its release step. If it has, the sweep only
+completes the retirement, and those units also wait for a retry of the key.
 
 **`adjustLine` converges, and the reconcile is a REPAIR.** The stored qty is
 re-derived from the hold the store just read (ADR-0019's R5), and the hold can move
@@ -491,8 +493,9 @@ the units are conserved.
 
 **The ledger is bounded — and the bound cannot drop a crash marker.** Three classes
 of record, three rules. A record that is claimed and neither completed nor abandoned
-is **never** pruned at any age: it is what tells a replayer to resume and what makes
-a dangling hold listable, so dropping one would orphan real stock. `completed`
+is **never** pruned to make room: it is what tells a replayer to resume and what makes
+a dangling hold listable, so dropping one unread would orphan real stock. Only the
+expiry listing removes one, a day old and with no hold behind it (below). `completed`
 records keep the last `CART_MUTATION_LEDGER_SIZE = 64`, oldest evicted. `abandoned`
 records — the audit trail of a reaped crash, whose units are already back and whose
 claim is retired, or of an add refused `OUT_OF_STOCK`, which never had a hold and
@@ -516,6 +519,63 @@ per-arm predicate is re-applied to the fetched document — an outstanding claim
 contributes its `claimedAt`, which is always in the past. A cart can therefore be
 listed and yield nothing, which costs a read and changes no answer. `listExpired`
 pages, because the host clamps `limit` at 100.
+
+**The cron's listing is a bounded walk that resumes.** The existing cadence state
+holds a cart and entry, the unvisited IDs from its source page and that page's
+outgoing host cursor or end marker. A listing can reuse its own due check's page.
+Both passes use the tick's page size. After reading settings, the listing checks
+the current time and call budgets before each fresh page query or point read. If
+recently due carts displaced a saved ID, the listing can point-read that cart, and
+the displaced ones after it. Every read of a listing leaves the calls and time to
+release all the holds it has already found. If a lookup has to wait, the next eligible
+listing can start with that cart lookup. An absent or ineligible cart leaves its
+saved successors reachable. The scan continues from the original outgoing boundary
+after the saved slots, then wraps at the end. Newly due work behind the position
+gets its turn on wrap.
+
+The first untried hold keeps its turn when a batch stops or throws. If the tick's
+query ceiling interrupts a flip, that hold keeps its place for guarded replay.
+If the host rejects its outgoing cursor, replay starts with the same entry and
+remaining saved IDs, then wraps to the first page. An ordinary failed lookup or
+flip is retried on a later lap. A saved position is
+trusted until five minutes after the cadence state was last saved. A listing that
+cannot write its marks (below) still returns the holds it found. Unbounded callers
+start at the first page.
+
+**An add waiting for its debit is never taken for dead.** The reservation index is
+written before the stock debit, so a claim with no reserve key or no index has taken
+nothing YET. A retry of the key can still debit the stock and die before the cart
+line, and the claim is then the only thing that leads to that hold. So its deadline
+stays, in active and checked-out carts alike, and no cart row is written for it. The
+cron's walk also passes over an indexed claim with no hold while its reserve is
+undecided, so a debit in flight while it looks is found on a later lap. An unbounded
+caller is offered that claim and retires it, as before (until it is old enough to
+forget, below), and a debit that lands afterwards waits for a retry of the key.
+
+**A claim that has waited a day is forgotten.** Left alone these claims only add up:
+every lap reads all of them, a live hold behind them waits that much longer, and their
+carts are never pruned. So once a claim is `CART_ADD_CLAIM_MAX_AGE_MS` old and still
+has no hold, the listing takes its record off the cart. That moves no stock, because
+none was taken. The age is judged again on the document the write replaces.
+
+A later retry of the key then finds no record, and claims the key again before it
+reserves. If it dies after the debit, the new claim leads to the hold as any claim
+does. A retry that finds the old claim still there restamps it, in the write before
+its reserve, once the claim is half that age (`CART_ADD_CLAIM_RENEW_MS`). So the claim
+cannot be forgotten between the retry's claim and its debit. If the shopper added the
+item again in between, the retry is a quantity change of that line and is claimed as
+one. Should it die there, and the line go, the next retry is an add once more, and
+turns its claim back into an `add` before it reserves: expiry follows only those to a
+hold with no line.
+
+Marking the old claim `abandoned` instead would leave a gap: the retry would take
+stock under a claim no sweep reads, and only another retry would give it back.
+
+**What expiry can never act on is marked, not dropped.** A lapsed line or claim whose
+reservation is final, or whose hold an order adopted, gets `expiryIgnored` and leaves
+`holdExpiresAt`. The line and the ledger record stay for their readers. The mark is
+per entry, so a cart with many of them is worked through a few at a time. A new hold
+on the line replaces it, and an expiry token overrides it.
 
 ### Cart crash seams proven
 

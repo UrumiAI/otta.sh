@@ -74,10 +74,11 @@ export const CART_COLLECTIONS: Readonly<Record<string, CollectionIndexDeclaratio
  * browsing session appends to it on every add, adjust and remove — but the bound
  * cannot be allowed to break the two things the ledger is for. So the rule is
  * narrow: **only `completed` records are ever pruned, oldest first, and a
- * claimed-but-incomplete record is never pruned at any age.** An incomplete
+ * claimed-but-incomplete record is never pruned to make room.** An incomplete
  * record is a crash marker — it is what tells a replayer to resume, and what
  * scopes the sweep's dangling-hold arm to cart-originated holds — so dropping one
- * would silently orphan a real hold.
+ * would silently orphan a real hold. Only the sweep's listing removes one, after it
+ * has found no hold behind it ({@link CART_ADD_CLAIM_MAX_AGE_MS}).
  *
  * **Why 64 rather than a time window.** A count is checkable inside the same
  * compare-and-set that appends; an age window would need the clock to agree with
@@ -119,6 +120,51 @@ export const CART_MUTATION_LEDGER_SIZE = 64;
 export const CART_ABANDONED_LEDGER_SIZE = 16;
 
 /**
+ * How long an `add` claim that has taken no stock stays on its cart, waiting for a
+ * retry of its key to finish it.
+ *
+ * Such a claim is a crash between the claim and the stock debit. It cannot be retired
+ * on sight, because a retry may still take the stock and die before the cart line, and
+ * the claim is then the only thing that leads to that hold. Kept for good, though,
+ * these claims only ever accumulate, every lap of the sweep reads all of them ahead of
+ * live holds, and their carts are never pruned. So one this old is FORGOTTEN: the
+ * listing removes the record, which moves no stock because there is none behind it.
+ *
+ * A retry after that finds no record and runs as a fresh add. It claims the key again
+ * BEFORE it reserves, so a crash from then on leaves a new claim the sweep follows
+ * like any other. A retry that finds the old claim still there is covered by
+ * {@link CART_ADD_CLAIM_RENEW_MS}.
+ */
+export const CART_ADD_CLAIM_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The age from which a retry's `claimMutation` restamps the `add` claim it resumes.
+ *
+ * Without it a retry could read a claim about to turn {@link CART_ADD_CLAIM_MAX_AGE_MS}
+ * old, have the sweep forget it, and then take stock that nothing leads to. Restamped
+ * in the write that precedes the reserve, the claim is good for another day. Half the
+ * limit, so a younger claim, left as it is, still outlives any request by hours.
+ */
+export const CART_ADD_CLAIM_RENEW_MS = CART_ADD_CLAIM_MAX_AGE_MS / 2;
+
+/** The instant `ms` before `now`, both ISO-8601 UTC as the documents store them. */
+export function isoBefore(now: string, ms: number): string {
+	return new Date(Date.parse(now) - ms).toISOString();
+}
+
+/** Whether a ledger record is an `add` still waiting to be finished or retired: not
+ *  completed, not abandoned, no expiry token, and not already ruled out by the sweep. */
+export function isWaitingAdd(record: CartMutationRecord): boolean {
+	return (
+		record.kind === "add" &&
+		!record.completed &&
+		record.abandoned !== true &&
+		record.expiring === undefined &&
+		record.expiryIgnored !== true
+	);
+}
+
+/**
  * One cart line. Keyed in {@link CartDoc.lines} by **sku** — the uniqueness the
  * SQL got from an index — while `lineId` remains the identifier the port's
  * `adjustLine`/`removeLine` address it by, and is preserved across an upsert
@@ -147,6 +193,8 @@ export interface CartLineDoc {
 	 * reports the expiry as won.
 	 */
 	expiring?: { token: string; at: string };
+	/** The sweep confirmed this attached reservation is permanently outside cart expiry. */
+	expiryIgnored?: true;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -177,6 +225,8 @@ export interface CartMutationRecord {
 	 * the stock with nothing left to find it. `abandoned` is set only afterwards.
 	 */
 	expiring?: { token: string; at: string };
+	/** The sweep confirmed the reserve for this key cannot leave a cart hold. */
+	expiryIgnored?: true;
 	/**
 	 * Set when the claim is no longer outstanding work, so it can never be listed
 	 * again: the sweep has reaped the hold it created, or (`abandonClaim`) its
@@ -304,10 +354,20 @@ export function computeHoldExpiresAt(doc: Pick<CartDoc, "lines" | "mutations">):
 		if (at !== null && (earliest === null || at < earliest)) earliest = at;
 	};
 	for (const line of Object.values(doc.lines)) {
-		if (line.reservationId !== null) consider(line.expiresAt);
+		if (
+			line.reservationId !== null &&
+			(line.expiring !== undefined || line.expiryIgnored !== true)
+		) {
+			consider(line.expiresAt);
+		}
 	}
 	for (const record of Object.values(doc.mutations)) {
-		if (record.kind === "add" && !record.completed && record.abandoned !== true) {
+		if (
+			record.kind === "add" &&
+			!record.completed &&
+			record.abandoned !== true &&
+			(record.expiring !== undefined || record.expiryIgnored !== true)
+		) {
 			consider(record.claimedAt);
 		}
 	}
@@ -320,9 +380,10 @@ export function computeHoldExpiresAt(doc: Pick<CartDoc, "lines" | "mutations">):
  *
  * Three classes of record, and the rule differs per class:
  *
- * - **claimed but neither completed nor abandoned** — never pruned, at any age. It
- *   is a crash marker: it is what tells a replayer to resume, and what makes a
- *   dangling hold listable. Dropping one would orphan real stock.
+ * - **claimed but neither completed nor abandoned** — never pruned here. It is a
+ *   crash marker: it is what tells a replayer to resume, and what makes a dangling
+ *   hold listable. Dropping one unread would orphan real stock, so only the sweep's
+ *   listing may, once it is a day old with no hold ({@link CART_ADD_CLAIM_MAX_AGE_MS}).
  * - **completed** — the last {@link CART_MUTATION_LEDGER_SIZE} are kept, oldest
  *   evicted. Losing one costs a replay its recorded answer, nothing more.
  * - **abandoned** — the audit trail of a reaped crash or of an add refused

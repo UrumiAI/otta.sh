@@ -13,6 +13,8 @@ export {
 } from "./cas-retry.js";
 export {
 	CART_ABANDONED_LEDGER_SIZE,
+	CART_ADD_CLAIM_MAX_AGE_MS,
+	CART_ADD_CLAIM_RENEW_MS,
 	CART_COLLECTIONS,
 	CART_CREATE_KEYS_COLLECTION,
 	CART_MUTATION_INDEX_COLLECTION,
@@ -75,7 +77,12 @@ export {
 	isIllFormedIdError,
 	UNMETERED_COLLECTION,
 } from "./well-formed-storage.js";
-export { EmdashCartStore, type EmdashCartStoreOptions } from "./emdash-cart-store.js";
+export {
+	CartExpiryCursorError,
+	EmdashCartStore,
+	type CartExpiryPosition,
+	type EmdashCartStoreOptions,
+} from "./emdash-cart-store.js";
 export {
 	EmdashOrderStore,
 	type EmdashOrderStoreOptions,

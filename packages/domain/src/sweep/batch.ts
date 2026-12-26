@@ -27,7 +27,7 @@ export interface SweepBatchOptions {
 	readonly shouldContinue?: () => boolean;
 	/** Passed to the store's candidate LIST as its `shouldContinue` (see
 	 *  `ExpiryListOptions`): the list's own cost, bounded by the caller. */
-	readonly shouldContinueListing?: () => boolean;
+	readonly shouldContinueListing?: (calls?: number, candidates?: number) => boolean;
 	/**
 	 * An error that ends the whole call rather than failing one unit — the cron
 	 * tick's query ceiling (`SweepQueryCeilingError`): a sweep that catches per unit
@@ -65,7 +65,7 @@ export function assertSweepLimit(limit: number | undefined): void {
 export function listLimitFor(
 	options: SweepBatchOptions,
 	readPast = 0,
-): { limit?: number; shouldContinue?: () => boolean } | undefined {
+): { limit?: number; shouldContinue?: SweepBatchOptions["shouldContinueListing"] } | undefined {
 	assertSweepLimit(options.limit);
 	if (options.limit === undefined && options.shouldContinueListing === undefined) return undefined;
 	return {

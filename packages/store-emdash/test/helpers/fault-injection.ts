@@ -457,7 +457,10 @@ function interceptStorage(
 		run: () => Promise<R>,
 	): Promise<R> => {
 		await before({ method, id });
-		return run();
+		// `return await`, not a bare return: `run` can return an already-rejected promise,
+		// and a bare return attaches its handler one microtask late, which workerd reports
+		// as an unhandled rejection although the caller catches it.
+		return await run();
 	};
 	return Object.fromEntries(
 		Object.entries(storage).map(([name, raw]) => [

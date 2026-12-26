@@ -42,7 +42,7 @@ import {
 } from "../src/cron/index.js";
 import { BACKGROUND_WORK_KEY } from "../src/cron/background-work-setting.js";
 import { MAINTENANCE_LEG_INTERVAL_MS } from "../src/cron/sweeps.js";
-import { COMMIT_WINDOW_EXEMPT_BUDGET, MAX_COMMIT_WINDOW } from "../src/cron/tick-budget.js";
+import { commitReserveFor, MAX_COMMIT_WINDOW } from "../src/cron/tick-budget.js";
 import {
 	adapters,
 	DAY_MS,
@@ -206,9 +206,7 @@ describe("an expiry's coupon release cut off by the query ceiling (#621)", () =>
 				expect(
 					first.budget.queriesUsed,
 					`${label}: within the overrun contract`,
-				).toBeLessThanOrEqual(
-					budget + (budget <= COMMIT_WINDOW_EXEMPT_BUDGET ? MAX_COMMIT_WINDOW : 0),
-				);
+				).toBeLessThanOrEqual(budget + MAX_COMMIT_WINDOW - commitReserveFor(budget));
 				const state = (await adapters(storage).orderStore.getById(orderId))?.state;
 				// Never the lost-release shape: an expired order with its redemption gone
 				// and its use still counted.

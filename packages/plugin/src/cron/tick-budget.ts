@@ -64,8 +64,9 @@ const CEILING_RESERVE = 1;
 /**
  * The largest commit window any leg opens (`allowCommit`): an intent withdrawal's
  * record. Kept OUT of the ceiling the units see (review of QA3 N2), so a record
- * that runs past that ceiling still lands inside the configured budget: a tick's
- * worst case is the budget, never more.
+ * that runs past that ceiling still lands inside the configured budget: from a budget
+ * of 34 up a tick's worst case is the budget, never more. A smaller one keeps back
+ * only part of it ({@link commitReserveFor}).
  */
 export const MAX_COMMIT_WINDOW = 4;
 
@@ -75,9 +76,28 @@ export const MAX_COMMIT_WINDOW = 4;
  * window that only opens when an estimate is wrong cost a quarter of the Free
  * expiry pace in the backlog simulation; instead a Free tick's worst case is 34
  * calls, which the 20 of Workers Free's 50 the preset leaves the host absorbs
- * (DEPLOYMENT.md §5). Every larger budget keeps the window inside it.
+ * (DEPLOYMENT.md §5). Above it the window is kept back a call at a time
+ * ({@link commitReserveFor}).
  */
 export const COMMIT_WINDOW_EXEMPT_BUDGET = 30;
+
+/**
+ * How much of the commit window a budget of `queries` keeps out of the units'
+ * ceiling: what it has past the exempt budget, up to the whole window. Graded, so a
+ * larger budget never leaves the legs less than a smaller one: 31 to 34 all plan
+ * against 30, and every call past 34 goes to the legs. What a budget does not keep
+ * back may be spent past it, so the worst case is 34 calls from 30 to 34 and the
+ * budget itself above that.
+ */
+export function commitReserveFor(queries: number): number {
+	return Math.min(MAX_COMMIT_WINDOW, Math.max(0, queries - COMMIT_WINDOW_EXEMPT_BUDGET));
+}
+
+/** The calls the legs plan against at a budget of `queries`: the budget less
+ *  {@link commitReserveFor}. */
+export function unitQueriesFor(queries: number): number {
+	return queries - commitReserveFor(queries);
+}
 
 /**
  * The call that would have passed the tick's query budget, refused BEFORE it was
@@ -117,6 +137,9 @@ export class TickBudget {
 	readonly #refused = new Set<string>();
 	#commitLeft = 0;
 	#overrun = 0;
+	/** The time spent in storage, kv and CMS calls, the queries they were charged, and
+	 *  the slowest of them (see `storeQueryMs`). */
+	readonly #store = { ms: 0, queries: 0, slowest: { ms: 0, queries: 0 } };
 
 	constructor(clock: () => number, startedAtMs: number, limits: TickBudgetLimits) {
 		this.#clock = clock;
@@ -148,9 +171,11 @@ export class TickBudget {
 		if (
 			this.#queries >= ceiling &&
 			this.#commitLeft > 0 &&
-			// Within the budget when the window is reserved; on the Free preset, past it
-			// by at most the window (see COMMIT_WINDOW_EXEMPT_BUDGET).
-			(this.#commitReserve() === 0 || this.#queries < this.#limits.queries - CEILING_RESERVE)
+			// Within the budget when the whole window is kept back. A budget too small for
+			// that lets the record past it by what it did not keep: a record cut short is
+			// an email sent twice (see commitReserveFor).
+			(this.#commitReserve() < MAX_COMMIT_WINDOW ||
+				this.#queries < this.#limits.queries - CEILING_RESERVE)
 		) {
 			// The record of an external action already taken (QA3 N2): allowed past the
 			// ceiling, within the window `allowCommit` opened, and counted as overrun.
@@ -168,25 +193,53 @@ export class TickBudget {
 		}
 	}
 
+	/** Make a storage, kv or CMS call charged as `queries`, and note how long it took. */
+	async timeStoreCall<T>(call: () => T | Promise<T>, queries = 1): Promise<T> {
+		const from = this.#clock();
+		try {
+			return await call();
+		} finally {
+			const ms = this.#clock() - from;
+			this.#store.ms += ms;
+			this.#store.queries += queries;
+			if (ms > this.#store.slowest.ms) this.#store.slowest = { ms, queries };
+		}
+	}
+
+	/**
+	 * What one storage query has cost this tick, ms. NOT the elapsed time over the calls
+	 * made: that charges a provider's silence to the database, so one email send hanging
+	 * to its cap priced a hold release at four seconds and stopped the hold expiry for as
+	 * long as the provider was down. The slowest call is left out for the same reason. A
+	 * cold database's first read says little about the reads after it.
+	 */
+	storeQueryMs(): number {
+		const { ms, queries, slowest } = this.#store;
+		const rest = queries - slowest.queries;
+		if (rest > 0) return (ms - slowest.ms) / rest;
+		return queries > 0 ? ms / queries : 0;
+	}
+
 	/** The most calls the tick may have made so far: the budget, less the call kept
 	 *  for the cadence-state write while the legs are still running. */
 	ceiling(): number {
 		// After the legs, the cadence-state write may use the call kept for it — moved
-		// on by any window overrun on the Free preset, so a recorded email never costs
-		// the tick its state.
-		if (this.#legsDone) return this.#limits.queries + this.#overrun;
+		// on by whatever the window spent past a small budget, so a recorded email never
+		// costs the tick its state.
+		if (this.#legsDone) {
+			return this.#limits.queries + Math.max(0, this.#overrun - this.#commitReserve());
+		}
 		return this.#limits.queries - CEILING_RESERVE - this.#commitReserve();
 	}
 
-	/** The commit window kept out of the units' ceiling (see `MAX_COMMIT_WINDOW`). */
+	/** The part of the commit window kept out of the units' ceiling. */
 	#commitReserve(): number {
-		return this.#limits.queries > COMMIT_WINDOW_EXEMPT_BUDGET ? MAX_COMMIT_WINDOW : 0;
+		return commitReserveFor(this.#limits.queries);
 	}
 
-	/** What the legs' own checks plan against: the budget less the commit window
-	 *  every record may need (see `MAX_COMMIT_WINDOW`). */
+	/** What the legs' own checks plan against (see {@link unitQueriesFor}). */
 	unitQueries(): number {
-		return this.#limits.queries - this.#commitReserve();
+		return unitQueriesFor(this.#limits.queries);
 	}
 
 	/** The legs are done: the trailing write may use the last call. */
@@ -333,6 +386,10 @@ export class LegBudget {
 	 * no unit has been seen (the FIRST unit of a loop is otherwise free, and one
 	 * hold flip is several calls). Bound, so it can be handed to a domain use-case
 	 * as-is.
+	 *
+	 * `minUnitMs` is for a loop whose every unit waits on a provider: the time that wait
+	 * needs at least. Such a loop's calls are priced at the tick's whole elapsed time per
+	 * call, waits included. Any other loop's are priced at what storage costs.
 	 */
 	gate(minUnitMs = 0, minUnitQueries = 1): (unitHint?: number) => boolean {
 		let last: { ms: number; queries: number } | undefined;
@@ -357,7 +414,8 @@ export class LegBudget {
 			// CALL estimate at the tick's observed cost per call — a slow store makes a
 			// fourteen-call hold flip slow, and admitting it on a zero estimate is how a
 			// tick overran its budget.
-			const perCallMs = now.queries > 0 ? now.ms / now.queries : 0;
+			const tickMs = now.queries > 0 ? now.ms / now.queries : 0;
+			const perCallMs = minUnitMs > 0 ? tickMs : this.#budget.storeQueryMs();
 			// A caller that can size THIS unit (an order's outstanding holds) says so.
 			const thisUnit = Math.min(cap, Math.max(unitQueries, unitHint ?? 0));
 			const ok = this.#fits(Math.max(unitMs, minUnitMs, thisUnit * perCallMs), thisUnit);

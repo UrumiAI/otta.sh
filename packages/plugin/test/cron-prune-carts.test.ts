@@ -174,7 +174,7 @@ describe("prune-carts (#39)", () => {
 		expect(await createKeys().get("rotate:spent-cart")).toBeNull();
 	});
 
-	test("skips a cart with a line, a recent cart, a checked-out cart, an outstanding claim, and one an order was placed from", async () => {
+	test("skips a cart with a line, a recent cart, a checked-out cart, and one an order was placed from", async () => {
 		const s = adapters(storage, OLD);
 		// A line (digital: no hold, so no sweep ever reaps it).
 		const withLine = await s.cartStore.create(USD);
@@ -192,13 +192,6 @@ describe("prune-carts (#39)", () => {
 		// Handed off to an order.
 		const checkedOut = await s.cartStore.create(USD);
 		await s.cartStore.checkout(checkedOut, toOrderId("order-handed-off"));
-		// An add claimed and never finished: a crash marker the hold sweep owns.
-		const claimed = await s.cartStore.create(USD);
-		await s.cartStore.claimMutation({
-			key: idempotencyKey("add-crashed"),
-			cartId: claimed,
-			kind: "add",
-		});
 		// Empty and active, but a checkout key names it: an order exists for it.
 		const ordered = await s.cartStore.create(USD);
 		await collectionOf(storage, ORDER_KEYS_COLLECTION).put(`checkout:${ordered}`, {
@@ -212,9 +205,34 @@ describe("prune-carts (#39)", () => {
 
 		expect(pruneLeg(summary)).toMatchObject({ ok: true, count: 1 });
 		expect(await carts().get(pruned)).toBeNull();
-		for (const kept of [withLine, recent, checkedOut, claimed, ordered]) {
+		for (const kept of [withLine, recent, checkedOut, ordered]) {
 			expect(await carts().get(kept), kept).not.toBeNull();
 		}
+	});
+
+	test("an add claimed and never finished keeps its cart until the hold sweep forgets it", async () => {
+		const { cartStore } = adapters(storage, OLD);
+		const claimed = await cartStore.create(USD);
+		await cartStore.claimMutation({
+			key: idempotencyKey("add-crashed"),
+			cartId: claimed,
+			kind: "add",
+		});
+		// The claim is a crash marker the hold sweep owns, so the prune leaves it alone.
+		const cutoffMs = NOW.getTime() - ABANDONED_CART_TTL_MS;
+		const collections = {
+			carts: carts(),
+			createKeys: createKeys(),
+			orderKeys: collectionOf<unknown>(storage, ORDER_KEYS_COLLECTION),
+		};
+		expect(await pruneAbandonedCart(claimed, cutoffMs, collections)).toBe("kept");
+		expect(await carts().get(claimed)).not.toBeNull();
+
+		// It took no stock and is over a day old, so a tick's hold sweep takes it off the
+		// cart. Nothing else keeps the cart, which nobody has touched for a month.
+		const summary = await tick(await onlyPruneCartsDue());
+		expect(pruneLeg(summary)).toMatchObject({ ok: true, count: 1 });
+		expect(await carts().get(claimed)).toBeNull();
 	});
 
 	test("a key record that now names another cart is left alone", async () => {

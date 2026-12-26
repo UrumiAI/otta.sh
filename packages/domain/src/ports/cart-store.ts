@@ -59,6 +59,9 @@ export interface CartStore {
 	 * the choreography, whose every step is itself idempotent. The pre-movement
 	 * claim also marks the reservation's key as cart-originated, which is what
 	 * scopes the sweep's dangling-hold fallback to cart holds (never raw reserves).
+	 *
+	 * A store whose sweep forgets old claims (see `listExpired`) must make the claim a
+	 * retry resumes safe from that before it answers: the caller reserves next.
 	 */
 	claimMutation(input: ClaimMutationInput): Promise<ClaimMutationResult>;
 	/**
@@ -162,8 +165,10 @@ export interface CartStore {
 	 * A hold that can no longer be expired (its reservation released or committed
 	 * behind the cart's back) is never listed. A store that keeps a DERIVED
 	 * candidate index (the document store's `holdExpiresAt`) may rewrite that index
-	 * while listing, so such a cart stops matching — and that is the ONLY write a
-	 * listing may make: it never touches stock, holds, lines or the mutation ledger.
+	 * while listing, so such a cart stops matching. It may also mark an entry expiry
+	 * can never act on, and forget an `add` claim that has waited a day with no stock
+	 * taken. Those are the ONLY writes a listing may make: it never touches stock or
+	 * holds, never removes a line, and never removes a claim that a hold may follow.
 	 * A store with no derived index (the in-memory fake, which filters live holds
 	 * directly on every call) has nothing to heal.
 	 */
@@ -318,11 +323,9 @@ export interface AdjustLineInput {
 export interface ExpiryListOptions {
 	readonly limit?: number;
 	/**
-	 * Asked before each CANDIDATE the store would examine (a cart document, for a
-	 * document store; a hold, for the fake); `false` ends the list with what it
-	 * has. The bound on the list's own cost: a run of candidates that yield
-	 * nothing, or carts with many lines, would otherwise be read in full before the
-	 * caller's per-unit budget ever runs. Default: never stop.
+	 * A listing can ask before a page or a candidate inspection. The optional
+	 * hints are the next step's storage calls and the candidates already found.
+	 * Returning false ends the list with what it has. Default: never stop.
 	 */
-	readonly shouldContinue?: () => boolean;
+	readonly shouldContinue?: (calls?: number, candidates?: number) => boolean;
 }

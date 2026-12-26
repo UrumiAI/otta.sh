@@ -1786,3 +1786,65 @@ is complete only once none is running. A lost save also loses that run's count, 
 be passed by one run's work, and while no save succeeds no cap is guaranteed. A bookmark that can
 never be read keeps its leg failing, or the maintenance legs waiting, until it can be; that is loud,
 where the old rule was silent. DEPLOYMENT.md §5 lists what each kind of outage does.
+
+## Amendment 2026-12-22 — cart expiry resumes, and an unindexed add stays outstanding
+
+**An add with no reservation index is not dead.** The 2026-10-02 listing took a claim whose
+reservation it could not find for one that is no longer live, and removed it from `holdExpiresAt`.
+But the index is written before the stock debit, so that add may only have stopped early. A retry
+that then debited the stock and died before its cart line left units no sweep would find. Such a
+claim now keeps its deadline, on active and checked-out carts.
+
+**So the listing has to resume.** Claims like that can stay due for good, and on Free a cart with a
+few dozen of them used the listing's whole allowance on every tick, ahead of every hold behind them.
+The cron's listing saves its place in the cadence state (`cartExpiryPosition`) and continues there on
+the next tick, wrapping at the end. It steps past an entry that fails. A place that has not been
+saved again for five minutes is dropped, because saves are failing and it can no longer move.
+
+**An add with no stock taken is forgotten after a day.** These claims are crash residue, so kept for
+good their number only grows, and with it the lap every live hold waits behind. The listing removes
+the record of one that is 24 hours old with no hold behind it. A retry of the key then claims it again
+before it reserves, and a retry that finds a claim older than 12 hours restamps it first, so a retry
+that takes stock and dies always leaves a claim the sweep will follow. For the same reason an add that
+finds its key claimed as a quantity change, by an attempt made while the cart still had that line,
+turns the claim into an `add` first. A release from before this rule does neither, so while one is
+still answering requests beside this one, a retry of a day-old add that dies on it can leave its units
+held until the key is tried again.
+
+*Rejected: a back-off* (look at the claim again after 2^n minutes, up to six hours). It never retires
+anything, so the count and the never-pruned carts still grow. Each look has to write the cart, which
+is rows written every day for every claim, for good. And stock that a late retry takes would wait up
+to six hours to come back. *Rejected: retiring the claim as `abandoned`*. A retry that then takes stock
+and dies before giving it back leaves units that only another retry returns.
+
+**What expiry can never act on is marked `expiryIgnored`**, on the line or the claim, instead of
+being recomputed out of the deadline for the whole cart at once. That replaces the healing and the
+checked-out narrowing of the 2026-10-02 amendments, covers the adopted hold those left as a residual,
+and does the retirement of a refused claim that the "Follow-up, not done here" note asked for.
+
+**Three maintenance scans get a turn.** `product-reconcile`, `product-orphans` or `prune-carts`, the
+one passed over longest, runs ahead of `expire-holds` at most every fourth minute, once it has waited
+`STARVING_TICKS` and the urgent legs are drained. `expire-holds` is now admitted on 5 entry calls and
+17 for a flip: the 14 of an ordinary one, two to archive another hold's decision on the SKU and one to
+finish an interrupted reserve. The per-tick bites are still sized from the ordinary flip.
+
+**The listing keeps room to release every hold it has found, and prices that room at what storage
+costs.** A listing that spends the time its releases need only finds the same holds again next tick.
+But a bigger reservation is also a bigger guess, and the guess was calls times the tick's elapsed time
+per call, which includes every wait on a provider: one email send hanging to its cap stopped the hold
+expiry for as long as the provider was down. A loop that only reads and writes storage is now priced
+at the tick's storage time per query, its slowest call left out. A loop that waits on a provider in
+every unit keeps the elapsed average.
+
+**The commit window is kept back a call at a time.** Above the Workers Free preset all four calls were
+kept out of the legs' plan at once, so a budget of 31 to 33 left the legs less than 30 does. That did
+not matter until a hold's release came to need all an idle Free tick has left: at 32 and 33 it then
+took two to three times as many ticks. A budget now keeps back what it has above 30, up to four
+(`commitReserveFor`), so 31 to 34 all plan against 30. The record of a provider call may still use the
+whole window at every budget. From 30 to 33 the part not kept back is spent past the budget, and the
+worst case for each is 34 calls, as it was for the Free preset alone.
+
+**Accepted costs.** An add that never resumes is read on every lap until it is a day old. While one is
+there the cadence state is saved every minute, about 950 more rows a day than an idle store. With the
+bookmarks unreadable there is no place to resume from, so holds behind a long run of such adds wait
+for them to come back. No migration: both fields are optional, and an older release ignores them.

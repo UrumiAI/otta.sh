@@ -108,7 +108,7 @@
  *    if the slowest unit seen so far in that loop still fits, with the trailing
  *    reserve kept back. A leg stops between two guarded units, never inside one,
  *    and an advancing cursor moves only past rows actually handled;
- *  - what is NOT checked inside: the expiry legs' candidate LIST (bounded instead,
+ *  - what is NOT checked inside: the order expiry's candidate LIST (bounded instead,
  *    by asking the store for `batch + 1`), and the single calls of
  *    `prune-challenges` and the settings read. Each is one bounded read or write;
  *  - an email SEND is the one unit whose length someone else decides, so the
@@ -137,8 +137,8 @@
  * preset (QA saw legs deferred for hours), so a leg passed over `AGING_TICKS`
  * ticks in a row with work goes to the head of the next tick: no leg waits
  * without bound, however busy the others are. The deadline-free `UNPROMOTED_LEGS`
- * are the exception — and of those, `product-reconcile` still ages to the head of
- * the housekeeping, behind the money legs (#694). `cron-sweep-backlog.test.ts`
+ * normally stay behind the money legs. The three catalog and cart maintenance
+ * scans share a periodic lead when ordinary scheduling keeps passing them over. `cron-sweep-backlog.test.ts`
  * simulates a backlog in every leg and pins the numbers.
  *
  * AND THE SCANS KEEP THEIR OLD CADENCE. The task is due every minute now (the
@@ -197,6 +197,9 @@ import {
 	ORDER_KEYS_COLLECTION,
 	type CartCreateKeyDoc,
 	type CartDoc,
+	CartExpiryCursorError,
+	type CartExpiryPosition,
+	type QueryResult,
 	INVENTORY_COLLECTION,
 	normalizeInventoryDoc,
 	COUPON_REDEMPTIONS_COLLECTION,
@@ -280,13 +283,13 @@ import {
 	type ReconcileRows,
 } from "./product-reconcile.js";
 import {
-	COMMIT_WINDOW_EXEMPT_BUDGET,
 	isSweepQueryCeilingError,
 	MAX_COMMIT_WINDOW,
 	SweepQueryCeilingError,
 	type LegBudget,
 	type LegShare,
 	TickBudget,
+	unitQueriesFor,
 	WHOLE_TICK,
 } from "./tick-budget.js";
 
@@ -587,13 +590,10 @@ export function legReserveQueries(leg: SweepLeg): number {
 	return MAINTENANCE_LEGS.includes(leg) ? RESERVE_QUERIES : 1;
 }
 
-/** One unit of `leg` with its fixed entry reads, at the bite `queryBudget` gets — what
- *  the leg must have room for to start. */
-export function legStartCalls(leg: SweepLeg, queryBudget: number): number {
+/** One unit of the leg with the entry reads needed to start. */
+export function legStartCalls(leg: SweepLeg): number {
 	const costs = LEG_QUERY_COSTS[leg];
-	const entry =
-		leg === "expire-holds" ? expireHoldsEntry(batchesFor(queryBudget).expiry) : costs.entry;
-	return entry + costs.unit;
+	return costs.entry + costs.unit;
 }
 
 /**
@@ -868,9 +868,7 @@ const ORPHAN_ROW_READ_QUERIES =
  * and its month bump, the batched hold release and the intent stamp); they matter only until a loop has seen a real unit, after which
  * its gate uses the slowest observed. Without them a leg's first unit — and its
  * unchecked entry reads — would always be admitted, and on Workers Free one
- * `hold-intents` row alone is a third of the budget. `expire-holds` adds two calls
- * per listed candidate to its entry at run time (the cart page plus each cart's
- * reads).
+ * `hold-intents` row alone is a third of the budget.
  */
 export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonly unit: number }> =
 	{
@@ -883,7 +881,10 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 		// provider — `ctx.email`, plus one kv read of the "no provider" record
 		// (`EMAIL_AVAILABILITY_READS`).
 		"order-emails": { entry: EMAIL_AVAILABILITY_READS, unit: 4 + EMAIL_SEND_AND_RECORD_CALLS },
-		"expire-holds": { entry: 2, unit: 14 },
+		// Settings, one page and up to three reads to find the first hold. Later
+		// listing steps are gated. The 14-call flip can also archive one older
+		// SKU marker (two calls) and finish a dangling reserve key (one call).
+		"expire-holds": { entry: 5, unit: 17 },
 		// The flip, the email locator, the rollup delta, the batched hold release and
 		// the intent stamp: 13 for a one-line order (QA2 M2; it was 22), and 14 since the
 		// rollup event dirties its month document first (#572). A bigger order costs
@@ -966,14 +967,20 @@ export const LEG_QUERY_COSTS: Record<SweepLeg, { readonly entry: number; readonl
 	};
 
 /**
+ * What an ORDINARY hold expiry costs: the flip, and its share of the listing. The
+ * per-tick bite is sized from these (`batchesFor`), because they are what a backlog
+ * is made of. `LEG_QUERY_COSTS["expire-holds"].unit` is the dearest flip instead: it
+ * decides whether one may start, and sizing the bite from it would shrink every Paid
+ * tick for a case that is rare. The flip is measured in cron-leg-costs.test.ts.
+ */
+export const ORDINARY_HOLD_FLIP_CALLS = 14;
+const HOLD_LIST_CALLS = 2;
+
+/**
  * Most stale COD orders one tick cancels (ADR-0044 §6): a few, whatever the budget,
  * so lowering the window cancels a backlog over ticks rather than taking one whole.
  */
 export const COD_AUTO_CANCEL_BATCH = 10;
-
-/** What examining one cart in the hold listing costs, at most: the cart (already in
- *  the page), its reservations' liveness reads, and a heal write for a dead one. */
-const LIST_CANDIDATE_CALLS = 3;
 
 /**
  * How many lapsed pending orders the expiry's due check reads at most, listed or
@@ -1070,13 +1077,6 @@ function expiryBackoffCap(expiryLimit: number): number {
 	return Math.max(UnitBackoff.DEFAULT_MAX_ENTRIES, EXPIRY_SCAN_ORDERS - (expiryLimit + 1));
 }
 
-/** `expire-holds`' entry reads for a given bite: its fixed reads, plus two per
- *  listed candidate (it lists `batch + 1`). */
-function expireHoldsEntry(expiryBatch: number): number {
-	const listed = Number.isInteger(expiryBatch) && expiryBatch > 0 ? expiryBatch + 1 : 0;
-	return LEG_QUERY_COSTS["expire-holds"].entry + 2 * listed;
-}
-
 /**
  * The per-tick bites a query budget can afford, from the MEASURED costs: as many
  * units as the leg's share holds, each with its list read (about two calls per
@@ -1096,7 +1096,7 @@ export function batchesFor(queryBudget: number): {
 	lateRefunds: number;
 	intentCancels: number;
 } {
-	const holds = LEG_QUERY_COSTS["expire-holds"].unit + 2;
+	const holds = ORDINARY_HOLD_FLIP_CALLS + HOLD_LIST_CALLS;
 	const emails = LEG_QUERY_COSTS["order-emails"].unit;
 	const holdShare = LEG_SHARES["expire-holds"]?.queries ?? 1;
 	const emailShare = LEG_SHARES["order-emails"]?.queries ?? 1;
@@ -1183,13 +1183,7 @@ const IDLE_TICK_QUERIES = 8;
  * against this by a test, and refused below it on save and on read.
  */
 export function minimumQueryBudget(): number {
-	const floorBatch = batchesFor(1).expiry; // the smallest bite any budget gets
-	let needed = 0;
-	for (const leg of CRITICAL_LEGS) {
-		const costs = LEG_QUERY_COSTS[leg];
-		const entry = leg === "expire-holds" ? expireHoldsEntry(floorBatch) : costs.entry;
-		needed = Math.max(needed, entry + Math.max(1, costs.unit));
-	}
+	const needed = Math.max(...CRITICAL_LEGS.map(legStartCalls));
 	return TICK_OVERHEAD_QUERIES + needed + RESERVE_QUERIES;
 }
 
@@ -1471,6 +1465,10 @@ export async function runCommerceSweeps(
 			declaredIndexLayout(ctx.storage),
 		);
 	delete state.existed;
+	// A tick that moves the scan, or passes a leg over, saves the state. One that has not
+	// been saved for this long means saves are failing, and a place nothing can move
+	// would hide every hold before it. Start from the first page, as with no place saved.
+	if (!expiryPositionIsFresh(state.savedAt, now)) delete state.cartExpiryPosition;
 	const indexBuildHold =
 		queryBudget <= WORKERS_FREE_MAX_QUERY_BUDGET && state.indexBuildDay === nowIso.slice(0, 10);
 	const legs: Omit<SweepLegOutcome, "queries">[] = [];
@@ -1542,6 +1540,16 @@ export async function runCommerceSweeps(
 		if (!mergedStaysQuiet(first, outcome)) delete (legs[earlier] as { quiet?: true }).quiet;
 	};
 
+	const recordCeiling = (leg: SweepLeg, err: SweepQueryCeilingError, count: number): void => {
+		record({ leg, ok: true, count, incomplete: true });
+		stoppedAtCeiling.push(leg);
+		clearDeferral(leg);
+		console.warn(
+			`[otta] cron sweep ${leg} stopped at the tick's query ceiling (${String(err.ceiling)})` +
+				" part-way through a unit; it resumes next tick",
+		);
+	};
+
 	const run = async (
 		leg: SweepLeg,
 		realBody: (budget: LegBudget) => Promise<Omit<SweepLegOutcome, "leg" | "ok" | "queries">>,
@@ -1596,6 +1604,10 @@ export async function runCommerceSweeps(
 			try {
 				due = await budget.charge(leg, hooks.isDue);
 			} catch (err) {
+				if (isSweepQueryCeilingError(err)) {
+					recordCeiling(leg, err, hooks.extraCount?.() ?? 0);
+					return;
+				}
 				record(failedOutcome(leg, err));
 				reached.add(leg);
 				return;
@@ -1617,7 +1629,7 @@ export async function runCommerceSweeps(
 		const costs = LEG_QUERY_COSTS[leg];
 		// A malformed limit adds nothing here, so the leg STARTS and its use-case
 		// refuses the limit loudly — rather than a NaN quietly deferring it forever.
-		const entry = leg === "expire-holds" ? expireHoldsEntry(expiryLimit) : costs.entry;
+		const entry = costs.entry - (hooks.prepaidEntry?.() ?? 0);
 		// A share never shrinks a leg below ONE unit of its own work: on the Free
 		// preset one order expiry is most of a share, and a share smaller than that
 		// would refuse the leg on every tick, silently, forever.
@@ -1665,26 +1677,15 @@ export async function runCommerceSweeps(
 			}
 		} catch (err) {
 			if (isSweepQueryCeilingError(err)) {
-				// The backstop fired: this leg's unit cost more than its estimate. Not a
-				// failure — the call was refused before it was made, every write before it
-				// was a guarded unit — and the leg resumes next tick. Loud, because an
-				// estimate that is too low is a bug in LEG_QUERY_COSTS.
-				record({
+				recordCeiling(
 					leg,
-					ok: true,
-					count: doneBeforeRefusal + (hooks.extraCount?.() ?? 0),
-					incomplete: true,
-				});
-				stoppedAtCeiling.push(leg);
-				clearDeferral(leg);
-				console.warn(
-					`[otta] cron sweep ${leg} stopped at the tick's query ceiling (${String(err.ceiling)})` +
-						" part-way through a unit; it resumes next tick",
+					err,
+					(hooks.interruptedCount?.() ?? doneBeforeRefusal) + (hooks.extraCount?.() ?? 0),
 				);
 				return;
 			}
 			// One label, one catch — a leg that throws must not starve the rest.
-			record(failedOutcome(leg, err));
+			record({ ...failedOutcome(leg, err), count: hooks.interruptedCount?.() ?? 0 });
 			reached.add(leg);
 			console.error(`[otta] cron sweep ${leg} FAILED:`, err);
 			// A FAILED scan is stamped: retrying a broken full scan every minute would
@@ -1705,12 +1706,16 @@ export async function runCommerceSweeps(
 		hooks: LegHooks,
 	): Promise<void> => {
 		const costs = LEG_QUERY_COSTS[leg];
-		const entry = leg === "expire-holds" ? expireHoldsEntry(expiryLimit) : costs.entry;
+		const entry = costs.entry;
 		const legBudget = budget.leg(WHOLE_TICK, entry + costs.unit, legReserveQueries(leg));
 		if (!legBudget.canStart(entry, costs.unit)) return;
+		let doneBeforeRefusal = 0;
 		try {
 			const result = await budget.charge(leg, () => body(legBudget));
-			if (budget.wasRefused(leg)) throw new SweepQueryCeilingError(budget.ceiling(), leg);
+			if (budget.wasRefused(leg)) {
+				doneBeforeRefusal = result.count;
+				throw new SweepQueryCeilingError(budget.ceiling(), leg);
+			}
 			const outcome = { leg, ok: true, ...result, count: result.count };
 			record(outcome);
 			logOutcome(outcome);
@@ -1723,14 +1728,13 @@ export async function runCommerceSweeps(
 			}
 		} catch (err) {
 			if (isSweepQueryCeilingError(err)) {
-				stoppedAtCeiling.push(leg);
-				console.warn(
-					`[otta] cron sweep ${leg} stopped at the tick's query ceiling (${String(err.ceiling)})` +
-						" part-way through a unit; it resumes next tick",
-				);
+				recordCeiling(leg, err, hooks.interruptedCount?.() ?? doneBeforeRefusal);
 				return;
 			}
-			record({ ...failedOutcome(leg, err), count: hooks.extraCount?.() ?? 0 });
+			record({
+				...failedOutcome(leg, err),
+				count: (hooks.interruptedCount?.() ?? 0) + (hooks.extraCount?.() ?? 0),
+			});
 			console.error(`[otta] cron sweep ${leg} FAILED:`, err);
 			// An unreadable bookmark waits out the cadence in either pass.
 			if (MAINTENANCE_LEGS.includes(leg) && err instanceof BookmarkReadError) {
@@ -1849,17 +1853,58 @@ export async function runCommerceSweeps(
 		);
 	};
 
+	const expiredCartPageSize = Math.min(100, expiryLimit + 1);
+	let expiredCartPage: { input?: string; size: number; result: QueryResult<CartDoc> } | undefined;
+	let cartReleasesThisPass = 0;
+	let clearedCartCursor: true | undefined;
+	const resumeCartExpiry = (position: CartExpiryPosition | undefined): void => {
+		const next = parseCartExpiryPosition(position);
+		if (JSON.stringify(state.cartExpiryPosition) === JSON.stringify(next)) return;
+		state.cartExpiryPosition = next;
+		stateChanged = true;
+	};
+
+	const cartPagePrepaid = () =>
+		expiredCartPage !== undefined &&
+		expiredCartPage.input === state.cartExpiryPosition?.page &&
+		expiredCartPage.size === expiredCartPageSize &&
+		state.cartExpiryPosition?.direct !== true;
 	const expireHoldsLeg = async (): Promise<void> =>
 		await run(
 			"expire-holds",
 			async (legBudget) => {
-				// The parity gap, closed: ONE settings read per tick drives the TTL that
-				// both the cart hold and this sweep are measured against.
+				cartReleasesThisPass = 0;
 				const limit = batchLeft("expire-holds", expiryLimit);
 				if (limit === 0) return { count: 0 };
+				const firstPage = cartPagePrepaid() ? expiredCartPage?.result : undefined;
+				expiredCartPage = undefined;
 				const settings = await stores.settingsStore.get();
-				return batchOutcome(
-					await expireHoldsBatch(
+				const unit = LEG_QUERY_COSTS["expire-holds"].unit;
+				const canList = legBudget.gate();
+				const untried = new Map<string, CartExpiryPosition>();
+				let interruptedFlip: CartExpiryPosition | undefined;
+				let attempts = 0;
+				const scan: NonNullable<Parameters<typeof stores.cartStore.listExpired>[4]> = {
+					position: state.cartExpiryPosition,
+					pageSize: expiredCartPageSize,
+					afterCandidate: untried,
+					isRefusal: isSweepQueryCeilingError,
+					clearedCursor: clearedCartCursor,
+					canReadMore: (candidates) => {
+						// Room is kept to flip every hold already found: a listing that spends it only
+						// finds the same holds again next tick. Checked here as well because the
+						// learned gate clamps its estimate to its starting room.
+						const calls = 1 + candidates * unit;
+						if (calls > Math.min(legBudget.remainingQueries(), budget.headroom())) {
+							legBudget.stopped = true;
+							return false;
+						}
+						return canList(calls);
+					},
+				};
+				clearedCartCursor = undefined;
+				try {
+					const result = await expireHoldsBatch(
 						{
 							cartStore: stores.cartStore,
 							inventoryStore: stores.inventory,
@@ -1870,36 +1915,84 @@ export async function runCommerceSweeps(
 						now,
 						{
 							limit,
-							shouldContinue: legBudget.gate(0, LEG_QUERY_COSTS["expire-holds"].unit),
-							// The candidate list's own bound: each cart it examines costs a call
-							// or three, and a run of carts that yield nothing must not be read in
-							// full. Its own gate, so list rows are not mistaken for flips. Sized
-							// to the candidate, not to a candidate AND a flip (QA2 M2): on the Free
-							// preset that left room to examine one cart a tick, so a run of dead
-							// carts ahead of a live hold took a tick each. A dead cart the list
-							// examines is HEALED out of the index — progress, not waste — and a
-							// live hold it finds with no room left to flip is flipped next tick,
-							// when it is the first candidate.
-							shouldContinueListing: legBudget.gate(0, LIST_CANDIDATE_CALLS),
+							shouldContinue: legBudget.gate(0, unit),
+							listExpired: (at, cutoff, listing) =>
+								stores.cartStore.listExpired(at, cutoff, listing, firstPage, scan),
+							expireHold: async (id, at, cutoff) => {
+								const position = untried.get(id);
+								untried.delete(id);
+								attempts++;
+								try {
+									const won = await stores.cartStore.expireHold(id, at, cutoff);
+									if (won) cartReleasesThisPass++;
+									return won;
+								} catch (err) {
+									if (isSweepQueryCeilingError(err)) interruptedFlip = position;
+									throw err;
+								}
+							},
+							shouldContinueListing: (calls = 1, candidates = 0) =>
+								canList(calls + candidates * unit),
 						},
-					),
-					(count) => noteUnits("expire-holds", count, legBudget),
-					// A list the budget cut short reads as "drained" to the use-case (it got
-					// a short list); it is not — more carts may be lapsed behind it.
-					legBudget.stopped,
-				);
+					);
+					return batchOutcome(result, undefined, scan.incomplete === true || legBudget.stopped);
+				} finally {
+					const rejected = scan.rejectedPage;
+					const usable = (position: CartExpiryPosition) =>
+						rejected === undefined ||
+						(position.page !== rejected.input && position.suffix?.next !== rejected.input);
+					let pending = interruptedFlip ?? [...untried.values()].find(usable);
+					if (interruptedFlip?.suffix !== undefined && !usable(interruptedFlip)) {
+						// Replay the interrupted entry and its remaining IDs, then wrap.
+						pending = {
+							...interruptedFlip,
+							page: undefined,
+							direct: true,
+							suffix: { ids: interruptedFlip.suffix.ids, terminal: true },
+						};
+					}
+					resumeCartExpiry(
+						pending === undefined ? scan.position : { ...pending, after: undefined },
+					);
+					if (scan.error instanceof CartExpiryCursorError) reportCartCursorReset(scan.error);
+					else if (scan.error !== undefined) {
+						console.error(
+							"[otta] cron sweep expire-holds could not read or mark a cart or entry:",
+							scan.error,
+						);
+					}
+					noteUnits("expire-holds", attempts, legBudget);
+					if (attempts >= limit) stoppedByBudget.delete("expire-holds");
+				}
 			},
 			{
-				// One indexed read: does any cart's derived hold deadline say "lapsed"? The
-				// listing then decides which holds really can be expired (and heals a dead
-				// cart's index so it stops matching).
-				isDue: async () =>
-					(
-						await collectionOf(storage, CARTS_COLLECTION).query({
-							where: { holdExpiresAt: { lte: nowIso } },
-							limit: 1,
-						})
-					).items.length > 0,
+				isDue: async () => {
+					const position = state.cartExpiryPosition;
+					if (position?.direct === true) return true;
+					try {
+						expiredCartPage = {
+							input: position?.page,
+							size: expiredCartPageSize,
+							result: await stores.cartStore.readExpiryPage(
+								nowIso,
+								expiredCartPageSize,
+								position?.page,
+							),
+						};
+					} catch (err) {
+						if (!(err instanceof CartExpiryCursorError)) throw err;
+						reportCartCursorReset(err);
+						clearedCartCursor = true;
+						resumeCartExpiry(undefined);
+						return true;
+					}
+					if (position?.suffix !== undefined || expiredCartPage.result.items.length > 0)
+						return true;
+					resumeCartExpiry(undefined);
+					return false;
+				},
+				prepaidEntry: () => (cartPagePrepaid() ? 1 : 0),
+				interruptedCount: () => cartReleasesThisPass,
 			},
 		);
 
@@ -2092,7 +2185,7 @@ export async function runCommerceSweeps(
 	// budget that cannot hold that plus one late-refund unit is one where that leg
 	// can never run behind the others — so there, and only there, it leads.
 	const lateRefundsMustLead =
-		queryBudget <
+		unitQueriesFor(queryBudget) <
 		IDLE_TICK_QUERIES +
 			1 +
 			LEG_QUERY_COSTS["late-refunds"].entry +
@@ -2513,8 +2606,17 @@ export async function runCommerceSweeps(
 	}
 
 	const order = tickOrder(state.waits);
+	let maintenanceLead: SweepLeg | undefined;
 	for (const leg of order) {
-		if (leg === "cancel-intents" || leg === starving) continue;
+		if (leg === "cancel-intents" || leg === starving || leg === maintenanceLead) continue;
+		if (leg === "expire-holds" && stateReadable && !leadsThisTick && urgentLegsDrained(legs)) {
+			maintenanceLead = nextMaintenanceLead(state, now, budget.leg(WHOLE_TICK));
+			if (maintenanceLead !== undefined) {
+				await runLeg(maintenanceLead);
+				state.lastMaintenanceLead = nowIso;
+				stateChanged = true;
+			}
+		}
 		await runLeg(leg);
 	}
 
@@ -2555,7 +2657,9 @@ export async function runCommerceSweeps(
 	}
 
 	budget.finishLegs();
-	if (stateReadable && stateChanged) await cursors.write(STATE_CURSOR, JSON.stringify(state));
+	if (stateReadable && stateChanged) {
+		await cursors.write(STATE_CURSOR, JSON.stringify({ ...state, savedAt: nowIso }));
+	}
 	// After the state write, so the line's total is the tick's whole spend.
 	logTick(budget, legs, deferredByBudget, stoppedAtCeiling);
 
@@ -2622,6 +2726,53 @@ export function tickOrder(waits: Partial<Record<SweepLeg, number>>): SweepLeg[] 
 	const at = rest.findIndex((leg) => rank(leg) >= rank(HOUSEKEEPING_FROM));
 	const head = at === -1 ? rest.length : at;
 	return [...aged, ...rest.slice(0, head), ...agedHousekeeping, ...rest.slice(head)];
+}
+
+/**
+ * A persistent cart scan can consume its allowance without releasing stock.
+ * Give the longest-waiting due maintenance scan an occasional turn before cart
+ * expiry once the earlier urgent legs drain. The cart starvation guard still
+ * takes precedence, and the intervening minutes use the ordinary order.
+ */
+const MAINTENANCE_LEADS = ["product-reconcile", "product-orphans", "prune-carts"] as const;
+const MAINTENANCE_LEAD_INTERVAL_MS = 4 * 60_000;
+
+/** A saved cart position this old, with the state not saved again since, is dropped. */
+const EXPIRY_POSITION_MAX_AGE_MS = 5 * 60_000;
+
+/**
+ * Whether the state was saved less than `EXPIRY_POSITION_MAX_AGE_MS` from `now`. A
+ * stamp a little ahead (another isolate's clock, a minute replayed) is as good as one
+ * behind. One further ahead is not: while saves fail it would keep the position trusted
+ * until the clock caught up. No stamp, or one that is not a date, is never fresh.
+ */
+function expiryPositionIsFresh(savedAt: string | undefined, now: Date): boolean {
+	return Math.abs(now.getTime() - Date.parse(savedAt ?? "")) < EXPIRY_POSITION_MAX_AGE_MS;
+}
+
+function urgentLegsDrained(legs: readonly Omit<SweepLegOutcome, "queries">[]): boolean {
+	return (["cancel-intents", "expire-orders", "order-emails", "hold-intents"] as const).every(
+		(leg) =>
+			legs.some(
+				(entry) => entry.leg === leg && entry.deferred !== true && entry.incomplete !== true,
+			),
+	);
+}
+
+function nextMaintenanceLead(
+	state: SweepState,
+	now: Date,
+	budget: LegBudget,
+): SweepLeg | undefined {
+	const last = Date.parse(state.lastMaintenanceLead ?? "");
+	const elapsed = now.getTime() - last;
+	if (elapsed >= 0 && elapsed < MAINTENANCE_LEAD_INTERVAL_MS) return undefined;
+	return MAINTENANCE_LEADS.filter(
+		(leg) =>
+			(state.waits[leg] ?? 0) >= STARVING_TICKS &&
+			isDue(state.lastRun[leg], now) &&
+			budget.canStart(legStartCalls(leg), 0),
+	).toSorted((a, b) => (state.waits[b] ?? 0) - (state.waits[a] ?? 0))[0];
 }
 
 /** The leg the starvation guard puts ahead of `cancel-intents` this tick, if any:
@@ -2751,12 +2902,13 @@ function countClaims<S extends object>(store: S, onClaim: () => void): S {
 
 /**
  * The context the tick runs on: the host's, with every storage, kv and egress
- * call counted against the query budget first. Built on the host context as a
- * PROTOTYPE so every other member (`cron`, and whatever a future host adds) reads
- * through unchanged.
+ * call counted against the query budget first. Every one but egress is timed too: the
+ * budget prices a storage unit at what storage costs, never at a provider's wait. Built
+ * on the host context as a PROTOTYPE so every other member (`cron`, and whatever a
+ * future host adds) reads through unchanged.
  */
 function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext {
-	const counted = <T extends object>(target: T): T =>
+	const counted = <T extends object>(target: T, timed = true): T =>
 		new Proxy(target, {
 			get(inner, prop, receiver) {
 				// The storage guard's repair walk reads past the meter (review A2): the
@@ -2768,7 +2920,8 @@ function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext 
 				if (typeof value !== "function") return value;
 				return (...args: unknown[]) => {
 					budget.countQuery();
-					return (value as (...a: unknown[]) => unknown).apply(inner, args);
+					const call = () => (value as (...a: unknown[]) => unknown).apply(inner, args);
+					return timed ? budget.timeStoreCall(call) : call();
 				};
 			},
 		});
@@ -2792,18 +2945,24 @@ function countingContext(ctx: PluginContext, budget: TickBudget): PluginContext 
 			: {
 					async get(collection, id) {
 						charge(CONTENT_MISS_QUERIES);
-						const doc = await reader.get(collection, id);
+						const doc = await budget.timeStoreCall(
+							() => reader.get(collection, id),
+							CONTENT_READ_QUERIES,
+						);
 						if (doc !== null) charge(CONTENT_READ_QUERIES - CONTENT_MISS_QUERIES);
 						return doc;
 					},
 					list(collection, listOptions) {
 						charge(CONTENT_LIST_QUERIES);
-						return reader.list(collection, listOptions);
+						return budget.timeStoreCall(
+							() => reader.list(collection, listOptions),
+							CONTENT_LIST_QUERIES,
+						);
 					},
 				};
 	return Object.assign(Object.create(ctx) as PluginContext, {
 		kv: counted(ctx.kv),
-		http: counted(ctx.http),
+		http: counted(ctx.http, false),
 		...(storage === undefined ? {} : { storage }),
 		...(content === undefined ? {} : { content }),
 	});
@@ -3004,9 +3163,13 @@ interface LegHooks {
 	/** The due check is the leg's own work list, which its body needs anyway — so
 	 *  it is always asked (the "deferred last tick" shortcut saves nothing). */
 	readonly cheapDueCheck?: boolean;
+	/** Entry calls already charged by the due check and reused by the body. */
+	readonly prepaidEntry?: () => number;
 	/** Units a step outside the leg's body completed for it this tick (counted in
 	 *  its outcome, run or deferred). */
 	readonly extraCount?: () => number;
+	/** Successful units observed before the body exited exceptionally. */
+	readonly interruptedCount?: () => number;
 }
 
 /** An order part-way through its by-sku pointers: go on `from` this one of its distinct
@@ -3025,6 +3188,12 @@ interface SweepState {
 	/** The last few orders whose expiry flip threw, by id (#478): the durable half
 	 *  of the expiry back-off, and what the leg's alert counts. */
 	expiryFailures: Record<string, ExpiryFailure>;
+	/** Resume a bounded cart scan interrupted behind claims with pending writes. */
+	cartExpiryPosition?: CartExpiryPosition;
+	/** When a maintenance scan last went ahead of the cart scan (`nextMaintenanceLead`). */
+	lastMaintenanceLead?: string;
+	/** When this state was last saved: how old `cartExpiryPosition` can be. */
+	savedAt?: string;
 	/** Where `cod-auto-cancel`'s walk stands (ADR-0044): past every order it judged
 	 *  — one it SKIPPED (cash on file and flagged, a failed coupon release) included,
 	 *  so a skipped order at the head never blocks the younger ones behind it on a
@@ -3131,6 +3300,74 @@ const emptyState = (): SweepState => ({
 	expiryFailures: {},
 });
 
+function reportCartCursorReset(err: CartExpiryCursorError): void {
+	console.warn("[otta] cron sweep expire-holds restarted its listing:", err.message);
+}
+
+const CART_EXPIRY_POSITION_BYTES = 16_384;
+
+function boundedText(value: unknown, max: number): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= max;
+}
+
+function invalidCartExpiryPosition(
+	reason: string,
+	fallback?: CartExpiryPosition,
+): CartExpiryPosition | undefined {
+	console.warn(`[otta] cron sweep expire-holds ignored its saved position: ${reason}`);
+	return fallback;
+}
+
+function parseCartExpiryPosition(value: unknown): CartExpiryPosition | undefined {
+	if (value === undefined) return undefined;
+
+	if (typeof value !== "object" || value === null)
+		return invalidCartExpiryPosition("invalid position");
+	const { page, cartId, claim, line, after, suffix, direct } = value as Record<string, unknown>;
+	if (
+		(page !== undefined && !boundedText(page, 4096)) ||
+		(cartId !== undefined && !boundedText(cartId, 1024)) ||
+		(claim !== undefined && !boundedText(claim, CART_EXPIRY_POSITION_BYTES)) ||
+		(line !== undefined && !boundedText(line, CART_EXPIRY_POSITION_BYTES)) ||
+		(claim !== undefined && line !== undefined) ||
+		(cartId === undefined && (claim !== undefined || line !== undefined)) ||
+		(after !== undefined && (after !== true || (line === undefined && claim === undefined))) ||
+		(page === undefined && cartId === undefined)
+	)
+		return invalidCartExpiryPosition("invalid page, cart or entry");
+	const legacy: CartExpiryPosition = { page, cartId, claim, line, after };
+	const fits = (position: unknown) =>
+		new TextEncoder().encode(JSON.stringify(position)).byteLength <= CART_EXPIRY_POSITION_BYTES;
+	if (!fits(legacy)) return invalidCartExpiryPosition("position exceeds its byte limit");
+	if (suffix === undefined && direct === undefined) return legacy;
+	if (typeof suffix !== "object" || suffix === null || (direct !== undefined && direct !== true)) {
+		return invalidCartExpiryPosition("invalid saved suffix", legacy);
+	}
+	const { ids, next, terminal } = suffix as Record<string, unknown>;
+	if (
+		!Array.isArray(ids) ||
+		ids.length < 1 ||
+		ids.length > 100 ||
+		!ids.every((id): id is string => boundedText(id, 1024)) ||
+		new Set(ids).size !== ids.length ||
+		ids[0] !== cartId ||
+		(next === undefined
+			? terminal !== true
+			: !boundedText(next, 4096) || terminal !== undefined || next === page)
+	)
+		return invalidCartExpiryPosition("invalid saved suffix", legacy);
+	if (!fits(value)) return invalidCartExpiryPosition("saved suffix exceeds its byte limit", legacy);
+	return {
+		...legacy,
+		suffix: {
+			ids,
+			next: typeof next === "string" ? next : undefined,
+			terminal: terminal === true ? true : undefined,
+		},
+		direct,
+	};
+}
+
 /** An absent or garbled state only makes every scan due and resets the streaks —
  *  the same "a lost cursor costs a re-read" rule as every other cursor here. REJECTS
  *  when it cannot be read, which is neither. */
@@ -3151,6 +3388,9 @@ async function readState(cursors: SweepCursorStore): Promise<SweepState> {
 			indexBuildDay,
 			codAutoCancelCursor,
 			skuIndexPart,
+			cartExpiryPosition,
+			lastMaintenanceLead,
+			savedAt,
 		} = parsed as {
 			lastRun?: unknown;
 			deferrals?: unknown;
@@ -3160,12 +3400,18 @@ async function readState(cursors: SweepCursorStore): Promise<SweepState> {
 			indexBuildDay?: unknown;
 			codAutoCancelCursor?: unknown;
 			skuIndexPart?: unknown;
+			cartExpiryPosition?: unknown;
+			lastMaintenanceLead?: unknown;
+			savedAt?: unknown;
 		};
 		if (typeof indexLayout === "string") state.indexLayout = indexLayout;
+		if (typeof lastMaintenanceLead === "string") state.lastMaintenanceLead = lastMaintenanceLead;
+		if (typeof savedAt === "string") state.savedAt = savedAt;
 		const codCursor = parseCodCursor(codAutoCancelCursor);
 		if (codCursor !== undefined) state.codAutoCancelCursor = codCursor;
 		const part = parseSkuIndexPart(skuIndexPart);
 		if (part !== undefined) state.skuIndexPart = part;
+		state.cartExpiryPosition = parseCartExpiryPosition(cartExpiryPosition);
 		if (typeof indexBuildDay === "string") state.indexBuildDay = indexBuildDay;
 		state.expiryFailures = parseExpiryFailures(expiryFailures);
 		for (const leg of SWEEP_LEGS) {
@@ -4504,9 +4750,9 @@ const REPORTING_REFRESH_ENTRY_CALLS = 4;
  */
 export function reportingDayBuildUnits(queryBudget: number): number {
 	const share = LEG_SHARES["reporting-heal"]?.queries ?? 1;
-	const unitQueries =
-		queryBudget > COMMIT_WINDOW_EXEMPT_BUDGET ? queryBudget - MAX_COMMIT_WINDOW : queryBudget;
-	return reconcileUnitsFor(Math.floor(unitQueries * share) - REPORTING_REFRESH_ENTRY_CALLS);
+	return reconcileUnitsFor(
+		Math.floor(unitQueriesFor(queryBudget) * share) - REPORTING_REFRESH_ENTRY_CALLS,
+	);
 }
 
 /**

@@ -79,6 +79,7 @@ import {
 	legStartCalls,
 	MAINTENANCE_LEGS,
 	NEVER_AHEAD_OF_CANCELS,
+	ORDINARY_HOLD_FLIP_CALLS,
 	PRODUCT_ORPHAN_DELETE_CALLS,
 	REPORTING_LINES_BUILD_CALLS,
 	REPORTING_MONTH_BUILD_CALLS,
@@ -359,6 +360,8 @@ describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 		});
 		const now = new Date().toISOString();
 		const used = await cost(() => s.cartStore.expireHold(held.reservationId, now, now));
+		// What the per-tick bite is sized from; the gate's estimate is the dearest flip.
+		expect(used).toBe(ORDINARY_HOLD_FLIP_CALLS);
 		expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
 	});
 
@@ -434,10 +437,9 @@ describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 		},
 	);
 
-	// ABOVE the leg's first-unit estimate, like the coupon case below: that is the
-	// common flip, and the gate learns a dearer unit from the first one it sees. A
-	// tick that runs out inside this one loses nothing. The archive, the expiry token
-	// and the release are each durable, and the next tick completes the rest.
+	// Two calls more than an ordinary flip, and inside the estimate: a tick only starts
+	// a flip it can finish. If one is cut short anyway, the archive, the expiry token and
+	// the release are each durable, and the next tick completes the rest.
 	test("expire-holds: a hold flip that first archives another hold's decision on the SKU", async () => {
 		const { s, sku, reservationId } = await oldHold("FLIP-OLDER", "attached line");
 		const other = await s.inventory.reserve(toSku(sku), 1, idempotencyKey("cost-flip-older-2"));
@@ -455,7 +457,44 @@ describe("one real unit of each leg fits its LEG_QUERY_COSTS estimate", () => {
 		expect(stock?.pendingSettlements).toBeUndefined();
 		expect(stock?.onHand).toBe(4);
 		expect(used).toBe(FLIP_WITH_OLDER_DECISION_UNIT);
-		expect(used).toBeGreaterThan(LEG_QUERY_COSTS["expire-holds"].unit);
+		expect(used).toBeLessThanOrEqual(LEG_QUERY_COSTS["expire-holds"].unit);
+	});
+
+	// The estimate itself: the same flip for an add that stopped before it recorded its
+	// reserve's outcome, which the release also has to finish.
+	test("expire-holds: the dearest flip is the estimate", async () => {
+		const s = counted();
+		const sku = "COST-FLIP-DEAREST";
+		const cartId = await s.cartStore.create(currency("USD"));
+		await s.inventory.seedOnHand(toSku(sku), 5);
+		const other = await s.inventory.reserve(toSku(sku), 1, idempotencyKey("cost-dearest-other"));
+		if (!other.ok) throw new Error(other.reason);
+		await stopBeforeWrite(RESERVATION_INDEX_COLLECTION, () =>
+			s.inventory.commit(other.reservationId),
+		);
+		const key = idempotencyKey(`${cartId}:cost-dearest`);
+		await s.cartStore.claimMutation({ key, cartId, kind: "add" });
+		let keyWrites = 0;
+		beforeCall = async (name, method) => {
+			if (name !== RESERVATION_KEYS_COLLECTION || method !== "compareAndSet") return;
+			if (++keyWrites === 2) throw new Error("stopped here");
+		};
+		try {
+			await expect(s.inventory.reserve(toSku(sku), 1, key)).rejects.toThrow("stopped here");
+		} finally {
+			beforeCall = null;
+		}
+		const keys = collectionOf<ReservationKeyDoc>(storage, RESERVATION_KEYS_COLLECTION);
+		const claim = await keys.get(key);
+		if (claim?.state !== "claimed") throw new Error("the reserve must still be unrecorded");
+		const now = new Date(Date.now() + HOUR_MS).toISOString();
+		const used = await cost(async () => {
+			expect(await s.cartStore.expireHold(claim.reservationId, now, now)).toBe(true);
+		});
+		const stock = await collectionOf<InventoryDoc>(storage, INVENTORY_COLLECTION).get(sku);
+		expect(stock).toMatchObject({ onHand: 4 });
+		expect(stock?.pendingSettlements).toBeUndefined();
+		expect(used).toBe(LEG_QUERY_COSTS["expire-holds"].unit);
 	});
 
 	test.each([
@@ -1489,15 +1528,13 @@ describe("the cost table against the Workers Free preset (review of QA2 M2)", ()
 			// fit ALONE in an idle Free tick, and otherwise waits for one.
 			if (UNPROMOTED_LEGS.includes(leg)) {
 				expect(
-					IDLE_FREE_TICK + legStartCalls(leg, FREE) + legReserveQueries(leg),
+					IDLE_FREE_TICK + legStartCalls(leg) + legReserveQueries(leg),
 					leg,
 				).toBeLessThanOrEqual(FREE);
 				continue;
 			}
 			const own =
-				(MAINTENANCE_LEGS.includes(leg) ? 0 : 1) +
-				legStartCalls(leg, FREE) +
-				legReserveQueries(leg);
+				(MAINTENANCE_LEGS.includes(leg) ? 0 : 1) + legStartCalls(leg) + legReserveQueries(leg);
 			if (fixed + cancel + own <= FREE) continue;
 			// Never ahead of the cancels (ADR-0044's auto-cancel): it must fit behind an
 			// IDLE cancel — its one due check — where aging places it once cancels drain.
@@ -1521,9 +1558,7 @@ describe("the cost table against the Workers Free preset (review of QA2 M2)", ()
 		const ordinaryCancel = 1 + LEG_QUERY_COSTS["cancel-intents"].entry + ORDINARY_CANCEL_UNIT;
 		for (const leg of ["expire-orders", "sku-transfers"] as const) {
 			const own =
-				(MAINTENANCE_LEGS.includes(leg) ? 0 : 1) +
-				legStartCalls(leg, FREE) +
-				legReserveQueries(leg);
+				(MAINTENANCE_LEGS.includes(leg) ? 0 : 1) + legStartCalls(leg) + legReserveQueries(leg);
 			expect(fixed + ordinaryCancel + own, leg).toBeLessThanOrEqual(FREE);
 		}
 	});
