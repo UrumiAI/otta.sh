@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
 	addLine,
+	type AddLineResult,
 	type CartDeps,
 	cartMutationKey,
 	createCart,
@@ -11,8 +12,8 @@ import {
 	updateLine,
 } from "../cart/use-cases.js";
 import { currency } from "../money/cents.js";
-import { idempotencyKey, orderId as brandOrderId, sku } from "../money/ids.js";
-import type { UpsertLineInput } from "../ports/cart-store.js";
+import { type IdempotencyKey, idempotencyKey, orderId as brandOrderId, sku } from "../money/ids.js";
+import type { CartLine, UpsertLineInput } from "../ports/cart-store.js";
 import { RecordingLogger } from "./recording-logger.js";
 
 export interface CartStoreHarness {
@@ -510,7 +511,9 @@ export function cartStoreContract(
 			const again = await addLine(deps, cartId, sku("SKU-1"), null, 1, idempotencyKey("k2"));
 			expect(again).toEqual({ ok: false, reason: "QTY_TOO_LARGE" });
 			// Refused before the claim: nothing in the ledger under the key.
-			expect(await deps.cartStore.recordedMutation(idempotencyKey("k2"))).toBeNull();
+			expect(
+				await deps.cartStore.recordedMutation(cartMutationKey(cartId, idempotencyKey("k2"))),
+			).toBeNull();
 			expect(await h.onHand("SKU-1")).toBe(10_000);
 			const cart = await getCart(deps, cartId);
 			expect(cart?.lines).toHaveLength(1);
@@ -527,7 +530,9 @@ export function cartStoreContract(
 			if (!(await add(10_000, "k1")).ok) throw new Error("seed add must succeed");
 
 			expect(await add(10_000, "k2")).toEqual({ ok: false, reason: "QTY_TOO_LARGE" });
-			expect(await deps.cartStore.recordedMutation(idempotencyKey("k2"))).toBeNull();
+			expect(
+				await deps.cartStore.recordedMutation(cartMutationKey(cartId, idempotencyKey("k2"))),
+			).toBeNull();
 			expect((await getCart(deps, cartId))?.lines[0]?.qty).toBe(10_000);
 		});
 
@@ -552,7 +557,9 @@ export function cartStoreContract(
 			expect(await addLine(deps, cartId, sku("SKU-1"), null, 10_001, idempotencyKey("k1"))).toEqual(
 				{ ok: false, reason: "QTY_TOO_LARGE" },
 			);
-			expect(await deps.cartStore.recordedMutation(idempotencyKey("k1"))).toBeNull();
+			expect(
+				await deps.cartStore.recordedMutation(cartMutationKey(cartId, idempotencyKey("k1"))),
+			).toBeNull();
 			expect((await getCart(deps, cartId))?.lines).toHaveLength(0);
 			expect(await h.onHand("SKU-1")).toBe(20_000);
 
@@ -561,9 +568,142 @@ export function cartStoreContract(
 			expect(await updateLine(deps, cartId, add.line.lineId, 10_001, idempotencyKey("k3"))).toEqual(
 				{ ok: false, reason: "QTY_TOO_LARGE" },
 			);
-			expect(await deps.cartStore.recordedMutation(idempotencyKey("k3"))).toBeNull();
+			expect(
+				await deps.cartStore.recordedMutation(cartMutationKey(cartId, idempotencyKey("k3"))),
+			).toBeNull();
 			expect((await getCart(deps, cartId))?.lines[0]?.qty).toBe(2);
 			expect(await h.onHand("SKU-1")).toBe(19_998);
+		});
+
+		test("generated quantity-cap refusals preserve stock and allow same-key retries", async () => {
+			const h = await makeHarness();
+			const seed = 806098;
+			let state = seed;
+			// Park–Miller keeps this published contract dependency-free in every runtime.
+			// The largest possible intermediate product stays below MAX_SAFE_INTEGER.
+			const draw = (min: number, max: number): number => {
+				state = (state * 48271) % 2147483647;
+				return min + (state % (max - min + 1));
+			};
+
+			for (let trial = 0; trial < 12; trial++) {
+				const cap = draw(4, 96);
+				const start = draw(1, cap - 1);
+				const excess = draw(1, start);
+				const kind = trial % 2 === 0 ? "physical" : "digital";
+				const name = sku(`cap-SKU-${trial}`);
+				const stock = 3 * cap;
+				const deps = { ...h.deps, maxLineQty: cap };
+				await h.seedStock(name, stock);
+				const cartId = await createCart(deps, USD);
+				const context = `seed ${seed}, trial ${trial + 1}, ${kind}, cap ${cap}, start ${start}, excess ${excess}`;
+				const firstKey = idempotencyKey("first-add");
+				const mergeKey = idempotencyKey("merged-add");
+				const adjustKey = idempotencyKey("direct-adjust");
+				const add = (qty: number, key: IdempotencyKey) =>
+					addLine(deps, cartId, name, null, qty, key, kind);
+				const recorded = (key: IdempotencyKey) =>
+					deps.cartStore.recordedMutation(cartMutationKey(cartId, key));
+
+				const expectState = async (operation: string, line: CartLine | null) => {
+					const cart = await deps.cartStore.get(cartId);
+					expect(cart?.lines, `${context}, ${operation}: persisted lines`).toEqual(
+						line === null ? [] : [line],
+					);
+					const held = kind === "physical" ? (line?.qty ?? 0) : 0;
+					expect(await h.onHand(name), `${context}, ${operation}: on-hand stock`).toBe(
+						stock - held,
+					);
+				};
+
+				const expectRefusal = async (
+					operation: string,
+					result: AddLineResult,
+					key: IdempotencyKey,
+					line: CartLine | null,
+				) => {
+					expect(result, `${context}, ${operation}: refusal reason`).toEqual({
+						ok: false,
+						reason: "QTY_TOO_LARGE",
+					});
+					expect(
+						await recorded(key),
+						`${context}, ${operation}: refused key has no record`,
+					).toBeNull();
+					await expectState(operation, line);
+				};
+
+				const expectSuccess = async (
+					operation: string,
+					result: AddLineResult,
+					key: IdempotencyKey,
+					mutationKind: "add" | "adjust",
+					qty: number,
+					previous?: CartLine,
+				) => {
+					expect(result.ok, `${context}, ${operation}: same-key retry succeeds`).toBe(true);
+					if (!result.ok) throw new Error(`${context}, ${operation}: ${result.reason}`);
+					const line = { ...result.line };
+					expect(line, `${context}, ${operation}: resulting line and reservation`).toMatchObject({
+						cartId,
+						sku: name,
+						qty,
+						reservationId: kind === "physical" ? expect.any(String) : null,
+						reservationState: kind === "physical" ? "held" : null,
+					});
+					if (previous !== undefined) {
+						expect(line.lineId, `${context}, ${operation}: same line`).toBe(previous.lineId);
+						expect(line.reservationId, `${context}, ${operation}: same reservation`).toBe(
+							previous.reservationId,
+						);
+					}
+					expect(
+						await recorded(key),
+						`${context}, ${operation}: completed scoped record`,
+					).toMatchObject({
+						cartId,
+						kind: mutationKind,
+						completed: true,
+						lineId: line.lineId,
+						resultingQty: qty,
+					});
+					await expectState(operation, line);
+					return line;
+				};
+
+				await expectRefusal("first add", await add(cap + excess, firstKey), firstKey, null);
+				const first = await expectSuccess(
+					"first add",
+					await add(start, firstKey),
+					firstKey,
+					"add",
+					start,
+				);
+				await expectRefusal(
+					"merged add",
+					await add(cap - start + excess, mergeKey),
+					mergeKey,
+					first,
+				);
+				const merged = await expectSuccess(
+					"merged add",
+					await add(cap - start, mergeKey),
+					mergeKey,
+					"adjust",
+					cap,
+					first,
+				);
+				const adjust = (qty: number) => updateLine(deps, cartId, merged.lineId, qty, adjustKey);
+				await expectRefusal("direct adjust", await adjust(cap + excess), adjustKey, merged);
+				await expectSuccess(
+					"direct adjust",
+					await adjust(cap - 1),
+					adjustKey,
+					"adjust",
+					cap - 1,
+					merged,
+				);
+			}
 		});
 
 		test("re-adding a digital sku adds to its line and reserves nothing", async () => {
