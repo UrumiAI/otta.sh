@@ -3374,6 +3374,21 @@ export function storefrontCommerceClientContract(tier: CommerceClientTier): void
 		// into the contract that exists to be free of it.
 
 		test("a garbage watermark is refused on the product upsert, and nothing is written", async () => {
+			// A shape-valid date that never existed would also poison lexical ordering.
+			for (const year of [1900, 2000, 2026, 2100, 9999]) {
+				for (const month of [2, 4, 6, 9, 11]) {
+					const day = new Date(Date.UTC(year, month, 0)).getUTCDate() + 1;
+					const contentUpdatedAt = `${year}-${String(month).padStart(2, "0")}-${day}T00:00:00.000Z`;
+					await expectRejectedInput(
+						client.upsertProductCommerce(
+							"prod-bnd-wm",
+							{ contentUpdatedAt },
+							`wm-${year}-${month}`,
+						),
+						"contentUpdatedAt",
+					);
+				}
+			}
 			await expectRejectedInput(
 				client.upsertProductCommerce(
 					"prod-bnd-wm",

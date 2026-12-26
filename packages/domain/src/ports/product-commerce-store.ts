@@ -555,7 +555,9 @@ export interface ProductCommerce {
 	 *
 	 * A write that DOES move it moves it STRICTLY forward (`nextWatermark`, issue
 	 * #707): two writes in one millisecond never share a stamp, so a writer still
-	 * holding the earlier one is always `stale`.
+	 * holding the earlier one is always `stale`. Clients pass the serialized Date
+	 * back verbatim. Edit tokens can use expanded ISO years because the guard
+	 * compares them for equality. A write that exhausts the Date range is refused.
 	 */
 	updatedAt: Date;
 }
@@ -901,8 +903,7 @@ export interface ProductCommerceStore {
 	 * live-SKU collision throws `SkuConflictError` — the same partial-index guard
 	 * `upsert` surfaces. `expectedUpdatedAt` is the `updatedAt` the admin read on
 	 * the detail (strict `Date.toISOString()` form — the wire round-trips it
-	 * unchanged), compared as raw ISO text (lexical = chronological) on both
-	 * dialects.
+	 * unchanged), compared for equality.
 	 */
 	updateCommerceFields(
 		input: UpdateProductCommerceFieldsInput,
@@ -1465,8 +1466,8 @@ export interface ProductVariant {
 	contentUpdatedAt: string | null;
 	createdAt: Date;
 	/**
-	 * The guarded variant edit's compare-and-set watermark; every write that
-	 * stamps it moves it STRICTLY forward (`nextWatermark`, issue #707). An
+	 * The guarded variant edit's equality token; every write that stamps it moves
+	 * it chronologically forward (`nextWatermark`, issue #707). An
 	 * applied CMS declare (`upsertVariant`, or a declare in `applyVariantSync`)
 	 * stamps it ONLY when an owned field changed — title, sku, price, orphanedAt
 	 * (`upsertVariantChangesOwnedFields`, issue #581): a content-only save stamps

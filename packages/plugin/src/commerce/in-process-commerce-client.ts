@@ -215,6 +215,7 @@ import {
 	requireTitle,
 	requireTitleRejection,
 	requireVariantKey,
+	requireEditWatermark,
 	requireWatermark,
 } from "./commerce-input.js";
 import {
@@ -661,7 +662,7 @@ export class InProcessCommerceClient implements CommerceClient {
 		requireProductId(productId);
 		requireVariantKey(variantKey);
 		requireIdempotencyKey(idempotencyKey);
-		requireWatermark("expectedUpdatedAt", expectedUpdatedAt);
+		requireEditWatermark(expectedUpdatedAt);
 		if (input.sku !== undefined) requireSku(input.sku);
 		// STRICTLY POSITIVE here, unlike the product upsert: a zero-amount variant
 		// price was refused at the wire before the use-case ever saw it, and it has

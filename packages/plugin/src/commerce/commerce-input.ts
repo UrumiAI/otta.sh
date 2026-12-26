@@ -10,13 +10,14 @@
  * calls, so the in-process transport refuses exactly what the other one refuses.
  *
  * THE ONE THAT MATTERS MOST, stated plainly because it is the difference between
- * a rejected request and a store nobody can sync again: `contentUpdatedAt` and
- * `expectedUpdatedAt` are compared as RAW STRINGS, lexicographically, which is
+ * a rejected request and a store nobody can sync again: `contentUpdatedAt`
+ * is compared as raw text, lexicographically, which is
  * only chronological while every value is fixed-width UTC. One garbage
  * high-sorting value stored once (`"ZZZZ"`) makes every later legitimate sync a
  * stale no-op FOREVER, because the ordinary write path preserves the stored
- * watermark and never heals it. So the format is exact — `Date.toISOString()`
- * output, nothing else — and it is checked before any store call.
+ * watermark and never heals it. Sync timestamps must be canonical UTC with
+ * four-digit years. Edit tokens are checked for exact equality and can carry
+ * the expanded years that `Date.toISOString()` emits.
  *
  * COPIED, NOT IMPORTED, and deliberately: these bounds are mirrored from the
  * service's request schemas, and that package goes away. An import would be a
@@ -94,8 +95,8 @@ import {
 	ORDER_ADDRESS_MAX_LENGTHS,
 } from "@urumi.ai/otta-domain";
 
-/** `Date.toISOString()` output, and only that: fixed-width UTC milliseconds. */
-const ISO_MILLIS_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** Admin timestamps are UTC with seconds and optional fractional precision. */
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 /** Printable ASCII, no whitespace and no control characters. */
 // oxlint-disable-next-line no-control-regex -- the range is the charset the ids are bounded to
@@ -301,11 +302,45 @@ export function requireVariantKey(value: string): string {
 	return requireWellFormedText("variantKey", value);
 }
 
-/** The ordering / compare-and-set watermark. See this module's doc: the format is
- *  exact because the comparison is lexicographic on raw text. */
+/** Admin queries and keyset cursors compare with stored UTC timestamps as
+ * strings. Canonicalize to milliseconds so 12:00:00Z sorts before 12:00:00.500Z.
+ * Date.parse rolls invalid dates or 24:00 into the next day, so also check
+ * that the calendar date and clock fields survived the conversion unchanged. */
+export function utcInstant(
+	value: unknown,
+	precision: "floor" | "ceil" | "exact" = "exact",
+): string | null {
+	if (typeof value !== "string" || !ISO_INSTANT.test(value)) return null;
+	const date = new Date(value);
+	if (!Number.isFinite(date.getTime())) return null;
+	const iso = date.toISOString();
+	if (iso.slice(0, 19) !== value.slice(0, 19)) return null;
+
+	// For integer millisecond timestamps, x >= t and x < t use ceil(t),
+	// while x <= t uses floor(t). A cursor position must be exact. Offset 23
+	// starts the digits after .sss, which Date silently discards.
+	if (!/[1-9]/.test(value.slice(23, -1)) || precision === "floor") return iso;
+	if (precision === "exact") return null;
+	const next = new Date(date.getTime() + 1);
+	return next.getUTCFullYear() <= 9999 ? next.toISOString() : null;
+}
+
+/** Sync watermarks must already have canonical millisecond precision. */
 export function requireWatermark(field: string, value: string): string {
-	if (!ISO_MILLIS_UTC.test(value)) {
+	const iso = utcInstant(value);
+	if (iso === null || iso !== value)
 		fail(field, "must be a Date.toISOString()-format UTC timestamp");
+	return iso;
+}
+
+/** The optimistic edit check compares the exact token the store serialized. */
+export function requireEditWatermark(value: string): string {
+	if (typeof value !== "string") {
+		fail("expectedUpdatedAt", "must be a Date.toISOString()-format UTC timestamp");
+	}
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime()) || date.toISOString() !== value) {
+		fail("expectedUpdatedAt", "must be a Date.toISOString()-format UTC timestamp");
 	}
 	return value;
 }

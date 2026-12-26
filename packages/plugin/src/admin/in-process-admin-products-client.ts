@@ -78,7 +78,7 @@ import {
 	requireMoney,
 	requireNullableInteger,
 	requireSku,
-	requireWatermark,
+	requireEditWatermark,
 } from "../commerce/commerce-input.js";
 import {
 	createInProcessCommerceStores,
@@ -220,7 +220,7 @@ export class InProcessAdminProductsClient implements AdminProductsSurface {
 		let expectedUpdatedAt: string;
 		try {
 			requireIdToken("productId", productId);
-			expectedUpdatedAt = requireWatermark("expectedUpdatedAt", body.expectedUpdatedAt);
+			expectedUpdatedAt = requireEditWatermark(body.expectedUpdatedAt);
 			input = toUpdateInput(productId, body);
 		} catch (err) {
 			if (isCommerceInputError(err)) return { ok: false, reason: "invalid", field: null };
