@@ -1,6 +1,7 @@
 import { RecordingLogger } from "../../src/testing/recording-logger.js";
+import fc from "fast-check";
 import { beforeEach, describe, expect, test } from "vitest";
-import { cents, currency } from "../../src/money/cents.js";
+import { cents, type Currency, currency } from "../../src/money/cents.js";
 import type { ShippingRulesStore } from "../../src/ports/shipping-rules-store.js";
 import { computeQuote, type QuoteCommand, type QuoteDeps } from "../../src/pricing/quote.js";
 import { quoteShippingOptions } from "../../src/pricing/shipping-options.js";
@@ -15,53 +16,63 @@ import { InMemoryTaxRulesStore } from "../../src/testing/in-memory-tax-rules-sto
  * of 2 × 1500 = 3000 unless stated.
  */
 const USD = currency("USD");
+const EUR = currency("EUR");
 const ONE_LINE = [{ unitPriceCents: cents(1500), qty: 2, taxClassId: "standard" }];
 
 let shippingRules: InMemoryShippingRulesStore;
-let taxRules: InMemoryTaxRulesStore;
-let couponStore: InMemoryCouponStore;
 let deps: QuoteDeps;
-let logger: RecordingLogger;
+
+function quoteDeps() {
+	const clock = new FixedClock(new Date("2026-07-10T00:00:00.000Z"));
+	return {
+		shippingRules: new InMemoryShippingRulesStore(),
+		taxRules: new InMemoryTaxRulesStore(),
+		couponStore: new InMemoryCouponStore({ idGen: new CountingIdGen("red"), clock }),
+		clock,
+		logger: new RecordingLogger(),
+	};
+}
 
 beforeEach(() => {
-	const clock = new FixedClock(new Date("2026-07-10T00:00:00.000Z"));
-	shippingRules = new InMemoryShippingRulesStore();
-	taxRules = new InMemoryTaxRulesStore();
-	couponStore = new InMemoryCouponStore({ idGen: new CountingIdGen("red"), clock });
-	logger = new RecordingLogger();
-	deps = { shippingRules, taxRules, couponStore, clock, logger };
+	const fixture = quoteDeps();
+	shippingRules = fixture.shippingRules;
+	deps = fixture;
 });
 
-async function seedZone(spec: {
-	id: string;
-	regions: string[];
-	taxBps?: number;
-	methods?: Array<{
+async function seedZone(
+	spec: {
 		id: string;
-		amount: number | null;
-		type?: "flat_rate" | "free_shipping";
-		min?: number;
-	}>;
-}): Promise<void> {
-	await shippingRules.createZone({ id: spec.id, name: spec.id, regions: spec.regions });
+		regions: string[];
+		taxBps?: number;
+		methods?: Array<{
+			id: string;
+			amount: number | null;
+			type?: "flat_rate" | "free_shipping";
+			min?: number;
+			currency?: Currency;
+		}>;
+	},
+	rules = deps,
+): Promise<void> {
+	await rules.shippingRules.createZone({ id: spec.id, name: spec.id, regions: spec.regions });
 	for (const m of spec.methods ?? []) {
-		await shippingRules.createMethod({
+		await rules.shippingRules.createMethod({
 			id: m.id,
 			zoneId: spec.id,
 			name: `${m.id} name`,
 			type: m.type ?? "flat_rate",
 		});
 		if (m.amount !== null) {
-			await shippingRules.createRate({
+			await rules.shippingRules.createRate({
 				methodId: m.id,
-				currency: USD,
+				currency: m.currency ?? USD,
 				amountCents: cents(m.amount),
 				minSubtotalCents: m.min === undefined ? null : cents(m.min),
 			});
 		}
 	}
 	if (spec.taxBps !== undefined) {
-		await taxRules.createRate({
+		await rules.taxRules.createRate({
 			id: `${spec.id}-std`,
 			taxClassId: "standard",
 			zoneId: spec.id,
@@ -291,31 +302,109 @@ describe("computeQuote derives the zone from the destination", () => {
 });
 
 describe("quoteShippingOptions", () => {
-	test("prices each of the zone's methods against the DISCOUNTED subtotal; no rate → null", async () => {
-		await seedZone({
-			id: "z-us",
-			regions: ["US"],
-			methods: [
-				{ id: "m-flat", amount: 599 },
-				{ id: "m-free", amount: 599, type: "free_shipping", min: 2500 },
-				{ id: "m-norate", amount: null },
-			],
-		});
-		await seedZone({ id: "z-de", regions: ["DE"], methods: [{ id: "m-de", amount: 1 }] });
-		const below = await quoteShippingOptions(
-			{ shippingRules },
-			{ zoneId: "z-us", currency: USD, discountedSubtotal: cents(2499) },
+	test("shipping choices and selected fees agree across the post-coupon threshold", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.record({
+					threshold: fc.integer({ min: 1, max: 1_000_000 }),
+					discount: fc.integer({ min: 1, max: 50_000 }),
+					fallback: fc.integer({ min: 1, max: 10_000 }),
+					flat: fc.integer({ min: 0, max: 10_000 }),
+					cartCurrency: fc.constantFrom(USD, EUR),
+					country: fc.constantFrom("US", "DE"),
+				}),
+				async ({ threshold, discount, fallback, flat, cartCurrency, country }) => {
+					const fixture = quoteDeps();
+					await seedZone(
+						{
+							id: "home",
+							regions: [country],
+							methods: [
+								{
+									id: "m-free",
+									amount: fallback,
+									type: "free_shipping",
+									min: threshold,
+									currency: cartCurrency,
+								},
+								{ id: "m-norate", amount: flat, currency: cartCurrency === USD ? EUR : USD },
+								{ id: "m-flat", amount: flat, currency: cartCurrency },
+							],
+						},
+						fixture,
+					);
+					await seedZone(
+						{
+							id: "away",
+							regions: [country === "US" ? "DE" : "US"],
+							methods: [{ id: "m-away", amount: fallback, currency: cartCurrency }],
+						},
+						fixture,
+					);
+					await fixture.couponStore.create({
+						id: "coupon",
+						code: "FIXED",
+						type: "fixed_amount",
+						amountCents: cents(discount),
+						currency: cartCurrency,
+						rateBps: null,
+						capCents: null,
+						minSubtotalCents: null,
+						startsAt: null,
+						expiresAt: null,
+						maxUses: null,
+						maxUsesPerCustomer: null,
+					});
+					const command = {
+						currency: cartCurrency,
+						requiresShipping: true,
+						couponCode: "FIXED",
+						destination: { country },
+					};
+					for (const [offset, fee] of [
+						[-1, fallback],
+						[0, 0],
+						[1, 0],
+					] as const) {
+						const net = threshold + offset;
+						const options = await quoteShippingOptions(fixture, {
+							zoneId: "home",
+							currency: cartCurrency,
+							discountedSubtotal: cents(net),
+						});
+						expect(options).toEqual([
+							{ methodId: "m-flat", name: "m-flat name", type: "flat_rate", amountCents: flat },
+							{ methodId: "m-free", name: "m-free name", type: "free_shipping", amountCents: fee },
+							{ methodId: "m-norate", name: "m-norate name", type: "flat_rate", amountCents: null },
+						]);
+						const chosen = {
+							...command,
+							lines: [{ unitPriceCents: cents(net + discount), qty: 1, taxClassId: "standard" }],
+							methodId: "m-free",
+						};
+						expect(await computeQuote(fixture, chosen)).toMatchObject({
+							ok: true,
+							breakdown: { discountCents: discount, shippingCents: fee, totalCents: net + fee },
+						});
+						expect(await computeQuote(fixture, { ...chosen, methodId: "m-norate" })).toEqual({
+							ok: false,
+							reason: "SHIPPING_RATE_NOT_FOUND",
+						});
+						expect(await computeQuote(fixture, { ...chosen, methodId: "m-away" })).toEqual({
+							ok: false,
+							reason: "SHIPPING_METHOD_NOT_IN_ZONE",
+						});
+					}
+				},
+			),
+			{
+				seed: 333_305,
+				numRuns: 80,
+				examples: [
+					[{ threshold: 1, discount: 1, fallback: 1, flat: 0, cartCurrency: EUR, country: "DE" }],
+				],
+			},
 		);
-		expect(below).toEqual([
-			{ methodId: "m-flat", name: "m-flat name", type: "flat_rate", amountCents: 599 },
-			{ methodId: "m-free", name: "m-free name", type: "free_shipping", amountCents: 599 },
-			{ methodId: "m-norate", name: "m-norate name", type: "flat_rate", amountCents: null },
-		]);
-		const at = await quoteShippingOptions(
-			{ shippingRules },
-			{ zoneId: "z-us", currency: USD, discountedSubtotal: cents(2500) },
-		);
-		expect(at.find((o) => o.methodId === "m-free")?.amountCents).toBe(0);
 	});
 
 	test("reads exactly 1 listMethods + N getRate (D12)", async () => {

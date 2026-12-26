@@ -59,6 +59,25 @@ describe("computeCouponDiscount", () => {
 		expect(computeCouponDiscount(cents(500_00), USD, uncapped)).toBe(5000);
 	});
 
+	test("percentage discounts round half-up even when subtotal × bps exceeds 2^53", () => {
+		fc.assert(
+			fc.property(
+				fc.integer({ min: 2 ** 52, max: Number.MAX_SAFE_INTEGER }),
+				fc.integer({ min: 2, max: 10_000 }),
+				(subtotal, bps) => {
+					const discount = computeCouponDiscount(cents(subtotal), USD, {
+						type: "percentage",
+						code: "P",
+						bps,
+						capCents: null,
+					});
+					const error = BigInt(discount) * 10_000n - BigInt(subtotal) * BigInt(bps);
+					return -5000n < error && error <= 5000n;
+				},
+			),
+		);
+	});
+
 	test("discount is always within [0, subtotal] (property)", () => {
 		const couponArb: fc.Arbitrary<Coupon> = fc.oneof(
 			fc.record({

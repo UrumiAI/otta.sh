@@ -1,4 +1,5 @@
 import { RecordingLogger } from "../../src/testing/recording-logger.js";
+import fc from "fast-check";
 import { beforeEach, describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import { idempotencyKey } from "../../src/money/ids.js";
@@ -316,33 +317,79 @@ describe("the base address is never asked for a more specific region (ADR-0021)"
 		expect(q.taxLocated).toBe(true);
 	});
 
-	test("#594: base address with no region and a GB-LND zone taxes at GB's rate (digital-only cart)", async () => {
-		await save({
-			...NEW_STORE_TAX_SETTINGS,
-			enabled: true,
-			baseAddress: { country: "GB", region: null },
-		});
-		const q = await computeQuote(deps, digital);
-		if (!q.ok) throw new Error(q.reason);
-		expect(q.breakdown.taxCents).toBe(200); // the UK 20%, not 0%
-		expect(q.taxLocated).toBe(true);
-	});
-
-	test("#594: base address with no region and a GB-LND zone taxes at GB's rate ('base')", async () => {
-		await save({
-			...NEW_STORE_TAX_SETTINGS,
-			enabled: true,
-			basedOn: "base",
-			baseAddress: { country: "GB", region: null },
-		});
-		const q = await computeQuote(deps, {
-			...physical,
-			destination: { country: "US", region: "NY" },
-			methodId: "m-z-us",
-		});
-		if (!q.ok) throw new Error(q.reason);
-		expect(q.breakdown.taxCents).toBe(240 + 100);
-		expect(q.taxLocated).toBe(true);
+	test("a blank base region uses the country rate for items and applicable shipping (#594)", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.integer({ min: 0, max: 1_000_000 }),
+				fc.integer({ min: 1, max: 8 }),
+				fc.integer({ min: 1, max: 10_000 }),
+				async (unitPrice, qty, rateBps) => {
+					const trialTaxRules = new InMemoryTaxRulesStore();
+					for (const [zoneId, bps] of [
+						["z-gb", rateBps],
+						["z-lnd", rateBps - 1],
+						["z-us", 0],
+					] as const) {
+						await trialTaxRules.createRate({
+							id: zoneId,
+							taxClassId: "standard",
+							zoneId,
+							rateBps: bps,
+							appliesToShipping: true,
+						});
+					}
+					const commands = [
+						{ command: digital, basedOn: "shipping", fee: 0 },
+						{
+							command: {
+								...physical,
+								destination: { country: "US", region: "NY" },
+								methodId: "m-z-us",
+							},
+							basedOn: "base",
+							fee: 500,
+						},
+					] as const;
+					const itemTax = Math.round((unitPrice * qty * rateBps) / 10_000);
+					for (const { command, basedOn, fee } of commands) {
+						await save({
+							...NEW_STORE_TAX_SETTINGS,
+							enabled: true,
+							basedOn,
+							baseAddress: { country: "GB", region: null },
+						});
+						const q = await computeQuote(
+							{ ...deps, taxRules: trialTaxRules },
+							{
+								...command,
+								lines: [
+									{
+										unitPriceCents: cents(unitPrice),
+										qty,
+										taxClassId: "standard",
+										requiresShipping: command.requiresShipping,
+									},
+								],
+							},
+						);
+						if (!q.ok) throw new Error(q.reason);
+						const shippingTax = Math.round((fee * rateBps) / 10_000);
+						expect(q.breakdown.lineBreakdown[0]?.taxCents).toBe(itemTax);
+						expect(q.breakdown.shippingTaxCents).toBe(shippingTax);
+						expect(q.breakdown.totalCents).toBe(unitPrice * qty + fee + itemTax + shippingTax);
+						expect(q.taxLocated).toBe(true);
+					}
+				},
+			),
+			{
+				seed: 611_594,
+				numRuns: 80,
+				examples: [
+					[0, 1, 1],
+					[5, 1, 1000],
+				],
+			},
+		);
 	});
 
 	test("base address ES-CN with an ES-TF zone taxes at ES's rate", async () => {
@@ -478,28 +525,45 @@ describe("located: an outside calculator that charges tax needs no shipping zone
 		destination: { country: "GB", region: null },
 	};
 
-	test("no zones + an outside calculator charging tax ⇒ located", async () => {
-		await save({ ...NEW_STORE_TAX_SETTINGS, enabled: true });
-		const empty = new InMemoryShippingRulesStore();
-		const q = await computeQuote(
-			{ ...deps, shippingRules: empty, taxCalculator: charging(120) },
-			unzoned,
+	test("an unzoned quote is tax-located exactly when its calculator charges (#436)", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.array(fc.integer({ min: 1, max: 50_000 }), { minLength: 1, maxLength: 8 }),
+				fc.integer({ min: 1, max: 5 }),
+				fc.boolean(),
+				async (prices, qty, pricesIncludeTax) => {
+					await save({ ...NEW_STORE_TAX_SETTINGS, enabled: true, pricesIncludeTax });
+					const shippingRules = new InMemoryShippingRulesStore();
+					const lines = prices.map((price) => ({
+						unitPriceCents: cents(price * 2),
+						qty,
+						taxClassId: "standard",
+						requiresShipping: true,
+					}));
+					const subtotal = prices.reduce((sum, price) => sum + price * 2 * qty, 0);
+					for (const charge of [0, Math.min(...prices)]) {
+						const q = await computeQuote(
+							{ ...deps, shippingRules, taxCalculator: charging(charge) },
+							{ ...unzoned, lines },
+						);
+						if (!q.ok) throw new Error(q.reason);
+						const taxCents = lines.length * charge;
+						expect(q.destination.status).toBe("no_zones");
+						expect(q.breakdown.taxCents).toBe(taxCents);
+						expect(q.breakdown.totalCents).toBe(subtotal + (pricesIncludeTax ? 0 : taxCents));
+						expect(q.taxLocated).toBe(charge > 0);
+					}
+				},
+			),
+			{
+				seed: 472_436,
+				numRuns: 80,
+				examples: [
+					[[1], 1, true],
+					[[1], 1, false],
+				],
+			},
 		);
-		if (!q.ok) throw new Error(q.reason);
-		expect(q.destination.status).toBe("no_zones");
-		expect(q.breakdown.taxCents).toBe(120);
-		expect(q.taxLocated).toBe(true);
-	});
-
-	test("UNCHANGED: no zones + an outside calculator charging nothing ⇒ not located", async () => {
-		await save({ ...NEW_STORE_TAX_SETTINGS, enabled: true });
-		const empty = new InMemoryShippingRulesStore();
-		const q = await computeQuote(
-			{ ...deps, shippingRules: empty, taxCalculator: charging(0) },
-			unzoned,
-		);
-		if (!q.ok) throw new Error(q.reason);
-		expect(q.taxLocated).toBe(false);
 	});
 
 	test("UNCHANGED: no zones + the built-in ⇒ no rate, not located", async () => {

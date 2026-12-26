@@ -1,3 +1,5 @@
+import fc from "fast-check";
+import { shopDisplayPrices, validateTaxResult } from "@urumi.ai/otta-domain";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import {
@@ -74,6 +76,148 @@ describe("mulDivRoundHalfUpAny — half-up with any positive denominator", () =>
 		expect(() => mulDivRoundHalfUpAny(1, 1.5, 3)).toThrow(RangeError);
 		expect(() => mulDivRoundHalfUpAny(1, 1, 0)).toThrow(RangeError);
 	});
+});
+
+// A line-by-line rational oracle, independent of the calculator's grouping,
+// apportionment and common denominator. Include products above 2^53.
+test("subtotal tax rounds the exact sum once and agrees with the cart display (#425, #478)", () => {
+	const item = fc.record({
+		amount: fc.integer({ min: 0, max: 5_000_000_000_000 }),
+		taxClassId: fc.constantFrom("a", "b"),
+		taxStatus: fc.constantFrom("taxable" as const, "none" as const, "shipping_only" as const),
+	});
+	const ppm = fc.integer({ min: 0, max: 10_000_000 });
+	fc.assert(
+		fc.property(
+			fc.array(item, { minLength: 1, maxLength: 10 }),
+			ppm,
+			ppm,
+			fc.boolean(),
+			(items, a, b, inclusive) => {
+				const rates = { a, b };
+				const table = rateTableOf(
+					Object.entries(rates).map(([id, value]) => ({
+						...rate(id, Math.floor((value + 50) / 100)),
+						ratePpm: value,
+					})),
+				);
+				const lines = items.map(({ amount, taxClassId, taxStatus }, i) =>
+					line(String(i), amount, taxClassId, { taxStatus }),
+				);
+				const req = request({ lines, pricesIncludeTax: inclusive });
+				const answer = applyRateTable(req, table, NO_LABELS, { roundAtSubtotal: true });
+				expect(
+					validateTaxResult(
+						req,
+						{ ...answer, lines: answer.lines.toReversed() },
+						{ boundTaxToAmount: false },
+					),
+				).toEqual(answer);
+				let num = 0n,
+					den = 1n;
+				for (const { amount, taxClassId, taxStatus } of items) {
+					if (taxStatus !== "taxable") continue;
+					const r = BigInt(taxClassId === "a" ? a : b);
+					const d = 1_000_000n + (inclusive ? r : 0n);
+					num = num * d + den * BigInt(amount) * r;
+					den *= d;
+				}
+				const total = answer.lines.reduce((sum, l) => sum + BigInt(l.taxCents), 0n);
+				// Error in (−½, ½] for half-up, [−½, ½) for half-down.
+				const twiceError = 2n * (total * den - num);
+				expect(
+					inclusive
+						? -den <= twiceError && twiceError < den
+						: -den < twiceError && twiceError <= den,
+				).toBe(true);
+				const display = shopDisplayPrices(
+					{
+						mode: inclusive ? "excl" : "incl",
+						pricesIncludeTax: inclusive,
+						roundAtSubtotal: true,
+						ratesByClass: Object.fromEntries(table.ratesByClass),
+						ratesPpmByClass: rates,
+					},
+					lines.map((l) => ({ ...l, currency: USD })),
+				);
+				expect(display).toEqual(
+					answer.lines.map(
+						({ taxCents }, i) => (lines[i]?.amountCents ?? 0) + (inclusive ? -taxCents : taxCents),
+					),
+				);
+			},
+		),
+		{ numRuns: 300 },
+	);
+});
+
+test("subtotal tax retains half cents when individually safe amounts sum past the safe limit", () => {
+	const pivot = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+	const table = rateTableOf([rate("standard", 5000)]);
+	fc.assert(
+		fc.property(fc.bigInt({ min: 2n, max: pivot - 2n }), fc.boolean(), (first, reverse) => {
+			const amounts = [Number(first), Number(pivot - first)];
+			const lines = (reverse ? amounts.toReversed() : amounts).map((amount, i) =>
+				line(String(i), amount),
+			);
+			const result = applyRateTable(request({ lines }), table, NO_LABELS, {
+				roundAtSubtotal: true,
+			});
+			const charged = result.lines.reduce((sum, row) => sum + BigInt(row.taxCents), 0n);
+			expect(charged).toBe((pivot + 1n) / 2n);
+		}),
+		{ numRuns: 200 },
+	);
+});
+
+test("a corrupt effective rate only fails quotes that tax its class (#478)", () => {
+	fc.assert(
+		fc.property(
+			fc.integer({ min: 1, max: 500_000 }),
+			fc.constantFrom(-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53),
+			fc.boolean(),
+			fc.boolean(),
+			(amount, corruptBps, inclusive, roundAtSubtotal) => {
+				const valid = rate("standard", 1250);
+				const corrupt = rate("legacy", corruptBps, true);
+				const req = request({
+					pricesIncludeTax: inclusive,
+					lines: [line("0", amount), line("1", amount, "legacy", { taxStatus: "shipping_only" })],
+				});
+				const options = { roundAtSubtotal };
+				const table = rateTableOf([valid, corrupt]);
+				expect(applyRateTable(req, table, NO_LABELS, options)).toEqual(
+					applyRateTable(req, rateTableOf([valid]), NO_LABELS, options),
+				);
+				const taxable = { ...req, lines: [...req.lines, line("2", amount, "legacy")] };
+				expect(() => applyRateTable(taxable, table, NO_LABELS, options)).toThrow(RangeError);
+			},
+		),
+		{ numRuns: 200 },
+	);
+});
+
+test("inherited shipping class is the minimum eligible name and id in any listing order", () => {
+	// Pre-ranked names pin case and accent ties without reusing nameSortKey.
+	const label = fc.constantFrom("Café", "CAFE", "Cafe\u0301", "Food", "wine", "Йога");
+	fc.assert(
+		fc.property(fc.array(label, { minLength: 2, maxLength: 20 }), (labels) => {
+			const entries = labels.map((name, i) => [String(i), name] as const);
+			const names = new Map([...entries, ["absent", "AAA"], ["digital", "BBB"], ["exempt", "CCC"]]);
+			const lines = entries.map(([id]) => line(id, 1, id, { taxStatus: "shipping_only" }));
+			lines.push(
+				line("d", 1, "digital", { requiresShipping: false }),
+				line("e", 1, "exempt", { taxStatus: "none" }),
+			);
+			const expected = entries
+				.map(([id, name]) => [name.startsWith("C") ? "cafe" : name.toLowerCase(), id])
+				.toSorted()[0]?.[1];
+			expect(inheritShippingTaxClass(lines, names)).toBe(expected);
+			expect(inheritShippingTaxClass(lines.toReversed(), new Map([...names].toReversed()))).toBe(
+				expected,
+			);
+		}),
+	);
 });
 
 describe("SPEC §4 worked examples", () => {
@@ -214,6 +358,13 @@ describe("shipping tax class — WooCommerce 'based on cart items' (woo-facts-ve
 		expect(
 			inheritShippingTaxClass([line("0", 1, "a-zero"), line("1", 1, "b-reduced")], byName),
 		).toBe("b-reduced");
+	});
+
+	test("a class the store does not declare is skipped; with none declared → standard", () => {
+		const lines = [line("0", 1, "deleted"), line("1", 1, "zero"), line("2", 1, "gone")];
+		const declared = new Map([["zero", "Zero rate"]]);
+		expect(inheritShippingTaxClass(lines, declared)).toBe("zero");
+		expect(inheritShippingTaxClass(lines, new Map())).toBe("standard");
 	});
 
 	// Review 2a A m1: WooCommerce's `ORDER BY name` runs under MySQL's default

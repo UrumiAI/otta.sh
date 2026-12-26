@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import type { TaxClass, TaxRate, TaxRulesStore } from "../../src/ports/tax-rules-store.js";
@@ -198,31 +199,54 @@ describe("createRateTableCalculator (otta.rate-table)", () => {
  * shipping whenever a shipping line's class has a flagged rate (ADR-0032).
  */
 describe("a fixed shipping tax class that no longer exists", () => {
-	const rates = [
-		{ id: "a", taxClassId: "standard", rateBps: 1000, appliesToShipping: true },
-		{ id: "b", taxClassId: "reduced", rateBps: 500, appliesToShipping: false },
-	];
-	const classes = [
-		{ id: "standard", name: "Standard" },
-		{ id: "reduced", name: "Reduced" },
-	];
-
-	test("falls back to 'based on cart items': shipping is taxed at the cart's class", async () => {
-		const { store } = storeWith(rates, classes);
-		const res = await createRateTableCalculator(store, {
-			shippingTaxClass: { kind: "fixed", taxClassId: "gone" },
-		}).calculate(request());
-		if (!res.ok) throw new Error("the built-in never refuses");
-		// A standard line ships ⇒ inherit picks standard, flagged at 10% ⇒ 50 on 500.
-		expect(res.shipping?.taxCents).toBe(50);
-	});
-
-	test("an existing fixed class is still used as set — even when it taxes nothing", async () => {
-		const { store } = storeWith(rates, classes);
-		const res = await createRateTableCalculator(store, {
-			shippingTaxClass: { kind: "fixed", taxClassId: "reduced" },
-		}).calculate(request());
-		if (!res.ok) throw new Error("the built-in never refuses");
-		expect(res.shipping).toBeNull();
+	test("shipping inherits the cart rate only when the fixed class is absent", async () => {
+		await fc.assert(
+			fc.asyncProperty(
+				fc.integer({ min: 0, max: 1_000_000 }),
+				fc.integer({ min: 1, max: 10_000 }),
+				fc.boolean(),
+				async (amount, cartBps, fixedShips) => {
+					const fixedBps = 10_000 - cartBps;
+					const { store } = storeWith(
+						[
+							{ id: "a", taxClassId: "standard", rateBps: cartBps, appliesToShipping: true },
+							{ id: "b", taxClassId: "reduced", rateBps: fixedBps, appliesToShipping: fixedShips },
+						],
+						[
+							{ id: "standard", name: "Standard" },
+							{ id: "reduced", name: "Reduced" },
+						],
+					);
+					const req = request({
+						shipping: { amountCents: cents(amount), methodId: "m-1" },
+					});
+					for (const [taxClassId, ships, bps] of [
+						["gone", true, cartBps],
+						["reduced", fixedShips, fixedBps],
+					] as const) {
+						const res = await createRateTableCalculator(store, {
+							shippingTaxClass: { kind: "fixed", taxClassId },
+						}).calculate(req);
+						if (!res.ok) throw new Error("the built-in never refuses");
+						if (ships) {
+							expect(res.shipping).toMatchObject({
+								rateBps: bps,
+								taxCents: Math.round((amount * bps) / 10_000),
+							});
+						} else {
+							expect(res.shipping).toBeNull();
+						}
+					}
+				},
+			),
+			{
+				seed: 416_032,
+				numRuns: 80,
+				examples: [
+					[5, 1000, false],
+					[0, 10_000, true],
+				],
+			},
+		);
 	});
 });
