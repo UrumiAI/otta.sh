@@ -5,8 +5,12 @@
  * 2026-10-01). The decisions are proven in `pricing-model.test.ts`; this proves
  * the wiring: what is read, what is sent, and what the merchant sees after.
  */
+import fc from "fast-check";
 import * as React from "react";
+import { readFileSync } from "node:fs";
+import { URL as NodeURL } from "node:url";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { createPlugin } from "../src/index.js";
 import { fire, mount, type Mounted } from "./dom.js";
 
 const apiFetch = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>();
@@ -164,6 +168,220 @@ test("on a saved product it mounts the editor for that product", async () => {
 	for (let i = 0; i < 3; i++) await mounted.rerender(node);
 	expect(sent()[0]).toMatchObject({ resource: "products.detail", productId: "p_tee" });
 	expect(input(mounted.container, "Price").value).toBe("32.00");
+});
+
+function seedPricingEditor(): typeof PricingStockField {
+	const seed = JSON.parse(
+		readFileSync(new NodeURL("../../../sites/store/seed/seed.json", import.meta.url), "utf8"),
+	) as {
+		collections: Array<{
+			slug: string;
+			fields: Array<{ slug: string; type: string; widget?: string }>;
+		}>;
+	};
+	const field = seed.collections
+		.find((collection) => collection.slug === "products")
+		?.fields.find((entry) => entry.slug === "pricing");
+	const registration = createPlugin();
+	const widget = registration.admin?.fieldWidgets?.find(
+		(entry) => `${registration.id}:${entry.name}` === field?.widget,
+	);
+	expect(widget?.fieldTypes).toContain(field?.type);
+	const editors: Record<string, typeof PricingStockField> = admin.fields;
+	const Editor = editors[widget?.name ?? ""];
+	if (Editor === undefined) throw new Error("seed widget is missing from the native admin entry");
+	return Editor;
+}
+
+test.each([
+	{ currency: "USD", initial: "32.00", invalid: "29,99", valid: "29.99" },
+	{ currency: "JPY", initial: "3200", invalid: "29.99", valid: "29" },
+	{ currency: "KWD", initial: "3.200", invalid: "29.0123", valid: "29.012" },
+])(
+	"seed-bound pricing editor validates and saves in $currency after the product exists",
+	async ({ currency, initial, invalid, valid }) => {
+		const Editor = seedPricingEditor();
+		const legacyValue = { price: 1 };
+		window.history.replaceState(null, "", "/_emdash/admin/content/products/new");
+		mounted = await mount(<Editor value={legacyValue} />);
+		expect(mounted.container.textContent).toContain("Save this product first");
+		expect(apiFetch).not.toHaveBeenCalled();
+
+		window.history.replaceState(null, "", "/_emdash/admin/content/products/p_tee");
+		apiFetch.mockImplementation((_url, init) => {
+			const body = JSON.parse(String(init?.body)) as { action_id?: string };
+			return Promise.resolve(
+				body.action_id === "products:save"
+					? json({ ok: true, notice: { variant: "default", title: "Saved", description: "" } })
+					: detail({
+							currency,
+							compareAtCents: null,
+							compareAtCurrency: null,
+							unitCostCents: null,
+							unitCostCurrency: null,
+						}),
+			);
+		});
+		for (let i = 0; i < 4; i++) await mounted.rerender(<Editor value={legacyValue} />);
+		const container = mounted.container;
+		const price = input(container, "Price");
+		expect(price.value).toBe(initial);
+		expect(sent()[0]).toMatchObject({ resource: "products.detail", productId: BASE.productId });
+
+		await type(price, invalid);
+		expect(price.getAttribute("aria-invalid")).toBe("true");
+		await fire(button(container, "Save pricing & stock"), "click");
+		expect(writes()).toEqual([]);
+
+		await type(price, valid);
+		expect(price.getAttribute("aria-invalid")).toBe("false");
+		await fire(button(container, "Save pricing & stock"), "click");
+		for (let i = 0; i < 4; i++) await mounted.rerender(<Editor value={legacyValue} />);
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]).toMatchObject({
+			action_id: "products:save",
+			value: {
+				productId: BASE.productId,
+				currency,
+				price: valid,
+				expectedUpdatedAt: BASE.updatedAt,
+			},
+		});
+		expect(container.textContent).toContain("Saved");
+	},
+);
+
+function priceText(minorUnits: number, scale: number): string {
+	const digits = String(minorUnits).padStart(scale + 1, "0");
+	if (scale === 0) return digits;
+	return `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+}
+
+test("seed-bound pricing editor validates and canonicalizes generated minor-unit prices", async () => {
+	const Editor = seedPricingEditor();
+	const lanes = [
+		{
+			currency: "JPY",
+			scale: 0,
+			seed: 806210,
+			anchors: [
+				[1, 2],
+				[9, 10],
+			],
+		},
+		{
+			currency: "USD",
+			scale: 2,
+			seed: 806212,
+			anchors: [
+				[1, 2],
+				[99, 100],
+			],
+		},
+		{
+			currency: "KWD",
+			scale: 3,
+			seed: 806213,
+			anchors: [
+				[1, 2],
+				[999, 1000],
+			],
+		},
+	] satisfies Array<{
+		currency: string;
+		scale: number;
+		seed: number;
+		anchors: [number, number][];
+	}>;
+	const minorUnits = fc.integer({ min: 1, max: 250_000 });
+	const distinctPrices = fc
+		.tuple(minorUnits, minorUnits)
+		.filter(([initial, next]) => initial !== next);
+
+	for (const { currency, scale, seed, anchors } of lanes) {
+		await fc.assert(
+			fc.asyncProperty(distinctPrices, async ([initial, next]) => {
+				const context = `${currency}, seed ${seed}, minor units ${initial} → ${next}`;
+				const canonical = priceText(next, scale);
+				const invalid = scale === 0 ? `${canonical}.1` : `${canonical}1`;
+				// Whole major units omit the zero fraction. Other amounts carry a leading zero.
+				const accepted = canonical.endsWith(`.${"0".repeat(scale)}`)
+					? canonical.slice(0, -(scale + 1))
+					: `0${canonical}`;
+				const before = { state: window.history.state, url: window.location.href };
+				let trial: Mounted | undefined;
+				apiFetch.mockReset();
+				try {
+					window.history.replaceState(
+						null,
+						"",
+						`/_emdash/admin/content/products/${BASE.productId}`,
+					);
+					apiFetch.mockImplementation((_url, init) => {
+						const body = JSON.parse(String(init?.body)) as { action_id?: string };
+						return Promise.resolve(
+							body.action_id === "products:save"
+								? json({
+										ok: true,
+										notice: { variant: "default", title: "Saved", description: "" },
+									})
+								: detail({
+										priceCents: initial,
+										currency,
+										compareAtCents: null,
+										compareAtCurrency: null,
+										unitCostCents: null,
+										unitCostCurrency: null,
+									}),
+						);
+					});
+					const node = <Editor value={{ price: 1 }} />;
+					trial = await mount(<></>);
+					await trial.rerender(node);
+					for (let i = 0; i < 4; i++) await trial.rerender(node);
+					const { container } = trial;
+					const price = input(container, "Price");
+					const save = button(container, "Save pricing & stock");
+					expect(price.value, `${context}: loaded price`).toBe(priceText(initial, scale));
+					expect(sent()[0], `${context}: read the seeded editor's product`).toMatchObject({
+						resource: "products.detail",
+						productId: BASE.productId,
+					});
+					await type(price, invalid);
+					expect(price.getAttribute("aria-invalid"), `${context}: excess precision`).toBe("true");
+					await fire(save, "click");
+					expect(writes(), `${context}: invalid Save writes nothing`).toEqual([]);
+
+					await type(price, accepted);
+					expect(price.getAttribute("aria-invalid"), `${context}: accepted spelling`).toBe("false");
+					await fire(save, "click");
+					for (let i = 0; i < 4; i++) await trial.rerender(node);
+					expect(writes(), `${context}: one canonical Save`).toEqual([
+						expect.objectContaining({
+							action_id: "products:save",
+							value: expect.objectContaining({
+								productId: BASE.productId,
+								currency,
+								price: canonical,
+								expectedUpdatedAt: BASE.updatedAt,
+							}),
+						}),
+					]);
+					const receipt = container.querySelector('[role="status"][data-tone="ok"]');
+					expect(receipt?.textContent?.trim(), `${context}: save receipt`).toBe("Saved");
+				} finally {
+					try {
+						await trial?.unmount();
+					} finally {
+						window.history.replaceState(before.state, "", before.url);
+						apiFetch.mockReset();
+					}
+				}
+			}),
+			// fast-check counts supplied examples toward numRuns.
+			{ seed, numRuns: 8 + anchors.length, examples: anchors.map((pair) => [pair]) },
+		);
+	}
 });
 
 test("a store admin's 403 is not an alarm: a non-admin sees a quiet note, once", async () => {

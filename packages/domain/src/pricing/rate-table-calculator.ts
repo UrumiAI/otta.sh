@@ -41,7 +41,7 @@ export interface RateTable {
 export interface RateTableOptions {
 	/** Default `legacy`: the class of the zone's last shipping-flagged rate. */
 	shippingTaxClass?: ShippingTaxClassSetting;
-	/** Round per class over the lines' sum, then allocate back; default per line. */
+	/** Round the sum across classes once, then allocate back. Default per line. */
 	roundAtSubtotal?: boolean;
 }
 
@@ -87,8 +87,8 @@ export function rateTableOf(zoneRates: readonly TaxRate[]): RateTable {
  *  - prices WITHOUT tax: `round_half_up(amount × ppm / 1e6)` (main's maths);
  *  - prices WITH tax: the tax inside the gross, `round_half_down(G × ppm / (1e6 + ppm))`
  *    (WooCommerce's rounding for tax-inclusive stores — see {@link taxOn});
- *  - at subtotal: the same formula once per class over the class's summed amount,
- *    allocated back to its lines by amount (largest remainder).
+ *  - at subtotal: round once over all classes, then allocate to classes and
+ *    lines by largest remainder.
  * Shipping is ALWAYS entered without tax (WooCommerce, woo-facts-verified Q1), at
  * the class the shipping-tax-class setting picks. `labels` maps a class to its
  * display name; a class without a usable one is labelled by its id.
@@ -220,7 +220,7 @@ function taxRoundedAtSubtotal(
 	const groups = [...classes].map(([classId, indexes]) => {
 		const amounts: number[] = indexes.map((i) => request.lines[i]?.amountCents ?? 0);
 		const rate = BigInt(rateOf(classId));
-		const num = BigInt(amounts.reduce((a, b) => a + b, 0)) * rate;
+		const num = amounts.reduce((sum, amount) => sum + BigInt(amount), 0n) * rate;
 		const den = inclusive ? BigInt(PPM_DENOMINATOR) + rate : BigInt(PPM_DENOMINATOR);
 		return { indexes, amounts, num, den, floor: num / den, rem: num % den };
 	});
@@ -291,13 +291,18 @@ export function inheritShippingTaxClass(
 	if (found.size === 0) return null;
 	if (found.has("standard")) return "standard";
 	if (found.size === 1) return [...found][0] as TaxClassId;
-	const ordered = [...names].toSorted(([idA, a], [idB, b]) => {
-		const ka = nameSortKey(a);
-		const kb = nameSortKey(b);
-		if (ka !== kb) return ka < kb ? -1 : 1;
-		return idA < idB ? -1 : idA > idB ? 1 : 0;
-	});
-	return ordered.find(([id]) => found.has(id))?.[0] ?? "standard";
+	// The first eligible entry in name order is the minimum (sort key, id)
+	// among the cart's declared classes. Fold each of those names just once.
+	let best: { id: TaxClassId; key: string } | undefined;
+	for (const id of found) {
+		const name = names.get(id);
+		if (name === undefined) continue;
+		const key = nameSortKey(name);
+		if (best === undefined || key < best.key || (key === best.key && id < best.id)) {
+			best = { id, key };
+		}
+	}
+	return best?.id ?? "standard";
 }
 
 function labelOf(classId: TaxClassId, labels: ReadonlyMap<TaxClassId, string>): string {

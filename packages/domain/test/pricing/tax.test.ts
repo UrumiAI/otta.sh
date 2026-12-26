@@ -35,4 +35,33 @@ describe("computeLineTax", () => {
 		expect(divRoundHalfUp(5000, 10_000)).toBe(1); // 0.5 → 1
 		expect(divRoundHalfUp(4999, 10_000)).toBe(0); // 0.4999 → 0
 	});
+
+	test("large line taxes agree with exact half-up rounding at and around half cents", () => {
+		fc.assert(
+			fc.property(
+				fc.integer({
+					min: 500_000_000_000,
+					max: Math.floor((Number.MAX_SAFE_INTEGER - 5_001) / 10_000),
+				}),
+				fc.integer({ min: 1, max: 4_999 }),
+				(block, rateIndex) => {
+					// A 5,000-cent suffix gives a half-cent at any odd rate. At 9,999 bps
+					// the neighboring amounts produce fractional parts .5001 and .4999.
+					const tie = block * 10_000 + 5_000;
+					for (const [amount, rateBps] of [
+						[tie - 1, 9_999],
+						[tie, 2 * rateIndex + 1],
+						[tie + 1, 9_999],
+					] as const) {
+						const product = BigInt(amount) * BigInt(rateBps);
+						const whole = product / 10_000n;
+						const remainder = product % 10_000n;
+						const expected = remainder * 2n < 10_000n ? whole : whole + 1n;
+						expect(computeLineTax(cents(amount), rateBps)).toBe(Number(expected));
+					}
+				},
+			),
+			{ seed: 43434, numRuns: 200, examples: [[569_794_173_489, 1]] },
+		);
+	});
 });

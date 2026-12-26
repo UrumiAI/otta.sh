@@ -273,6 +273,21 @@ describe("loadShopPriceDisplay — what the store's options say to show", () => 
 		expect(await load()).toEqual(SHOP_PRICE_AS_ENTERED);
 	});
 
+	test("a prototype-like class id survives the rate table and display record", async () => {
+		await save(on);
+		const taxClassId = "__proto__";
+		await taxRules.createClass({ id: taxClassId, name: "Special" });
+		await taxRules.createRate({
+			id: "special",
+			taxClassId,
+			zoneId: "z-gb",
+			rateBps: 888,
+			ratePpm: 88_750,
+			appliesToShipping: false,
+		});
+		expect(shopDisplayPrice(await load(), item(100_000, { taxClassId }))).toBe(108_875);
+	});
+
 	test("the base address's zone's rates, per class, with the store's price options", async () => {
 		await save({ ...on, pricesIncludeTax: true, roundAtSubtotal: true, displayShop: "excl" });
 		expect(await load()).toEqual({
