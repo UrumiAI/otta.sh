@@ -176,11 +176,13 @@ import type {
 	TaxRateWire,
 } from "./admin-rules-surface.js";
 import { taxSettingsDigest } from "./admin-rules-surface.js";
+import { isCursorSearch, listCursor, requireLimit } from "./list-cursor.js";
 
-/** The coupon-list page bounds (`couponsListQuery`: `min(1).max(100)`, default
- *  25). Mirrored, not imported — the service package goes away. */
-const MAX_LIMIT = 100;
-const DEFAULT_LIMIT = 25;
+const couponCursor = listCursor<CouponListCursor, CouponListFilter>(
+	"couponId",
+	(createdAt, id) => ({ createdAt, couponId: id }),
+	revalidateFilter,
+);
 
 /** The basis-point ceiling the rules bodies carried (`z.number().int().min(0)
  *  .max(100_000)`). Deliberately the WIRE bound, not the port's 0–10000 doc
@@ -790,15 +792,13 @@ export class InProcessAdminRulesClient implements AdminRulesSurface {
 			pos = null;
 			limit = askedLimit;
 		} else {
-			const decoded = decodeCouponCursor(token);
-			const decodedPos = decoded === null ? null : couponCursorPosOf(decoded.pos);
-			const decodedFilter = decoded === null ? null : revalidateFilter(decoded.filter);
-			if (decoded === null || decodedPos === null || decodedFilter === null) {
+			const page = couponCursor.decode(token, askedLimit);
+			if (page === null) {
 				throw new CommerceInputError("cursor", "must be a cursor this surface issued");
 			}
-			active = decodedFilter;
-			pos = decodedPos;
-			limit = clampLimit(decoded.limit, askedLimit);
+			active = page.filter;
+			pos = page.pos;
+			limit = page.limit;
 		}
 
 		// The page and its EXACT count, under ONE filter, in parallel — sharing the
@@ -809,8 +809,7 @@ export class InProcessAdminRulesClient implements AdminRulesSurface {
 		]);
 		return {
 			coupons: result.coupons.map(toCouponSummaryWire),
-			nextCursor:
-				result.nextCursor === null ? null : encodeCouponCursor(result.nextCursor, active, limit),
+			nextCursor: couponCursor.encode(result.nextCursor, active, limit),
 			total,
 		};
 	}
@@ -1328,23 +1327,16 @@ function optionalInstantText(field: string, value: string | null | undefined): s
 	requireBoundedText(field, value, 1, INSTANT_TEXT_MAX);
 	const instant = parseCouponInstant(value);
 	if (instant === null) {
-		throw new CommerceInputError(field, "must be an ISO-8601 instant with Z or an offset");
+		throw new CommerceInputError(
+			field,
+			"must be an ISO-8601 instant with Z or an offset, with a year from 0100 to 9999",
+		);
 	}
 	// STORED CANONICAL (`toISOString()`): the console's edit form round-trips the
 	// stored bound, so a stored `+01:00` or `24:00` spelling would be re-rendered
 	// and re-saved in another form — the canonical text is the one an untouched
 	// save cannot move.
 	return new Date(instant).toISOString();
-}
-
-/** The page size the caller asked for, bounded as the query schema bounded it.
- *  Absent ⇒ the schema's own default. */
-function requireLimit(limit: number | undefined): number {
-	if (limit === undefined) return DEFAULT_LIMIT;
-	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-		throw new CommerceInputError("limit", `must be an integer between 1 and ${String(MAX_LIMIT)}`);
-	}
-	return limit;
 }
 
 /** The caller's filter as a domain `CouponListFilter`. An EMPTY value is an
@@ -1358,96 +1350,21 @@ function toDomainFilter(filter: CouponsListFilter): CouponListFilter {
 	return out;
 }
 
-// ── the opaque cursor, ported from the route ──────────────────────────────
-
-interface DecodedCouponCursor {
-	pos: unknown;
-	filter: unknown;
-	limit: unknown;
-}
-
-function encodeCouponCursor(
-	pos: CouponListCursor,
-	filter: CouponListFilter,
-	limit: number,
-): string {
-	const payload = { pos: { createdAt: pos.createdAt, couponId: pos.couponId }, filter, limit };
-	return toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-}
-
-/** Decode a token; `null` on ANY malformed/tampered/garbage input, so a bad token
- *  is a refusal rather than a throw from inside `atob`. */
-function decodeCouponCursor(token: string): DecodedCouponCursor | null {
-	try {
-		const json = new TextDecoder().decode(fromBase64Url(token));
-		const parsed = JSON.parse(json) as unknown;
-		if (parsed === null || typeof parsed !== "object") return null;
-		const p = parsed as DecodedCouponCursor;
-		return { pos: p.pos, filter: p.filter, limit: p.limit };
-	} catch {
-		return null;
-	}
-}
-
-/** Exactly what `z.string().datetime()` accepts — the validator the route's own
- *  cursor schema puts in front of the position's instant. Mirrored rather than
- *  approximated: the value is compared LEXICOGRAPHICALLY by the store's keyset
- *  predicate, so a real instant that is not `toISOString()`-shaped would page
- *  from somewhere the operator never asked for. */
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-
-/** `couponCursorPosOf`'s twin: `{ createdAt: <ISO instant>, couponId: <opaque,
- *  bounded> }`, or null when malformed. */
-function couponCursorPosOf(pos: unknown): CouponListCursor | null {
-	if (pos === null || typeof pos !== "object") return null;
-	const p = pos as { createdAt?: unknown; couponId?: unknown };
-	if (typeof p.createdAt !== "string" || !ISO_INSTANT.test(p.createdAt)) return null;
-	if (Number.isNaN(Date.parse(p.createdAt))) return null;
-	if (typeof p.couponId !== "string" || p.couponId.length === 0 || p.couponId.length > 200) {
-		return null;
-	}
-	return { createdAt: p.createdAt, couponId: p.couponId };
-}
-
 /** RE-VALIDATE the decoded filter before trusting it — the token is
  *  operator-round-trippable input like any other. An unknown axis is a refusal
  *  here (the same narrower-on-purpose stance the products/orders clients take),
  *  because a non-strict re-parse would silently drop it and serve a page under a
  *  predicate that is not the one the token claimed. */
-function revalidateFilter(filter: unknown): CouponListFilter | null {
-	if (filter === null || typeof filter !== "object") return null;
-	const f = filter as Record<string, unknown>;
+function revalidateFilter(f: Record<string, unknown>): CouponListFilter | null {
 	for (const key of Object.keys(f)) {
 		if (key !== "search") return null;
 	}
 	const out: CouponListFilter = {};
 	if (f["search"] !== undefined) {
 		const search = f["search"];
-		if (typeof search !== "string" || search.length === 0 || search.length > NAME_MAX) return null;
+		if (!isCursorSearch(search)) return null;
 		out.search = search;
 	}
-	return out;
-}
-
-/** Clamp a decoded limit into [1, 100] — a token's limit is RE-CLAMPED, never
- *  honoured past the max. Falls back to the caller's own bounded limit. */
-function clampLimit(decoded: unknown, askedLimit: number): number {
-	const raw = typeof decoded === "number" && Number.isFinite(decoded) ? decoded : askedLimit;
-	return Math.min(Math.max(Math.trunc(raw), 1), MAX_LIMIT);
-}
-
-// Portable base64url (Node + workerd both provide btoa/atob + TextEncoder).
-function toBase64Url(bytes: Uint8Array): string {
-	let bin = "";
-	for (const b of bytes) bin += String.fromCharCode(b);
-	return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(token: string): Uint8Array {
-	const b64 = token.replace(/-/g, "+").replace(/_/g, "/");
-	const bin = atob(b64); // throws on invalid base64 ⇒ caught by decodeCouponCursor
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
 	return out;
 }
 

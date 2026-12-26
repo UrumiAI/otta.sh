@@ -1086,7 +1086,12 @@ names `sku`, `active`, `taxClass`, `titleLower`; this store declares `productId`
 | `lifecycle` | ADDED | the tombstone axis, as three states rather than a nullable column (below) |
 | `productKind` | ADDED | `ProductListFilter.productKind` is an equality the list pushes down |
 | `createdAt` | ADDED | the admin list ORDERS by it, and ordering on an undeclared field throws exactly as filtering on one does |
-| `productId` | ADDED | the two batch reads fetch a whole batch with one `productId in [...]` query rather than a `get` per id |
+| `productId` | ADDED | batch reads use a paged `productId in [...]` filter when a wrapper lacks `getMany` or a legacy id needs spelling repair |
+
+Catalog snapshots, product summaries and the low-stock report resolve known document ids
+in batches of up to 50 via `getMany`. The primary key covers these lookups even when the
+host would scan the collection for a JSON field filter. The report still pages through
+inventory to find low stock, then fetches just the matching claims and their owners.
 
 ### `lifecycle` is a three-state discriminator, and a variant may land first
 

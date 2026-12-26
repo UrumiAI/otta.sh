@@ -18,6 +18,7 @@
  * to the millisecond, inside a day, and across a year.
  */
 import type { DateRange, TopProduct } from "@urumi.ai/otta-domain";
+import { PluginStorageRepository } from "emdash";
 import { describe, expect, test } from "vitest";
 import {
 	collectionOf,
@@ -27,6 +28,7 @@ import {
 	REPORTING_MONTHLY_FORMAT,
 	REPORTING_DAILY_COLLECTION,
 	REPORTING_MONTHLY_COLLECTION,
+	reportingTransitionClaimId,
 	REVENUE_STATES,
 	type OrderDoc,
 	type ReportingAppliedDoc,
@@ -34,7 +36,7 @@ import {
 	type ReportingMonthlyDoc,
 	type StorageAccess,
 } from "../src/index.js";
-import { describeEachDialect } from "./describe-each-dialect.js";
+import { describeEachDialect, type DialectStorage } from "./describe-each-dialect.js";
 import { REPORTING_LAYOUT } from "./reporting-collections.js";
 import { makeReportingHarness, type ReportingHarness } from "./reporting-harness.js";
 
@@ -256,8 +258,81 @@ function countingOrders(storage: StorageAccess): { storage: StorageAccess; scans
 	return { storage: { ...storage, [ORDERS_COLLECTION]: counted }, scans: () => scans };
 }
 
+async function seedPaidOrder(h: ReportingHarness, id: string, claimId: string) {
+	await h.seedOrder({
+		id,
+		state: "paid",
+		currency: "USD",
+		createdAt: "2026-05-12T09:00:00.000Z",
+		totalCents: 2000,
+	});
+	expect(await h.orders.get(id)).toMatchObject({ orderId: id });
+	expect(await h.applied.get(claimId)).toMatchObject({ orderId: id, appliedAt: h.now() });
+}
+
 describeEachDialect("EmdashReportingStore month grain and product lines (#572)", (ctx) => {
 	const bound = ctx.useStorage(REPORTING_LAYOUT);
+
+	/** Commit the PostgreSQL fixture before the upgrade or contested rebuild begins. */
+	async function setupFixture(
+		pooled: ReportingHarness,
+		setup: (h: ReportingHarness) => Promise<unknown>,
+	): Promise<void> {
+		if (ctx.dialect === "sqlite") {
+			await setup(pooled);
+			return;
+		}
+
+		await bound.db.transaction().execute(async (db: DialectStorage["db"]) => {
+			const storage: StorageAccess = {};
+			for (const [name, config] of Object.entries(REPORTING_LAYOUT)) {
+				const indexes = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
+				storage[name] = new PluginStorageRepository(db, "otta", name, indexes);
+			}
+			await setup(makeReportingHarness(storage, { clock: pooled.clock }));
+		});
+	}
+
+	if (ctx.dialect === "postgres") {
+		test("fixture setup publishes its order and stamped claim only on commit", async () => {
+			const pooled = makeReportingHarness(bound.storage);
+			const id = "fixture-commit";
+			const claimId = reportingTransitionClaimId(id, null, "paid");
+
+			await setupFixture(pooled, async (h) => {
+				await seedPaidOrder(h, id, claimId);
+				expect([await pooled.orders.get(id), await pooled.applied.get(claimId)]).toEqual([
+					null,
+					null,
+				]);
+			});
+
+			expect(await pooled.orders.get(id)).toMatchObject({ orderId: id });
+			expect(await pooled.applied.get(claimId)).toMatchObject({
+				orderId: id,
+				appliedAt: pooled.now(),
+			});
+		});
+
+		test("fixture setup rolls back its order and stamped claim on failure", async () => {
+			const pooled = makeReportingHarness(bound.storage);
+			const id = "fixture-rollback";
+			const claimId = reportingTransitionClaimId(id, null, "paid");
+			const error = new Error("fixture setup aborted");
+
+			await expect(
+				setupFixture(pooled, async (h) => {
+					await seedPaidOrder(h, id, claimId);
+					throw error;
+				}),
+			).rejects.toBe(error);
+
+			expect([await pooled.orders.get(id), await pooled.applied.get(claimId)]).toEqual([
+				null,
+				null,
+			]);
+		});
+	}
 
 	const monthly = () =>
 		collectionOf<ReportingMonthlyDoc>(bound.storage, REPORTING_MONTHLY_COLLECTION);
@@ -362,7 +437,7 @@ describeEachDialect("EmdashReportingStore month grain and product lines (#572)",
 
 	test("once built, a year's top products scan no orders, and a store just upgraded scans them as it always did", async () => {
 		const seeded = makeReportingHarness(bound.storage);
-		await seed(seeded);
+		await setupFixture(seeded, seed);
 		const counting = countingOrders(bound.storage);
 		const h = makeReportingHarness(bound.storage, {
 			clock: seeded.clock,
@@ -403,7 +478,7 @@ describeEachDialect("EmdashReportingStore month grain and product lines (#572)",
 
 	test("a rebuild whose days move under it does not commit as clean", async () => {
 		const h = makeReportingHarness(bound.storage);
-		await seed(h);
+		await setupFixture(h, seed);
 		await settle(h);
 		await h.transitionOrder(
 			"o40",
@@ -890,5 +965,108 @@ describeEachDialect("EmdashReportingStore month cache: the review's holes (#572)
 		expect(await h.store.dayBefore(null, "2026-06-01")).toBe("2026-05-05");
 		expect(await h.store.dayBefore("2026-05-05", "2026-06-01")).toBe("2026-04-04");
 		expect(await h.store.dayBefore("2026-03-03", "2026-06-01")).toBeNull();
+	});
+});
+
+/** A calendar month, to the millisecond. */
+function wholeMonth(month: string, lastDay: number): DateRange {
+	return {
+		from: `${month}-01T00:00:00.000Z`,
+		to: `${month}-${String(lastDay)}T23:59:59.999Z`,
+	};
+}
+
+describeEachDialect("EmdashReportingStore month cache at the edges of the calendar", (ctx) => {
+	const bound = ctx.useStorage(REPORTING_LAYOUT);
+	const monthly = () =>
+		collectionOf<ReportingMonthlyDoc>(bound.storage, REPORTING_MONTHLY_COLLECTION);
+
+	/** One order on each side of every edge, then every day's lines and both months built. */
+	async function edgeMonths(): Promise<ReportingHarness> {
+		const h = makeReportingHarness(bound.storage);
+		for (const [createdAt, totalCents] of [
+			["0004-02-01T00:00:00.000Z", 1],
+			["0004-02-29T23:59:59.999Z", 2],
+			["0004-03-01T00:00:00.000Z", 4],
+			["1904-02-10T00:00:00.000Z", 8],
+			["9999-12-01T00:00:00.000Z", 16],
+			["9999-12-31T23:59:59.999Z", 32],
+		] as const) {
+			const id = `edge-${totalCents}`;
+			await h.seedOrder({ id, state: "paid", currency: "USD", createdAt, totalCents });
+			await h.seedOrderItem({
+				orderId: id,
+				productId: "p-edge",
+				title: "Edge",
+				unitPriceCents: totalCents,
+				quantity: 1,
+			});
+			await h.store.rebuildDayProducts(createdAt.slice(0, 10));
+		}
+		for (const month of ["0004-02", "9999-12"]) {
+			expect(await h.store.rebuildMonth(month)).toBe(true);
+		}
+		return h;
+	}
+
+	/** A month's USD sums with every figure replaced, still clean and of the current format. */
+	async function plant(month: string, revenueCents: number, orders: number): Promise<void> {
+		const doc = (await monthly().get(month))!;
+		expect(doc).toMatchObject({ dirty: 0, format: 1 });
+		await monthly().put(month, {
+			...doc,
+			currencies: {
+				USD: {
+					...doc.currencies!.USD!,
+					stateCounts: { paid: orders },
+					revenueOrders: orders,
+					revenueCents,
+					products: [{ productId: "p-edge", title: "Edge", qty: orders, cents: revenueCents }],
+				},
+			},
+		});
+	}
+
+	test.each([
+		["0004-02", 3],
+		["9999-12", 48],
+	])("a built %s holds only its own days", async (month, revenueCents) => {
+		await edgeMonths();
+		expect((await monthly().get(month))!.currencies).toMatchObject({
+			USD: { stateCounts: { paid: 2 }, revenueOrders: 2, revenueCents },
+		});
+	});
+
+	test("9999-12 is answered from its cache: its days can go", async () => {
+		const h = await edgeMonths();
+		const range = wholeMonth("9999-12", 31);
+		const want = await oracle(h, range);
+		expect(want.month).toMatchObject([{ revenueCents: 48, revenueOrderCount: 2 }]);
+		await h.dailyRaw.delete("USD:9999-12-01");
+		await h.dailyRaw.delete("USD:9999-12-31");
+		expect(await h.store.revenueByPeriod(range, "day")).toEqual([]);
+		expect(await answers(h, range)).toEqual(want);
+	});
+
+	test("a clean 0004-02 that an earlier release summed up to 1904 is never read", async () => {
+		const h = await edgeMonths();
+		// Every order from 0004-02-01 to 1904-02-29, which is where that release's month ended.
+		await plant("0004-02", 15, 4);
+		const range = wholeMonth("0004-02", 29);
+		const want = await oracle(h, range);
+		expect(want.month).toMatchObject([{ revenueCents: 3, revenueOrderCount: 2 }]);
+		expect(await answers(h, range)).toEqual(want);
+	});
+
+	test("every other clean month is still read as it was stored", async () => {
+		const h = makeReportingHarness(bound.storage);
+		await oneOrder(h, "may", "paid", "2026-05-10T10:00:00.000Z");
+		await settle(h);
+		// A figure its days cannot give, so an answer that has it came from this document.
+		await plant("2026-05", 12_345, 7);
+		const read = await answers(h, wholeMonth("2026-05", 31));
+		expect(read.month).toMatchObject([{ revenueCents: 12_345, revenueOrderCount: 7 }]);
+		expect(read.statuses).toEqual([{ status: "paid", orderCount: 7 }]);
+		expect(read.topRevenue).toMatchObject([{ qtySold: 7, revenueCents: 12_345 }]);
 	});
 });

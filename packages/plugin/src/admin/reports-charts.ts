@@ -142,10 +142,12 @@ export function timeBuckets(
 	const step = granularity === "week" ? 7 : 1;
 	const points: TimePoint[] = [];
 	if (monthly) {
-		for (let month = period.fromDay.slice(0, 7); month <= period.toDay.slice(0, 7);) {
+		const lastMonth = period.toDay.slice(0, 7);
+		for (let month = period.fromDay.slice(0, 7); month <= lastMonth; month = nextMonth(month)) {
 			const startDay = month === period.fromDay.slice(0, 7) ? period.fromDay : `${month}-01`;
 			points.push({ startDay, revenueCents: 0, orders: 0 });
-			month = nextMonth(month);
+			// Tested before stepping on: the month after 9999-12 sorts before every other.
+			if (month === lastMonth) break;
 		}
 	} else {
 		for (let offset = 0; offset < days; offset += step) {

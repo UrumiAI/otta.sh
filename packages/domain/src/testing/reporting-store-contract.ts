@@ -454,5 +454,68 @@ export function reportingStoreContract(
 			);
 			expect(empty).toEqual([]);
 		});
+
+		// -- the edges of the calendar ---------------------------------------------
+
+		describe("the first and last days a four-digit year can hold", () => {
+			/** Each order's cents are its own power of two, so a total names the orders in it. */
+			const EDGE_ORDERS = [
+				["0000-01-01T00:00:00.000Z", 1],
+				["0000-01-01T12:00:00.000Z", 2],
+				["0000-02-29T12:00:00.000Z", 4],
+				["0099-12-31T23:59:59.999Z", 8],
+				["1904-02-10T00:00:00.000Z", 16],
+				["2026-07-01T00:00:00.000Z", 32],
+				["9999-12-30T12:00:00.000Z", 64],
+				["9999-12-31T00:00:00.000Z", 128],
+				["9999-12-31T12:00:00.000Z", 256],
+				["9999-12-31T23:59:59.999Z", 512],
+			] as const;
+
+			test.each([
+				["9999-12-31T00:00:00.000Z", "9999-12-31T23:59:59.999Z", 896, 3],
+				["9999-12-31T23:59:59.999Z", "9999-12-31T23:59:59.999Z", 512, 1],
+				["9999-12-31T12:00:00.000Z", "9999-12-31T23:59:59.999Z", 768, 2],
+				["9999-12-31T00:00:00.000Z", "9999-12-31T23:59:59.998Z", 384, 2],
+				["9999-12-01T00:00:00.000Z", "9999-12-31T23:59:59.999Z", 960, 4],
+				["9999-12-30T12:00:00.000Z", "9999-12-31T23:59:59.999Z", 960, 4],
+				["0000-01-01T00:00:00.000Z", "0000-01-01T23:59:59.999Z", 3, 2],
+				["0000-01-01T00:00:00.000Z", "0000-01-01T00:00:00.000Z", 1, 1],
+				["0000-01-01T00:00:00.000Z", "0000-02-29T23:59:59.999Z", 7, 3],
+				["0099-12-01T00:00:00.000Z", "0100-01-31T23:59:59.999Z", 8, 1],
+				["2026-07-01T00:00:00.000Z", "2026-07-01T12:00:00.000Z", 32, 1],
+			])("%s to %s counts each order in it once", async (from, to, cents, orders) => {
+				const { store, seedOrder, seedOrderItem } = await makeStore();
+				for (const [createdAt, totalCents] of EDGE_ORDERS) {
+					const id = `edge-${totalCents}`;
+					await seedOrder({ id, state: "paid", currency: "USD", createdAt, totalCents });
+					await seedOrderItem({
+						orderId: id,
+						productId: "p-edge",
+						title: "Edge",
+						unitPriceCents: totalCents,
+						quantity: 1,
+					});
+				}
+				const range = { from, to };
+				// The fake's own week arithmetic reads years 0-99 as 1900-1999.
+				const intervals =
+					from < "0100" ? (["day", "month"] as const) : (["day", "week", "month"] as const);
+				for (const interval of intervals) {
+					const buckets = await store.revenueByPeriod(range, interval);
+					expect(
+						{
+							cents: buckets.reduce((sum, b) => sum + b.revenueCents, 0),
+							orders: buckets.reduce((sum, b) => sum + b.revenueOrderCount, 0),
+						},
+						interval,
+					).toEqual({ cents, orders });
+				}
+				expect(await store.ordersByStatus(range)).toEqual([{ status: "paid", orderCount: orders }]);
+				expect(await store.topProducts(range, "revenue", 10)).toEqual([
+					{ productId: "p-edge", titleSnapshot: "Edge", qtySold: orders, revenueCents: cents },
+				]);
+			});
+		});
 	});
 }

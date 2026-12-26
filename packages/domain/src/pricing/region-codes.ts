@@ -100,7 +100,15 @@ export function parseZoneRegions(regions: unknown): { codes: string[]; invalid: 
 	for (const entry of regions as unknown[]) {
 		const code = typeof entry === "string" ? zoneRegionCode(entry) : null;
 		if (code !== null) codes.push(code);
-		else invalid.push(typeof entry === "string" ? entry : String(entry));
+		else {
+			// Legacy JSON can shadow toString. An unreadable label must not
+			// take down a quote, even when the bad token is in another zone.
+			try {
+				invalid.push(String(entry));
+			} catch {
+				invalid.push("[invalid region]");
+			}
+		}
 	}
 	return { codes, invalid };
 }

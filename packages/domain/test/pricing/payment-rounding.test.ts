@@ -49,6 +49,19 @@ const PLAIN_CODES = SUPPORTED_CURRENCIES.filter(
 ).map((row) => row.code);
 
 describe("roundHalfUpToMultiple", () => {
+	test("all ten residues use the nearest payable amount, including near the safe limit", () => {
+		fc.assert(
+			fc.property(fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }), (amount) => {
+				const lower = amount - (amount % 10);
+				const result = roundHalfUpToMultiple(amount, 10);
+				expect(result).toBe(lower + (amount % 10 >= 5 ? 10 : 0));
+				expect(Number.isSafeInteger(result)).toBe(true);
+				expect(roundHalfUpToMultiple(result, 10)).toBe(result);
+			}),
+			{ examples: Array.from({ length: 10 }, (_, i): [number] => [Number.MAX_SAFE_INTEGER - i]) },
+		);
+	});
+
 	test("half-up to the nearest multiple", () => {
 		expect(roundHalfUpToMultiple(1234, 10)).toBe(1230);
 		expect(roundHalfUpToMultiple(1235, 10)).toBe(1240);

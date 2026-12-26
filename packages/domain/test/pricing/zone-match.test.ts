@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import type { ShippingZone } from "../../src/ports/shipping-rules-store.js";
+import { SUBDIVISION_PARENTS } from "../../src/pricing/iso-3166.generated.js";
 import { resolveShippingZone } from "../../src/pricing/zone-match.js";
 
 /** ADR-0021 Decisions 2–4: the zone comes from the address only; most
@@ -30,6 +31,42 @@ const required = (country: string) => ({ status: "region_code_required", country
 const storeBase = (country: string, region: string | null) => ({
 	...physical(country, region),
 	askForNarrower: false,
+});
+
+test("every CLDR containment edge distinguishes base-address fallback from buyer prompts (#478, #594)", () => {
+	for (const [child, parent] of SUBDIVISION_PARENTS) {
+		const country = child.slice(0, 2);
+		const national = zone("country", [country]);
+		const local = zone("local", [child]);
+		const regional = zone("parent", [parent]);
+		const zones = [local, national, regional];
+		expect(resolveShippingZone(zones, storeBase(country, null))).toEqual(
+			matched("country", country),
+		);
+		expect(resolveShippingZone(zones, physical(country))).toEqual(required(country));
+		expect(resolveShippingZone(zones, physical(country, parent.slice(3)))).toEqual(
+			required(country),
+		);
+		expect(resolveShippingZone(zones, storeBase(country, parent.slice(3)))).toEqual(
+			matched("parent", parent),
+		);
+		expect(resolveShippingZone([national, regional], physical(country, child.slice(3)))).toEqual(
+			matched("parent", parent),
+		);
+		const joined = zone("joined", [parent, child]);
+		expect(resolveShippingZone([joined], physical(country, parent.slice(3)))).toEqual(
+			matched("joined", parent),
+		);
+	}
+});
+
+test("malformed legacy entries cannot prevent a valid zone from matching", () => {
+	fc.assert(
+		fc.property(fc.jsonValue(), (value) => {
+			const legacy = zone("legacy", [{ toString: value }, "us"]);
+			expect(resolveShippingZone([legacy], physical("US"))).toEqual(matched("legacy", "US"));
+		}),
+	);
 });
 
 describe("resolveShippingZone", () => {
