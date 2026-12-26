@@ -86,6 +86,8 @@ import {
 	withCasRetry,
 } from "./cas-retry.js";
 import {
+	CART_ADD_CLAIM_MAX_AGE_MS,
+	CART_ADD_CLAIM_RENEW_MS,
 	CART_CREATE_KEYS_COLLECTION,
 	CART_MUTATION_INDEX_COLLECTION,
 	CARTS_COLLECTION,
@@ -97,6 +99,8 @@ import {
 	computeHoldExpiresAt,
 	findLineById,
 	findLineByReservation,
+	isoBefore,
+	isWaitingAdd,
 	newCartDoc,
 	normalizeCartDoc,
 	pruneMutations,
@@ -358,11 +362,22 @@ export class EmdashCartStore implements CartStore {
 		const result = await this.#casCart<ClaimMutationResult>("claimMutation", async () => {
 			const current = await this.#mustVersioned(input.cartId);
 			const doc = normalizeCartDoc(current.value);
+			const now = this.#clock.now().toISOString();
 			const existing = doc.mutations[input.key];
 			if (existing !== undefined) {
+				// Saved before the caller can take stock, so the sweep follows the claim to it.
+				const resumed = input.kind === "add" ? resumedAdd(existing, now) : existing;
+				if (resumed !== existing) {
+					const written = await this.#carts.compareAndSet(
+						input.cartId,
+						current.revision,
+						this.#withMutations(doc, { [input.key]: resumed }),
+					);
+					if (!written.applied) return CAS_RETRY;
+				}
 				return casDone<ClaimMutationResult>({
 					claimed: false,
-					recorded: toRecorded(input.key, input.cartId, existing),
+					recorded: toRecorded(input.key, input.cartId, resumed),
 				});
 			}
 
@@ -371,7 +386,7 @@ export class EmdashCartStore implements CartStore {
 				lineId: input.lineId ?? null,
 				resultingQty: null,
 				completed: false,
-				claimedAt: this.#clock.now().toISOString(),
+				claimedAt: now,
 			};
 			const next = this.#withMutations(doc, { [input.key]: claimed });
 			const written = await this.#carts.compareAndSet(input.cartId, current.revision, next);
@@ -672,6 +687,7 @@ export class EmdashCartStore implements CartStore {
 		let cursor = start?.page;
 		let restarted = scan?.clearedCursor === true;
 		const readInputs = new Set<string>();
+		let healFault: { readonly error: unknown } | undefined;
 		const canRead = () =>
 			scan?.canReadMore !== undefined
 				? scan.canReadMore(found.size)
@@ -766,7 +782,7 @@ export class EmdashCartStore implements CartStore {
 				setPosition(at(resumeEntry));
 				const doc = normalizeCartDoc(data);
 				if (doc.holdExpiresAt === null || doc.holdExpiresAt > now) continue;
-				const dead: DeadCandidates = { reservations: new Set(), claims: new Set() };
+				const dead = new DeadCandidates();
 				const progress: CartExpiryProgress | undefined =
 					scan === undefined
 						? undefined
@@ -787,8 +803,16 @@ export class EmdashCartStore implements CartStore {
 						options.shouldContinue,
 						progress,
 					);
-					if (dead.reservations.size > 0 || dead.claims.size > 0) {
-						await this.#healDeadCandidates(id, dead);
+					if (dead.size > 0) {
+						try {
+							await this.#healDeadCandidates(id, dead, now);
+						} catch (err) {
+							// Bookkeeping: the entries stay due and a later listing tries again, so a
+							// fault here must not cost the caller the holds it can release.
+							if (scan?.isRefusal?.(err) === true) throw err;
+							healFault ??= { error: err };
+							if (scan !== undefined) scan.error ??= err;
+						}
 					}
 				} catch (err) {
 					if (scan === undefined) throw err;
@@ -825,6 +849,8 @@ export class EmdashCartStore implements CartStore {
 			if (cursor === undefined) break;
 			if (page + 1 === MAX_EXPIRY_PAGES) incomplete();
 		}
+		// With no hold to hand back, the fault is all this call has to say.
+		if (healFault !== undefined && found.size === 0) throw healFault.error;
 		return [...found].map((reservationId) => ({ reservationId }));
 	}
 
@@ -1005,7 +1031,7 @@ export class EmdashCartStore implements CartStore {
 		const canReturn = () =>
 			progress === undefined ||
 			found.size > 0 ||
-			shouldContinue?.(dead.reservations.size + dead.claims.size > 0 ? 2 : 0, 1) !== false;
+			shouldContinue?.(dead.size > 0 ? 2 : 0, 1) !== false;
 		const start = progress?.entry;
 		const lines = start?.claim === undefined ? Object.keys(doc.lines) : [];
 		if (progress !== undefined) lines.sort();
@@ -1041,6 +1067,7 @@ export class EmdashCartStore implements CartStore {
 			}
 		}
 		const startClaim = start?.claim;
+		const forgetFrom = isoBefore(now, CART_ADD_CLAIM_MAX_AGE_MS);
 		const claims = Object.keys(doc.mutations);
 		if (progress !== undefined) claims.sort();
 		for (const key of claims) {
@@ -1058,14 +1085,21 @@ export class EmdashCartStore implements CartStore {
 			const reserve = await this.#reservationKeys.get(key);
 			const id = reservationIdOf(reserve);
 			if (record.expiring === undefined) {
-				if (reserve?.state === "terminal" && id === null) {
-					dead.claims.add(key);
+				// An add with nothing taken YET is never "no longer live": a retry can still
+				// take stock, so its deadline stays until it is old enough to forget.
+				const old = record.claimedAt <= forgetFrom;
+				if (id === null) {
+					if (reserve !== null) dead.claims.add(key);
+					else if (old) dead.untaken.add(key);
+					continue;
 				}
-				if (id === null || found.has(id)) continue;
-				// Not indexed YET, never "no longer live": the index is written before the
-				// debit, so a retry of this add can still take stock. Its deadline stays.
+				if (found.has(id)) continue;
+				// The index is written before the debit, so with no index there was none.
 				const index = await this.#reservationIndex.get(id);
-				if (index === null) continue;
+				if (index === null) {
+					if (old) dead.untaken.add(key);
+					continue;
+				}
 				if (index.terminalState !== undefined) {
 					dead.claims.add(key);
 					continue;
@@ -1080,8 +1114,9 @@ export class EmdashCartStore implements CartStore {
 					// The sweep's scan leaves an undebited reserve outstanding, so a debit
 					// that lands late is still found. A caller with no saved position is
 					// offered it, and its expiry retires the add.
-					if (progress !== undefined && hold === undefined && reserve?.state === "claimed") {
-						continue;
+					if (hold === undefined && reserve?.state === "claimed") {
+						if (old) dead.untaken.add(key);
+						if (old || progress !== undefined) continue;
 					}
 				}
 			}
@@ -1114,9 +1149,16 @@ export class EmdashCartStore implements CartStore {
 	 * Remember each inspected terminal entry, so a deadline shared by many dead
 	 * entries can advance across bounded listings. Keep the lines and ledger for
 	 * readers. A new reservation replaces the line's flag, and an expiry token
-	 * always keeps its entry in the sweep. A racing cart write can retry next tick.
+	 * always keeps its entry in the sweep.
+	 *
+	 * An add that waited a day with nothing taken is forgotten instead (see
+	 * `CART_ADD_CLAIM_MAX_AGE_MS`). Its age is judged again on the document this
+	 * writes over: a retry restamps the claim before it reserves, so the retry's write
+	 * either shows here or makes this one lose.
+	 *
+	 * One attempt. A lost write means the cart moved, and the next listing looks again.
 	 */
-	async #healDeadCandidates(cartId: string, dead: DeadCandidates): Promise<void> {
+	async #healDeadCandidates(cartId: string, dead: DeadCandidates, now: string): Promise<void> {
 		const current = await this.#carts.getVersioned(cartId);
 		if (current === null) return;
 		const doc = normalizeCartDoc(current.value);
@@ -1136,14 +1178,16 @@ export class EmdashCartStore implements CartStore {
 		}
 		for (const key of dead.claims) {
 			const record = doc.mutations[key];
-			if (
-				record?.kind === "add" &&
-				!record.completed &&
-				record.abandoned !== true &&
-				record.expiring === undefined &&
-				record.expiryIgnored !== true
-			) {
+			if (record !== undefined && isWaitingAdd(record)) {
 				mutations[key] = { ...record, expiryIgnored: true };
+				changed = true;
+			}
+		}
+		const forgetFrom = isoBefore(now, CART_ADD_CLAIM_MAX_AGE_MS);
+		for (const key of dead.untaken) {
+			const record = doc.mutations[key];
+			if (record !== undefined && isWaitingAdd(record) && record.claimedAt <= forgetFrom) {
+				delete mutations[key];
 				changed = true;
 			}
 		}
@@ -1361,6 +1405,26 @@ export class EmdashCartStore implements CartStore {
 	}
 }
 
+/**
+ * The claim an add resumes, as it must read before the add takes stock. Usually the
+ * claim as it is. Two would leave that stock where no sweep looks:
+ *
+ * - one old enough that the listing may be about to forget it
+ *   (`CART_ADD_CLAIM_RENEW_MS`), which is restamped;
+ * - an unfinished QUANTITY CHANGE. An add of an item the cart already holds is claimed
+ *   as one, and a retry comes back as an add once that line has gone. Expiry follows
+ *   only an `add` claim to a hold with no line, so it becomes one.
+ */
+function resumedAdd(claim: CartMutationRecord, now: string): CartMutationRecord {
+	if (claim.kind === "adjust" && !claim.completed) {
+		return { ...claim, kind: "add", lineId: null, claimedAt: now };
+	}
+	if (isWaitingAdd(claim) && claim.claimedAt <= isoBefore(now, CART_ADD_CLAIM_RENEW_MS)) {
+		return { ...claim, claimedAt: now };
+	}
+	return claim;
+}
+
 function toRecorded(
 	key: IdempotencyKey,
 	cartId: string,
@@ -1387,9 +1451,15 @@ function reservationIdOf(doc: ReservationKeyDoc | null): string | null {
 	return doc === null ? null : doc.reservationId;
 }
 
-/** What one listing found unexpirable on a cart: lapsed lines (by reservation id)
- *  and crashed claims (by mutation key) whose reservation is no longer live. */
-interface DeadCandidates {
-	readonly reservations: Set<string>;
-	readonly claims: Set<string>;
+/** What one listing found unexpirable on a cart: lapsed lines (by reservation id) and
+ *  crashed claims (by mutation key) whose reservation is no longer live, and claims
+ *  that waited a day (`CART_ADD_CLAIM_MAX_AGE_MS`) with no stock taken. */
+class DeadCandidates {
+	readonly reservations = new Set<string>();
+	readonly claims = new Set<string>();
+	readonly untaken = new Set<string>();
+
+	get size(): number {
+		return this.reservations.size + this.claims.size + this.untaken.size;
+	}
 }

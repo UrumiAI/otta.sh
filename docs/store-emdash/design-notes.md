@@ -493,8 +493,9 @@ the units are conserved.
 
 **The ledger is bounded — and the bound cannot drop a crash marker.** Three classes
 of record, three rules. A record that is claimed and neither completed nor abandoned
-is **never** pruned at any age: it is what tells a replayer to resume and what makes
-a dangling hold listable, so dropping one would orphan real stock. `completed`
+is **never** pruned to make room: it is what tells a replayer to resume and what makes
+a dangling hold listable, so dropping one unread would orphan real stock. Only the
+expiry listing removes one, a day old and with no hold behind it (below). `completed`
 records keep the last `CART_MUTATION_LEDGER_SIZE = 64`, oldest evicted. `abandoned`
 records — the audit trail of a reaped crash, whose units are already back and whose
 claim is retired, or of an add refused `OUT_OF_STOCK`, which never had a hold and
@@ -537,7 +538,8 @@ query ceiling interrupts a flip, that hold keeps its place for guarded replay.
 If the host rejects its outgoing cursor, replay starts with the same entry and
 remaining saved IDs, then wraps to the first page. An ordinary failed lookup or
 flip is retried on a later lap. A saved position is
-trusted for five minutes after the cadence state was last saved. Unbounded callers
+trusted until five minutes after the cadence state was last saved. A listing that
+cannot write its marks (below) still returns the holds it found. Unbounded callers
 start at the first page.
 
 **An add waiting for its debit is never taken for dead.** The reservation index is
@@ -547,11 +549,27 @@ line, and the claim is then the only thing that leads to that hold. So its deadl
 stays, in active and checked-out carts alike, and no cart row is written for it. The
 cron's walk also passes over an indexed claim with no hold while its reserve is
 undecided, so a debit in flight while it looks is found on a later lap. An unbounded
-caller is offered that claim and retires it, as before, and a debit that lands
-afterwards waits for a retry of the key.
+caller is offered that claim and retires it, as before (until it is old enough to
+forget, below), and a debit that lands afterwards waits for a retry of the key.
 
-Two costs follow. A claim that never resumes is read again on every lap, for good,
-and its cart is never pruned.
+**A claim that has waited a day is forgotten.** Left alone these claims only add up:
+every lap reads all of them, a live hold behind them waits that much longer, and their
+carts are never pruned. So once a claim is `CART_ADD_CLAIM_MAX_AGE_MS` old and still
+has no hold, the listing takes its record off the cart. That moves no stock, because
+none was taken. The age is judged again on the document the write replaces.
+
+A later retry of the key then finds no record, and claims the key again before it
+reserves. If it dies after the debit, the new claim leads to the hold as any claim
+does. A retry that finds the old claim still there restamps it, in the write before
+its reserve, once the claim is half that age (`CART_ADD_CLAIM_RENEW_MS`). So the claim
+cannot be forgotten between the retry's claim and its debit. If the shopper added the
+item again in between, the retry is a quantity change of that line and is claimed as
+one. Should it die there, and the line go, the next retry is an add once more, and
+turns its claim back into an `add` before it reserves: expiry follows only those to a
+hold with no line.
+
+Marking the old claim `abandoned` instead would leave a gap: the retry would take
+stock under a claim no sweep reads, and only another retry would give it back.
 
 **What expiry can never act on is marked, not dropped.** A lapsed line or claim whose
 reservation is final, or whose hold an order adopted, gets `expiryIgnored` and leaves

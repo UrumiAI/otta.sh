@@ -4,20 +4,27 @@
  * - **An add stopped before its reservation is indexed.** The index is written before
  *   the stock debit, so "no index" means "nothing taken yet", never "no longer live". A
  *   sweep that dropped the claim there would never see the stock a later retry takes.
+ * - **An add that waited a day.** With nothing taken it is forgotten, so these adds
+ *   cannot pile up ahead of live holds. Whatever its shopper does next, every unit a
+ *   retry takes is on a line or comes back, once.
  * - **The bounded scan.** The cron lists a few storage calls at a time and saves where
  *   it stopped. Entries it can do nothing about must be walked past without a write,
  *   and must never keep the holds behind them waiting.
  */
 import {
+	addLine,
 	cartMutationKey,
 	createCart,
 	currency,
 	expireHolds,
 	getCart,
 	idempotencyKey,
+	sku as toSku,
 } from "@urumi.ai/otta-domain";
 import { describe, expect, it } from "vitest";
 import {
+	CART_ADD_CLAIM_MAX_AGE_MS,
+	CART_ADD_CLAIM_RENEW_MS,
 	CARTS_COLLECTION,
 	collectionOf,
 	INVENTORY_COLLECTION,
@@ -37,6 +44,7 @@ import {
 	failCall,
 	InjectedCrashError,
 	isUpdateWrite,
+	nthCall,
 	onId,
 	parkCall,
 	stoppingStorage,
@@ -50,10 +58,14 @@ const QTY = 2;
 /** Storage calls of one reserve, measured, and how many of them come before its index. */
 const RESERVE_CALLS = 9;
 const CALLS_BEFORE_INDEX = 3;
+/** ... and before its stock debit, the seventh. */
+const CALLS_BEFORE_DEBIT = 6;
 /** Calls one listing may spend here: about what a Workers Free tick can give it. */
 const LISTING_CALLS = 12;
 /** More ticks than any lap here needs. */
 const MAX_TICKS = 60;
+/** For a case that stops one request after each of its calls: some twenty runs, on D1. */
+const LOOP_TIMEOUT_MS = 180_000;
 
 type Key = ReturnType<typeof cartMutationKey>;
 
@@ -169,6 +181,13 @@ export function cartExpiryScanCases(bound: {
 		return { cartId: cart, stock, key };
 	}
 
+	/** The same add before it has claimed anything. */
+	async function unclaimedAdd(h: CartHarness, stock: string): Promise<Add> {
+		await h.seedStock(stock, SHELF);
+		const cartId = await createCart(h.deps, USD);
+		return { cartId, stock, key: cartMutationKey(cartId, idempotencyKey(`add-${stock}`)) };
+	}
+
 	const reserve = (h: CartHarness, add: Add) => h.inventory.reserve(add.stock, QTY, add.key);
 
 	/** The add's reserve, dead after `calls` storage calls. */
@@ -276,6 +295,386 @@ export function cartExpiryScanCases(bound: {
 			expect(await stockOf(add.stock)).toEqual(HELD);
 			expect(wins(await lap(h))).toBe(1);
 			expect(await stockOf(add.stock)).toEqual(RETURNED);
+		});
+	});
+
+	describe("an add that waited a day with nothing taken", () => {
+		const claimOf = async (add: Add) => (await carts().get(add.cartId))?.mutations[add.key];
+		/** The shopper's request again, under the same key. */
+		const retry = (h: CartHarness, add: Add, request = `add-${add.stock}`) =>
+			addLine(h.deps, add.cartId, toSku(add.stock), null, QTY, idempotencyKey(request));
+
+		/** An add dead after `stop` calls of its reserve, `age` ms ago. */
+		async function waitingAdd(h: CartHarness, stop: number, age: number): Promise<Add> {
+			const add = await claimedAdd(h, "SKU-1");
+			await reserveStoppedAfter(h, add, stop);
+			h.advance(age);
+			return add;
+		}
+
+		it("the debit is the call after the ones these cases stop at", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await claimedAdd(h, "SKU-1");
+			await reserveStoppedAfter(h, add, CALLS_BEFORE_DEBIT);
+			expect(await stockOf(add.stock)).toEqual(RETURNED);
+			const other = await claimedAdd(h, "SKU-2");
+			await reserveStoppedAfter(h, other, CALLS_BEFORE_DEBIT + 1);
+			expect(await stockOf(other.stock)).toEqual(HELD);
+		});
+
+		describe.each(["active", "checked out"] as const)("in a cart that is %s", (state) => {
+			it.each(upTo(0, CALLS_BEFORE_DEBIT))(
+				"stopped after %i calls: kept until a day old, then forgotten",
+				async (stop) => {
+					const h = makeCartHarness(bound.storage);
+					const add = await waitingAdd(h, stop, CART_ADD_CLAIM_MAX_AGE_MS - 1);
+					if (state === "checked out") {
+						expect(await h.store.checkout(add.cartId, "order-1" as never)).toBe(true);
+					}
+					const before = await carts().getVersioned(add.cartId);
+					expect(wins(await lap(h))).toBe(0);
+					expect(await carts().getVersioned(add.cartId)).toEqual(before);
+
+					h.advance(1);
+					expect(wins(await lap(h))).toBe(0);
+					const after = await carts().get(add.cartId);
+					expect(after?.mutations).toEqual({});
+					expect(after?.holdExpiresAt).toBeNull();
+					// Not the shopper's write, so the cart's age for the prune does not move.
+					expect(after?.updatedAt).toBe(before?.value.updatedAt);
+					expect(await stockOf(add.stock)).toEqual(RETURNED);
+				},
+			);
+		});
+
+		it.each(upTo(0, CALLS_BEFORE_DEBIT))(
+			"stopped after %i calls: one unbounded sweep forgets it too",
+			async (stop) => {
+				const h = makeCartHarness(bound.storage);
+				const add = await waitingAdd(h, stop, CART_ADD_CLAIM_MAX_AGE_MS);
+				expect(await expireHolds(h.deps)).toBe(0);
+				expect((await carts().get(add.cartId))?.mutations).toEqual({});
+				expect((await carts().get(add.cartId))?.holdExpiresAt).toBeNull();
+			},
+		);
+
+		it.each([CART_ADD_CLAIM_MAX_AGE_MS, 30 * CART_ADD_CLAIM_MAX_AGE_MS])(
+			"a hold is released however old its add is (%i ms), never forgotten",
+			async (age) => {
+				const h = makeCartHarness(bound.storage);
+				const add = await heldAdd(h, "SKU-1");
+				h.advance(age);
+				expect(wins(await lap(h))).toBe(1);
+				expect(await stockOf(add.stock)).toEqual(RETURNED);
+				expect(await claimOf(add)).toMatchObject({ abandoned: true });
+			},
+		);
+
+		// Stopped at 0 the listing's stale read says "no reserve", and it is the write that
+		// forgets which has to notice. Later, its read of the SKU already shows the hold.
+		it.each([0, CALLS_BEFORE_DEBIT])(
+			"stopped after %i calls: an add another call finished between the listing's reads is left to it",
+			async (stop) => {
+				const h = makeCartHarness(bound.storage);
+				const add = await waitingAdd(h, stop, CART_ADD_CLAIM_MAX_AGE_MS);
+				// The whole retry lands after the listing read the undebited reserve.
+				const raw = keys();
+				let raced = false;
+				const racing = delegatingCollection(raw, {
+					async get(id) {
+						const read = await raw.get(id);
+						if (id === add.key && !raced) {
+							raced = true;
+							expect(await retry(h, add)).toMatchObject({ ok: true });
+						}
+						return read;
+					},
+				});
+				await lap(h, {
+					storage: withCollection(bound.storage, RESERVATION_KEYS_COLLECTION, racing),
+				});
+				expect(raced).toBe(true);
+				expect(await claimOf(add)).toMatchObject({ completed: true });
+				expect(await stockOf(add.stock)).toEqual(HELD);
+				h.advance(PAST_TTL_MS);
+				expect(wins(await lap(h))).toBe(1);
+				expect(await stockOf(add.stock)).toEqual(RETURNED);
+			},
+		);
+
+		it("a retry that resumed the claim between the listing's reads keeps it", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await waitingAdd(h, 0, CART_ADD_CLAIM_MAX_AGE_MS);
+			const raw = keys();
+			let resumed = false;
+			const racing = delegatingCollection(raw, {
+				async get(id) {
+					const read = await raw.get(id);
+					if (id === add.key && !resumed) {
+						resumed = true;
+						await h.store.claimMutation({ key: add.key, cartId: add.cartId, kind: "add" });
+					}
+					return read;
+				},
+			});
+			await tick(
+				h,
+				{},
+				{
+					storage: withCollection(bound.storage, RESERVATION_KEYS_COLLECTION, racing),
+				},
+			);
+			expect(resumed).toBe(true);
+			expect(await claimOf(add)).toMatchObject({ claimedAt: h.clock.now().toISOString() });
+		});
+
+		describe.each(SWEEPS)("swept by %s", (how) => {
+			it.each(upTo(0, CALLS_BEFORE_DEBIT))(
+				"stopped after %i calls: a later retry adds the line, and its units come back once",
+				async (stop) => {
+					const h = makeCartHarness(bound.storage);
+					const add = await waitingAdd(h, stop, CART_ADD_CLAIM_MAX_AGE_MS);
+					await sweep(h, how);
+					expect(await claimOf(add)).toBeUndefined();
+
+					const first = await retry(h, add);
+					expect(first).toMatchObject({ ok: true, line: { qty: QTY } });
+					// The request once more answers the same line and takes nothing.
+					expect(await retry(h, add)).toEqual(first);
+					expect(await stockOf(add.stock)).toEqual(HELD);
+
+					h.advance(PAST_TTL_MS);
+					for (let n = 0; n < 2; n++) {
+						await sweep(h, how);
+						expect(await stockOf(add.stock)).toEqual(RETURNED);
+					}
+					expect((await getCart(h.deps, add.cartId))?.lines).toEqual([]);
+				},
+			);
+
+			it.each([0, CALLS_BEFORE_INDEX, CALLS_BEFORE_DEBIT])(
+				"stopped after %i calls: a later retry that dies at any call leaves no units taken",
+				async (stop) => {
+					const h = makeCartHarness(bound.storage);
+					let died = 0;
+					let held = 0;
+					for (let calls = 0; ; calls++) {
+						const add = await claimedAdd(h, `SKU-${calls}`);
+						await reserveStoppedAfter(h, add, stop);
+						h.advance(CART_ADD_CLAIM_MAX_AGE_MS);
+						await sweep(h, how);
+						expect(await claimOf(add)).toBeUndefined();
+
+						const dying = stoppingStorage(bound.storage, calls);
+						const finished = await retry(peerOf(h, dying.storage), add).then(
+							() => true,
+							(err: unknown) => {
+								if (err instanceof InjectedCrashError) return false;
+								throw err;
+							},
+						);
+						if (!finished) died++;
+						if ((await stockOf(add.stock)).holds > 0) held++;
+						h.advance(PAST_TTL_MS);
+						for (let n = 0; n < 2; n++) {
+							await sweep(h, how);
+							expect(await stockOf(add.stock), `dead after ${calls} calls`).toEqual(RETURNED);
+						}
+						if (finished) break;
+					}
+					// It died on both sides of the debit.
+					expect(held).toBeGreaterThan(1);
+					expect(died).toBeGreaterThan(held);
+				},
+				LOOP_TIMEOUT_MS,
+			);
+		});
+
+		it("a retry that resumed the claim just before it was a day old is still followed", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await waitingAdd(h, CALLS_BEFORE_INDEX, CART_ADD_CLAIM_MAX_AGE_MS - 1);
+			// The retry has its claim, and is slow to reserve.
+			await h.store.claimMutation({ key: add.key, cartId: add.cartId, kind: "add" });
+			const resumedAt = h.clock.now().toISOString();
+			h.advance(1000);
+			await lap(h);
+			expect(await claimOf(add)).toMatchObject({ claimedAt: resumedAt });
+			// It takes the stock and dies before the cart line.
+			expect(await reserve(h, add)).toMatchObject({ ok: true });
+			h.advance(PAST_TTL_MS);
+			expect(wins(await lap(h))).toBe(1);
+			expect(await stockOf(add.stock)).toEqual(RETURNED);
+		});
+
+		it("a retry restamps its claim from half a day on, and leaves a younger one as it is", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await waitingAdd(h, 0, CART_ADD_CLAIM_RENEW_MS - 1);
+			const claim = { key: add.key, cartId: add.cartId, kind: "add" } as const;
+			const before = await carts().getVersioned(add.cartId);
+			const resumed = { claimed: false, recorded: { completed: false } };
+			expect(await h.store.claimMutation(claim)).toMatchObject(resumed);
+			expect(await carts().getVersioned(add.cartId)).toEqual(before);
+
+			h.advance(1);
+			expect(await h.store.claimMutation(claim)).toMatchObject(resumed);
+			const now = h.clock.now().toISOString();
+			expect(await claimOf(add)).toMatchObject({ claimedAt: now, completed: false });
+			expect((await carts().get(add.cartId))?.holdExpiresAt).toBe(now);
+		});
+
+		it("never restamps a claim that is finished, or that expiry has retired", async () => {
+			const h = makeCartHarness(bound.storage);
+			const done = await claimedAdd(h, "SKU-DONE");
+			expect(await retry(h, done)).toMatchObject({ ok: true });
+			const reaped = await heldAdd(h, "SKU-REAPED");
+			h.advance(PAST_TTL_MS);
+			await lap(h);
+			h.advance(CART_ADD_CLAIM_MAX_AGE_MS);
+			for (const { cartId, key } of [done, reaped]) {
+				const before = await carts().getVersioned(cartId);
+				const answer = await h.store.claimMutation({ key, cartId, kind: "add" });
+				expect(answer.claimed).toBe(false);
+				expect(await carts().getVersioned(cartId)).toEqual(before);
+			}
+		});
+
+		it("a retry that resumes the claim while the listing is forgetting it keeps it", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await waitingAdd(h, 0, CART_ADD_CLAIM_MAX_AGE_MS);
+			const forget = parkCall(carts(), onId(add.cartId, isUpdateWrite));
+			const listing = lap(h, {
+				storage: withCollection(bound.storage, CARTS_COLLECTION, forget.collection),
+			});
+			try {
+				await forget.arrived;
+				await h.store.claimMutation({ key: add.key, cartId: add.cartId, kind: "add" });
+			} finally {
+				forget.release();
+			}
+			await listing;
+			const now = h.clock.now().toISOString();
+			expect(await claimOf(add)).toMatchObject({ claimedAt: now, completed: false });
+			expect(await reserve(h, add)).toMatchObject({ ok: true });
+			h.advance(PAST_TTL_MS);
+			expect(wins(await lap(h))).toBe(1);
+			expect(await stockOf(add.stock)).toEqual(RETURNED);
+		});
+
+		it("a retry whose claim is forgotten while it resumes it claims the key again", async () => {
+			const h = makeCartHarness(bound.storage);
+			const add = await waitingAdd(h, 0, CART_ADD_CLAIM_MAX_AGE_MS);
+			const resume = parkCall(carts(), onId(add.cartId, isUpdateWrite));
+			const peer = peerOf(h, withCollection(bound.storage, CARTS_COLLECTION, resume.collection));
+			const claiming = peer.store.claimMutation({
+				key: add.key,
+				cartId: add.cartId,
+				kind: "add",
+			});
+			try {
+				await resume.arrived;
+				await lap(h);
+				expect(await claimOf(add)).toBeUndefined();
+			} finally {
+				resume.release();
+			}
+			expect(await claiming).toEqual({ claimed: true });
+			expect(await claimOf(add)).toMatchObject({ claimedAt: h.clock.now().toISOString() });
+		});
+
+		it.each([0, CALLS_BEFORE_INDEX, CALLS_BEFORE_DEBIT])(
+			"stopped after %i calls: a retry after the shopper added the item again adds to that line",
+			async (stop) => {
+				const h = makeCartHarness(bound.storage);
+				const add = await waitingAdd(h, stop, CART_ADD_CLAIM_MAX_AGE_MS);
+				await lap(h);
+				expect(await retry(h, add, "again")).toMatchObject({ ok: true, line: { qty: QTY } });
+				expect(await retry(h, add)).toMatchObject({ ok: true, line: { qty: 2 * QTY } });
+				expect(await stockOf(add.stock)).toEqual({ onHand: SHELF - 2 * QTY, holds: 1 });
+				h.advance(PAST_TTL_MS);
+				expect(wins(await lap(h))).toBe(1);
+				expect(await stockOf(add.stock)).toEqual(RETURNED);
+			},
+		);
+
+		/** The shopper's retry, stopped by a crash after the debit and before the line. */
+		async function retryDiesHolding(h: CartHarness, add: Add): Promise<void> {
+			// The debit is the SKU's first guarded write, the attach stamp its second.
+			const stamp = failCall(inventory(), nthCall(2, onId(add.stock, isUpdateWrite)));
+			await crashed(
+				retry(
+					peerOf(h, withCollection(bound.storage, INVENTORY_COLLECTION, stamp.collection)),
+					add,
+				),
+			);
+			expect(await stockOf(add.stock)).toEqual(HELD);
+		}
+
+		it.each(["was forgotten first", "is the first attempt"] as const)(
+			"an add that %s, then died changing the quantity of a line now gone, is still followed",
+			async (path) => {
+				const h = makeCartHarness(bound.storage);
+				let changed = 0;
+				for (let calls = 0; ; calls++) {
+					const add: Add =
+						path === "was forgotten first"
+							? await claimedAdd(h, `SKU-${calls}`)
+							: await unclaimedAdd(h, `SKU-${calls}`);
+					h.advance(CART_ADD_CLAIM_MAX_AGE_MS);
+					await lap(h);
+					expect(await claimOf(add)).toBeUndefined();
+
+					// The cart gains the item under another key, so this request adds to that line.
+					expect(await retry(h, add, `other-${calls}`)).toMatchObject({ ok: true });
+					const dying = stoppingStorage(bound.storage, calls);
+					const finished = await retry(peerOf(h, dying.storage), add).then(
+						() => true,
+						(err: unknown) => {
+							if (err instanceof InjectedCrashError) return false;
+							throw err;
+						},
+					);
+					h.advance(PAST_TTL_MS);
+					await lap(h);
+					expect(await stockOf(add.stock)).toEqual(RETURNED);
+					const claim = await claimOf(add);
+					// From here on the change is recorded, so a retry only reads it back.
+					if (finished || claim?.completed === true) break;
+					if (claim !== undefined) {
+						expect(claim).toMatchObject({ kind: "adjust", completed: false });
+						changed++;
+					}
+
+					// The line is gone, so the next retry is an add again, and it dies holding stock.
+					await retryDiesHolding(h, add);
+					expect(await claimOf(add)).toMatchObject({ kind: "add", completed: false });
+					h.advance(PAST_TTL_MS);
+					for (let n = 0; n < 2; n++) {
+						await lap(h);
+						expect(await stockOf(add.stock), `dead after ${calls} calls`).toEqual(RETURNED);
+					}
+				}
+				expect(changed).toBeGreaterThan(1);
+			},
+			LOOP_TIMEOUT_MS,
+		);
+
+		it("forgets a long run of them a few per listing, and still reaches the hold behind", async () => {
+			const h = makeCartHarness(bound.storage);
+			const first = await claimedAdd(h, "WAIT-0");
+			for (let n = 1; n < 12; n++) {
+				const add = await claimedAdd(h, `WAIT-${n}`, first.cartId);
+				if (n % 3 > 0) await reserveStoppedAfter(h, add, CALLS_BEFORE_INDEX + (n % 3) - 1);
+			}
+			h.advance(CART_ADD_CLAIM_MAX_AGE_MS);
+			const young = await claimedAdd(h, "YOUNG", first.cartId);
+			const live = await heldAdd(h, "ZZ-LIVE");
+			h.advance(PAST_TTL_MS);
+			const ticks = await lap(h);
+			expect(ticks.length).toBeGreaterThan(1);
+			expect(ticks.every(({ calls }) => calls <= LISTING_CALLS)).toBe(true);
+			expect(wins(ticks)).toBe(1);
+			expect(await stockOf(live.stock)).toEqual(RETURNED);
+			expect(Object.keys((await carts().get(first.cartId))?.mutations ?? {})).toEqual([young.key]);
 		});
 	});
 
@@ -557,6 +956,95 @@ export function cartExpiryScanCases(bound: {
 				true,
 			);
 			expect(doc?.holdExpiresAt).toBeNull();
+		});
+
+		/** A cart whose dead line the listing would mark, and a live hold in the same cart. */
+		async function deadAndLive(h: CartHarness) {
+			const cartId = await createCart(h.deps, USD);
+			await deadLine(h, "DEAD", cartId);
+			const live = await heldAdd(h, "SKU-LIVE", cartId);
+			h.advance(PAST_TTL_MS);
+			return { cartId, live, marked: async () => (await carts().get(cartId))?.lines.DEAD };
+		}
+		const failingCarts = (cartId: string, once: boolean) =>
+			withCollection(
+				bound.storage,
+				CARTS_COLLECTION,
+				failCall(carts(), onId(cartId, isUpdateWrite), { once }).collection,
+			);
+
+		it("an unbounded sweep still releases its holds when it cannot mark a dead entry", async () => {
+			const h = makeCartHarness(bound.storage);
+			const { cartId, live, marked } = await deadAndLive(h);
+			// Only the first write of the cart fails: the mark. The release after it works.
+			expect(await expireHolds(peerOf(h, failingCarts(cartId, true)).deps)).toBe(1);
+			expect(await stockOf(live.stock)).toEqual(RETURNED);
+			expect((await marked())?.expiryIgnored).toBeUndefined();
+
+			// With no hold left to release, the same fault is the caller's to hear about.
+			await crashed(expireHolds(peerOf(h, failingCarts(cartId, true)).deps));
+			// The entry stayed due, so the next sweep marks it.
+			expect(await expireHolds(h.deps)).toBe(0);
+			expect((await marked())?.expiryIgnored).toBe(true);
+			expect((await carts().get(cartId))?.holdExpiresAt).toBeNull();
+		});
+
+		it("an unbounded sweep goes on to the carts behind one it cannot mark", async () => {
+			const h = makeCartHarness(bound.storage);
+			const cartId = await createCart(h.deps, USD);
+			await deadLine(h, "DEAD", cartId);
+			const live = await heldAdd(h, "SKU-LIVE");
+			h.advance(PAST_TTL_MS);
+			expect(await expireHolds(peerOf(h, failingCarts(cartId, false)).deps)).toBe(1);
+			expect(await stockOf(live.stock)).toEqual(RETURNED);
+		});
+
+		it("a mark that loses to another cart write is left for the next sweep, not retried", async () => {
+			const h = makeCartHarness(bound.storage);
+			const { cartId, live, marked } = await deadAndLive(h);
+			const real = carts();
+			let writes = 0;
+			const losing = delegatingCollection(real, {
+				async compareAndSet(id, revision, data) {
+					if (id === cartId && writes++ === 0) {
+						await real.put(id, (await real.get(id))!);
+					}
+					return real.compareAndSet(id, revision, data);
+				},
+			});
+			const now = h.clock.now().toISOString();
+			const peer = peerOf(h, withCollection(bound.storage, CARTS_COLLECTION, losing));
+			expect(await peer.store.listExpired(now, now)).toEqual([
+				{ reservationId: await reservationOf(live) },
+			]);
+			expect(writes).toBe(1);
+			expect((await marked())?.expiryIgnored).toBeUndefined();
+			expect(await expireHolds(h.deps)).toBe(1);
+			expect((await marked())?.expiryIgnored).toBe(true);
+		});
+
+		it("the bounded scan reports a mark it cannot write, and skips no hold for it", async () => {
+			const h = makeCartHarness(bound.storage);
+			const { cartId, live, marked } = await deadAndLive(h);
+			const scan: { position?: CartExpiryPosition } = {};
+			const storage = failingCarts(cartId, false);
+			// Room to find the dead line, not to look at the hold behind it.
+			expect(await tick(h, scan, { calls: 6, storage })).toMatchObject({
+				won: 0,
+				error: { name: "InjectedCrashError" },
+			});
+			expect(scan.position?.after).toBeUndefined();
+			expect(await tick(h, scan)).toMatchObject({ won: 1 });
+			expect(await stockOf(live.stock)).toEqual(RETURNED);
+
+			const again = await heldAdd(h, "SKU-LIVE-2", cartId);
+			h.advance(PAST_TTL_MS);
+			expect(await tick(h, {}, { calls: 100, limit: 10, storage })).toMatchObject({
+				won: 1,
+				error: { name: "InjectedCrashError" },
+			});
+			expect(await stockOf(again.stock)).toEqual(RETURNED);
+			expect((await marked())?.expiryIgnored).toBeUndefined();
 		});
 
 		it("a new hold on a retired line is swept again", async () => {
