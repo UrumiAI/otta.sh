@@ -37,9 +37,9 @@
  * host's index sync degrades silently (ADR-0019 §5).
  *
  * Dates are stored as ISO-8601 UTC text, never as `Date`: a `Date` does not
- * round-trip through a JSON column, and ISO text compares lexicographically
- * exactly as it compares chronologically, which is what every watermark guard on
- * this port already relies on. Branded types (`Money`, `Sku`, `ProductId`,
+ * round-trip through a JSON column. Four-digit years keep CMS timestamps and
+ * sortable dates in chronological text order. Optimistic edit tokens use
+ * equality and can also carry expanded ISO years. Branded types (`Money`, `Sku`, `ProductId`,
  * `IdempotencyKey`) are stored as themselves — the brands are erased at runtime,
  * so the stored JSON is plain, and the same convention the order documents use.
  */
@@ -115,7 +115,7 @@ export interface CollectionIndexDeclaration {
  * `EmdashProductCommerceStore.listProducts`.
  *
  * `sku_owners` declares its natural key, which IS its document id — a lookup
- * plan, never the enforcement. The store reaches it by id alone.
+ * plan, never the enforcement. The store reaches it by document id.
  *
  * Declared as a plain (non-unique) `indexes` entry, NOT `uniqueIndexes`: the
  * host materializes a declared unique index as ONE PHYSICAL SQLITE INDEX per
@@ -332,6 +332,10 @@ export interface SkuOwnerDoc {
 	 * FIRST-SKU ASYMMETRY), so a takeover leaves the sku's stock exactly where it is.
 	 */
 	createsTarget?: boolean;
+	/** Identifies the empty inventory row allocated by this claim. */
+	allocationId?: string;
+	/** A lease holder is withdrawing the unused allocation before releasing the claim. */
+	withdrawing?: true;
 }
 
 /** Who is asking about a sku claim — a product row, or one variant of one. */
@@ -351,6 +355,7 @@ export function newSkuOwnerDoc(
 	ref: SkuOwnerRef,
 	claimedAt: string,
 	createsTarget: boolean,
+	allocationId?: string,
 ): SkuOwnerDoc {
 	return {
 		sku,
@@ -360,26 +365,33 @@ export function newSkuOwnerDoc(
 		live: true,
 		claimedAt,
 		createsTarget,
+		...(allocationId === undefined ? {} : { allocationId }),
 	};
 }
 
 /**
- * Does the claim's owner still OWE a stock carry away from `sku`?
+ * Does the claim's owner still OWE a stock carry away from, or into, the claimed sku?
  *
  * A rename whose move was blocked by a live hold keeps the SOURCE sku's claim while
  * the carry is outstanding. Without that, the sku would look free to a different
  * owner, who would ADOPT its still-present units under THE FIRST-SKU ASYMMETRY — and a
  * later completion of the blocked carry would then zero them out from under it and
  * deposit them in the first product's target.
+ *
+ * The TARGET counts too. A product deleted before its units have landed no longer backs
+ * its new sku, but the units are still on their way there: an owner who took the sku
+ * meanwhile would be handed stock that is not theirs.
  */
-export function owesCarryFrom(doc: ProductCommerceDoc, claim: SkuOwnerDoc, sku: string): boolean {
+export function owesCarry(doc: ProductCommerceDoc, claim: SkuOwnerDoc): boolean {
 	const records =
 		claim.ownerKind === "product"
 			? doc.pendingRenames
 			: claim.variantKey === null
 				? undefined
 				: doc.variants[claim.variantKey]?.pendingRenames;
-	return Object.values(records ?? {}).some((carry) => carry.fromSku === sku);
+	return Object.values(records ?? {}).some(
+		(carry) => carry.fromSku === claim.sku || carry.toSku === claim.sku,
+	);
 }
 
 /**

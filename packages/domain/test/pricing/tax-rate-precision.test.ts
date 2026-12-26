@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import {
@@ -62,6 +63,27 @@ function request(amount: number, over: Partial<TaxRequest> = {}): TaxRequest {
 		...over,
 	};
 }
+
+test("a legacy shipping flag uses the effective rate even after a bps-only edit (#425, #447)", () => {
+	fc.assert(
+		fc.property(fc.integer({ min: 0, max: 9_999_949 }), fc.boolean(), (ppm, edit) => {
+			const bps = Math.floor((ppm + 50) / 100) + (edit ? 1 : 0);
+			const table = rateTableOf([
+				rate({ id: "a" }),
+				rate({ id: "b", rateBps: bps, ratePpm: ppm, appliesToShipping: false }),
+			]);
+			// At 1,000,000 minor units the tax is the effective ppm exactly.
+			const req = request(1_000_000, {
+				shipping: { amountCents: cents(1_000_000), methodId: "m" },
+			});
+			const answer = applyRateTable(req, table, new Map());
+			const expected = edit ? bps * 100 : ppm;
+			expect(answer.shipping?.taxCents).toBe(expected);
+			expect(answer.lines[0]?.taxCents).toBe(expected);
+			expect(validateTaxResult(req, answer)).toEqual(answer);
+		}),
+	);
+});
 
 describe("the rate value: rateBps + an optional finer ratePpm", () => {
 	test("ratePpmOf reads ratePpm when present, else the whole basis points × 100", () => {

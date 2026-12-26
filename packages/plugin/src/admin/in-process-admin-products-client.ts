@@ -78,7 +78,7 @@ import {
 	requireMoney,
 	requireNullableInteger,
 	requireSku,
-	requireWatermark,
+	requireEditWatermark,
 } from "../commerce/commerce-input.js";
 import {
 	createInProcessCommerceStores,
@@ -101,12 +101,13 @@ import type {
 	StockRemovalResult,
 	TaxClassWire,
 } from "./admin-products-surface.js";
+import { isCursorSearch, listCursor } from "./list-cursor.js";
 
-/** The page-size bounds the list query schema enforced (`productsListQuery`:
- *  `min(1).max(100)`, default 25). Mirrored, not imported — the service package
- *  goes away. */
-const MAX_LIMIT = 100;
-const DEFAULT_LIMIT = 25;
+const productCursor = listCursor<ProductListCursor, ProductListFilter>(
+	"productId",
+	(createdAt, id) => ({ createdAt, productId: toProductId(id) }),
+	revalidateFilter,
+);
 
 /** The stock-movement quantity ceiling (`stockMovementBody`: a positive integer
  *  no greater than this). Far above the shopper-facing cart cap on purpose: this
@@ -126,38 +127,26 @@ export class InProcessAdminProductsClient implements AdminProductsSurface {
 		this.#stores = createInProcessCommerceStores(ctx, options);
 	}
 
-	/**
-	 * The admin products page, its exact total, and the cursor for the next one.
-	 *
-	 * THE FILTER TRAVELS BESIDE THE CURSOR, and the two are compared as
-	 * PREDICATES. A token whose filter or limit disagrees with the caller's is
-	 * REFUSED, exactly as the route refuses it — and the refusal is then handled
-	 * the way the HTTP client handles it: page one is re-issued with the caller's
-	 * own parameters, once, and comes back flagged `cursorRejected` so a console
-	 * can say out loud that it did not get the page it asked for.
-	 *
-	 * A malformed filter value REJECTS rather than resolving, because the other
-	 * transport's schema answers 400 and its client throws on a non-cursor 400.
-	 */
 	async listProducts(
 		filter: ProductsListFilter,
 		opts: { cursor?: string; limit?: number } = {},
 	): Promise<ProductsListResult> {
-		const asked = toDomainFilter(filter);
-		const askedLimit = requireLimit(opts.limit);
-		const token = opts.cursor !== undefined && opts.cursor.length > 0 ? opts.cursor : null;
-		if (token === null) return this.#page(asked, null, askedLimit);
-
-		const refused = this.#resolveCursor(token, asked, opts.limit, askedLimit);
-		if (refused !== null) return this.#page(refused.filter, refused.pos, refused.limit);
-
-		// THE PRESCRIBED RECOVERY, at the tier the HTTP client performs it at: drop
-		// the token, re-issue page one with the same parameters, once, and say so.
-		// The request is still made even for a caller that will discard the rows —
-		// the flag needs a page behind it, and this tier cannot know which caller it
-		// has.
-		const retried = await this.#page(asked, null, askedLimit);
-		return { ...retried, cursorRejected: true };
+		const {
+			filter: active,
+			pos,
+			limit,
+			rejected,
+		} = productCursor.resolve(toDomainFilter(filter), opts, canonicalFilter);
+		const [result, total] = await Promise.all([
+			this.#stores.productCommerce.listProducts(active, { cursor: pos, limit }),
+			this.#stores.productCommerce.countProducts(active),
+		]);
+		return {
+			products: result.products.map(toProductSummaryWire),
+			nextCursor: productCursor.encode(result.nextCursor, active, limit),
+			total,
+			...(rejected ? { cursorRejected: true } : {}),
+		};
 	}
 
 	/** GET one product's full detail (incl. its single-sku stock read). An id that
@@ -220,7 +209,7 @@ export class InProcessAdminProductsClient implements AdminProductsSurface {
 		let expectedUpdatedAt: string;
 		try {
 			requireIdToken("productId", productId);
-			expectedUpdatedAt = requireWatermark("expectedUpdatedAt", body.expectedUpdatedAt);
+			expectedUpdatedAt = requireEditWatermark(body.expectedUpdatedAt);
 			input = toUpdateInput(productId, body);
 		} catch (err) {
 			if (isCommerceInputError(err)) return { ok: false, reason: "invalid", field: null };
@@ -346,56 +335,6 @@ export class InProcessAdminProductsClient implements AdminProductsSurface {
 	}
 
 	// -- internals -------------------------------------------------------------
-
-	/**
-	 * Decode a cursor token and decide whether it may be honoured.
-	 *
-	 * Returns the page to read, or `null` for a REFUSAL — which is every one of
-	 * the route's own fail-closed cases: an undecodable or tampered token, a
-	 * position that is not a position, a decoded filter that does not re-validate,
-	 * a filter the caller SPELLED OUT that disagrees with the token's, and a limit
-	 * the caller spelled out that disagrees with the token's clamped one.
-	 */
-	#resolveCursor(
-		token: string,
-		asked: ProductListFilter,
-		askedLimitRaw: number | undefined,
-		askedLimit: number,
-	): { filter: ProductListFilter; pos: ProductListCursor; limit: number } | null {
-		const decoded = decodeProductCursor(token);
-		if (decoded === null) return null;
-		const pos = productCursorPosOf(decoded.pos);
-		if (pos === null) return null;
-		const tokenFilter = revalidateFilter(decoded.filter);
-		if (tokenFilter === null) return null;
-		const limit = clampLimit(decoded.limit, askedLimit);
-		// PRESENCE, not value: a caller that named no axis claims nothing, so a
-		// cursor-alone request is never compared against the filter its token
-		// carries. `lowStockThreshold: 0` is a real threshold and participates.
-		if (hasFilterAxes(asked) && canonicalFilter(asked) !== canonicalFilter(tokenFilter))
-			return null;
-		if (askedLimitRaw !== undefined && askedLimitRaw !== limit) return null;
-		return { filter: tokenFilter, pos, limit };
-	}
-
-	/** The page and its EXACT count, under ONE filter, in parallel — sharing the
-	 *  filter is what lets the count describe the page it captions. */
-	async #page(
-		filter: ProductListFilter,
-		pos: ProductListCursor | null,
-		limit: number,
-	): Promise<ProductsListResult> {
-		const [result, total] = await Promise.all([
-			this.#stores.productCommerce.listProducts(filter, { cursor: pos, limit }),
-			this.#stores.productCommerce.countProducts(filter),
-		]);
-		return {
-			products: result.products.map(toProductSummaryWire),
-			nextCursor:
-				result.nextCursor === null ? null : encodeProductCursor(result.nextCursor, filter, limit),
-			total,
-		};
-	}
 
 	/**
 	 * The shared front half of both stock movements, in the route's own order:
@@ -543,16 +482,6 @@ function requireLowStockThreshold(value: number): number {
 		throw new CommerceInputError("lowStockThreshold", "must be a non-negative integer in range");
 	}
 	return value;
-}
-
-/** The page size the caller asked for, bounded as the query schema bounded it.
- *  Absent ⇒ the schema's own default. */
-function requireLimit(limit: number | undefined): number {
-	if (limit === undefined) return DEFAULT_LIMIT;
-	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
-		throw new CommerceInputError("limit", `must be an integer between 1 and ${String(MAX_LIMIT)}`);
-	}
-	return limit;
 }
 
 function requireStockMovementQty(qty: number): number {
@@ -717,69 +646,6 @@ function requireNonNegativeOrNull(field: string, value: number | null): number |
 	return checked;
 }
 
-// ── the opaque cursor, ported from the route ──────────────────────────────
-
-interface DecodedCursor {
-	pos: unknown;
-	filter: unknown;
-	limit: unknown;
-}
-
-/** Encode the keyset position + the ACTIVE filter + the clamped limit, so paging
- *  preserves both. */
-function encodeProductCursor(
-	pos: ProductListCursor,
-	filter: ProductListFilter,
-	limit: number,
-): string {
-	const payload = { pos: { createdAt: pos.createdAt, productId: pos.productId }, filter, limit };
-	return toBase64Url(new TextEncoder().encode(JSON.stringify(payload)));
-}
-
-/** Decode a token; `null` on ANY malformed/tampered/garbage input, so a bad token
- *  is a refusal rather than a throw. */
-function decodeProductCursor(token: string): DecodedCursor | null {
-	try {
-		const json = new TextDecoder().decode(fromBase64Url(token));
-		const parsed = JSON.parse(json) as unknown;
-		if (parsed === null || typeof parsed !== "object") return null;
-		const p = parsed as DecodedCursor;
-		return { pos: p.pos, filter: p.filter, limit: p.limit };
-	} catch {
-		return null;
-	}
-}
-
-/**
- * Exactly what `z.string().datetime()` accepts — the validator the service's own
- * cursor schema put in front of this field: an RFC-3339 instant in UTC, optional
- * fractional seconds, a literal `Z` and no numeric offset.
- *
- * MIRRORED RATHER THAN APPROXIMATED, because the value is compared
- * LEXICOGRAPHICALLY by the store's keyset predicate. `Date.parse` alone accepts
- * `"Jan 5, 2026"` and `"2026-01-01"` — real instants, neither of them
- * `toISOString()`-shaped — and a tampered token carrying one would be refused on
- * the wire but sorted as raw text here, paging from somewhere the operator never
- * asked for. A divergence in the fail-OPEN direction is the one kind this
- * boundary must not have.
- */
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-
-/** `Date.toISOString()`-comparable: the position's `createdAt` must be a real
- *  instant IN THAT SPELLING, never a raw string that reaches the store's keyset
- *  comparison. The regex pins the spelling; `Date.parse` rejects the shapes that
- *  match it and name no real day (`2026-02-31`). */
-function productCursorPosOf(pos: unknown): ProductListCursor | null {
-	if (pos === null || typeof pos !== "object") return null;
-	const p = pos as { createdAt?: unknown; productId?: unknown };
-	if (typeof p.createdAt !== "string" || !ISO_INSTANT.test(p.createdAt)) return null;
-	if (Number.isNaN(Date.parse(p.createdAt))) return null;
-	if (typeof p.productId !== "string" || p.productId.length === 0 || p.productId.length > 200) {
-		return null;
-	}
-	return { createdAt: p.createdAt, productId: toProductId(p.productId) };
-}
-
 /**
  * RE-VALIDATE the decoded filter before trusting it — the token is
  * operator-round-tripped input like any other. `null` ⇒ refuse.
@@ -796,9 +662,7 @@ function productCursorPosOf(pos: unknown): ProductListCursor | null {
  * stays narrower ON PURPOSE. The only way to reach it at all is a hand-made or
  * edited token; every token this client mints carries exactly these axes.
  */
-function revalidateFilter(filter: unknown): ProductListFilter | null {
-	if (filter === null || typeof filter !== "object") return null;
-	const f = filter as Record<string, unknown>;
+function revalidateFilter(f: Record<string, unknown>): ProductListFilter | null {
 	const out: ProductListFilter = {};
 	for (const key of Object.keys(f)) {
 		if (!PRODUCT_FILTER_AXES.includes(key as (typeof PRODUCT_FILTER_AXES)[number])) return null;
@@ -817,7 +681,7 @@ function revalidateFilter(filter: unknown): ProductListFilter | null {
 	}
 	if (f["search"] !== undefined) {
 		const search = f["search"];
-		if (typeof search !== "string" || search.length === 0 || search.length > 200) return null;
+		if (!isCursorSearch(search)) return null;
 		out.search = search;
 	}
 	if (f["lowStockThreshold"] !== undefined) {
@@ -835,9 +699,6 @@ function revalidateFilter(filter: unknown): ProductListFilter | null {
 	return out;
 }
 
-/** Every FILTER axis — written out so that adding one without teaching the
- *  presence check about it is a compile error, not a silently unguarded axis a
- *  cursor request could then contradict for free. */
 const PRODUCT_FILTER_AXES = [
 	"active",
 	"deleted",
@@ -846,47 +707,20 @@ const PRODUCT_FILTER_AXES = [
 	"lowStockThreshold",
 ] as const satisfies readonly (keyof ProductListFilter)[];
 
-/** Did the caller SPELL OUT any filter axis? Presence, not value. */
-function hasFilterAxes(filter: ProductListFilter): boolean {
-	return PRODUCT_FILTER_AXES.some((axis) => filter[axis] !== undefined);
-}
-
-/**
- * A filter rendered so two filters compare as PREDICATES rather than as JSON
- * text: key order is irrelevant, an absent axis and an `undefined` one are the
- * same thing, and an axis whose value is indistinguishable from omitting it is
- * dropped.
- *
- * `deleted: false` IS such an axis — the store's tombstone predicate is
- * `deleted_at IS NULL` for every value except `true` — while `active: false` is
- * NOT, because the store emits a real `active = false` for it. The asymmetry is
- * the store's, not a tidying opportunity. Case is deliberately not folded.
- */
-function canonicalFilter(filter: ProductListFilter): string {
-	const entries = (Object.entries(filter) as [string, unknown][])
-		.filter(([key, value]) => value !== undefined && !(key === "deleted" && value === false))
-		.toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	return JSON.stringify(entries);
-}
-
-/** Clamp a decoded limit into [1, 100] — a token's limit is RE-CLAMPED, never
- *  honoured past the max. Falls back to the caller's own bounded limit. */
-function clampLimit(decoded: unknown, askedLimit: number): number {
-	const raw = typeof decoded === "number" && Number.isFinite(decoded) ? decoded : askedLimit;
-	return Math.min(Math.max(Math.trunc(raw), 1), MAX_LIMIT);
-}
-
-// Portable base64url (Node + workerd both provide btoa/atob + TextEncoder).
-function toBase64Url(bytes: Uint8Array): string {
-	let bin = "";
-	for (const b of bytes) bin += String.fromCharCode(b);
-	return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(token: string): Uint8Array {
-	const b64 = token.replace(/-/g, "+").replace(/_/g, "/");
-	const bin = atob(b64); // throws on invalid base64 ⇒ caught by decodeProductCursor
-	const out = new Uint8Array(bin.length);
-	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-	return out;
+/** Omitted `deleted` and `deleted: false` both select live products.
+ * In contrast `active: false` and a stock threshold of zero are predicates. */
+function canonicalFilter({
+	active,
+	deleted,
+	productKind,
+	search,
+	lowStockThreshold,
+}: ProductListFilter): string {
+	return JSON.stringify({
+		active,
+		deleted: deleted === true,
+		productKind,
+		search,
+		lowStockThreshold,
+	});
 }

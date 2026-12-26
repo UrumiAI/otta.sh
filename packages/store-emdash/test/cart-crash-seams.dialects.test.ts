@@ -424,8 +424,8 @@ describeEachDialect("cart crash seams", (ctx) => {
 	test("(i) a remove that crashed between releaseHeld's stock return and its terminal write finishes on retry (#593)", async () => {
 		// `releaseHeld` returns the units in its guarded aggregate write and records
 		// `released` AFTER it. A remove that dies between the two leaves the hold gone
-		// with no terminal state, so the line reads `pending`. A retry must finish
-		// that write and drop the line — never answer LINE_CHECKED_OUT forever.
+		// with the SKU decision still waiting to be copied to the index. The line
+		// already reads as released, so the retry can drop it.
 		const rawIndex = collectionOf<ReservationIndexDoc>(bound.storage, RESERVATION_INDEX_COLLECTION);
 		const gate = armedNthUpdate(1);
 		const failing = failCall(rawIndex, gate.match, { mode: "instead" });
@@ -445,8 +445,7 @@ describeEachDialect("cart crash seams", (ctx) => {
 		expect(failing.failed()).toBe(1);
 
 		// What durably landed: the units are back and the hold is pruned, but the
-		// reservation has no terminal state and the reserve key records a success —
-		// the exact shape `#lifecycleOf` reads as `pending`.
+		// index still has no terminal state. The SKU records the release decision.
 		expect(await h.onHand("SKU-1")).toBe(5);
 		const doc = await h.inventoryDocs.get("SKU-1");
 		if (doc === null) throw new MissingDocumentError("inventory", "SKU-1");
@@ -459,7 +458,8 @@ describeEachDialect("cart crash seams", (ctx) => {
 			RESERVATION_KEYS_COLLECTION,
 		).get(cartMutationKey(cartId, idempotencyKey("k1")));
 		expect(reserveKey).toMatchObject({ state: "terminal", reservationId });
-		expect((await getCart(h.deps, cartId))?.lines[0]?.reservationState).toBe("pending");
+		expect(doc.pendingSettlements).toEqual({ [reservationId]: "released" });
+		expect((await getCart(h.deps, cartId))?.lines[0]?.reservationState).toBe("released");
 
 		const clean = makeCartHarness(bound.storage);
 		expect(await removeLine(clean.deps, cartId, add.line.lineId, idempotencyKey("k-rm"))).toEqual({
@@ -467,6 +467,75 @@ describeEachDialect("cart crash seams", (ctx) => {
 		});
 		expect((await getCart(clean.deps, cartId))?.lines).toHaveLength(0);
 		expect(await clean.onHand("SKU-1")).toBe(5); // returned exactly once, not 7
+		await expect(clean.inventory.releaseHeld(reservationId)).resolves.toBe(true);
 		expect((await rawIndex.get(reservationId))?.terminalState).toBe("released");
 	});
+	test("a SKU commit awaiting archival fences cart reads, expiry and inventory adjustment", async () => {
+		const rawIndex = collectionOf<ReservationIndexDoc>(bound.storage, RESERVATION_INDEX_COLLECTION);
+		const gate = armedNthUpdate(1);
+		const failing = failCall(rawIndex, gate.match, { mode: "instead" });
+		const h = makeCartHarness(
+			withCollection(bound.storage, RESERVATION_INDEX_COLLECTION, failing.collection),
+			{ storageForCart: bound.storage },
+		);
+		await h.seedStock("SKU-1", 5);
+		const cartId = await createCart(h.deps, USD);
+		const add = await addLine(h.deps, cartId, sku("SKU-1"), null, 2, idempotencyKey("k1"));
+		if (!add.ok || add.line.reservationId === null) throw new Error("add must succeed");
+		const id = add.line.reservationId;
+
+		gate.arm();
+		await expectCrash(h.inventory.commit(id));
+		expect((await rawIndex.get(id))?.terminalState).toBeUndefined();
+		expect((await h.inventoryDocs.get("SKU-1"))?.pendingSettlements).toEqual({ [id]: "committed" });
+		expect((await getCart(h.deps, cartId))?.lines[0]?.reservationState).toBe("committed");
+		await expect(h.inventory.adjust(id, 1, idempotencyKey("adjust"))).rejects.toThrow(
+			`cannot adjust reservation ${id} in state committed`,
+		);
+
+		h.advance(PAST_TTL_MS);
+		const now = h.clock.now().toISOString();
+		await expect(h.store.expireHold(id, now, now)).resolves.toBe(false);
+		expect(
+			findLineByReservation(normalizeCartDoc(await mustCart(h, cartId)), id)?.expiring,
+		).toBeUndefined();
+		await expect(h.inventory.commit(id)).resolves.toBeUndefined();
+		expect((await rawIndex.get(id))?.terminalState).toBe("committed");
+		expect(await h.onHand("SKU-1")).toBe(3);
+	});
+	test.each(["released", "committed"] as const)(
+		"a dangling add with a %s SKU decision cannot mint an expiry",
+		async (decision) => {
+			const rawIndex = collectionOf<ReservationIndexDoc>(
+				bound.storage,
+				RESERVATION_INDEX_COLLECTION,
+			);
+			const gate = armedNthUpdate(1);
+			const failing = failCall(rawIndex, gate.match, { mode: "instead" });
+			const h = makeCartHarness(
+				withCollection(bound.storage, RESERVATION_INDEX_COLLECTION, failing.collection),
+				{ storageForCart: bound.storage },
+			);
+			await h.seedStock("SKU-1", 5);
+			const cartId = await createCart(h.deps, USD);
+			const key = cartMutationKey(cartId, idempotencyKey("dangling"));
+			await h.store.claimMutation({ key, cartId, kind: "add" });
+			const reserved = await h.inventory.reserve("SKU-1", 2, key);
+			if (!reserved.ok) throw new Error("the reserve must succeed");
+			const id = reserved.reservationId;
+
+			gate.arm();
+			await expectCrash(
+				decision === "released" ? h.inventory.releaseHeld(id) : h.inventory.commit(id),
+			);
+			expect((await rawIndex.get(id))?.terminalState).toBeUndefined();
+			expect((await h.inventoryDocs.get("SKU-1"))?.pendingSettlements).toEqual({ [id]: decision });
+
+			h.advance(PAST_TTL_MS);
+			const now = h.clock.now().toISOString();
+			expect(await h.store.expireHold(id, now, now)).toBe(false);
+			expect((await h.store.recordedMutation(key))?.completed).toBe(false);
+			expect(await h.onHand("SKU-1")).toBe(decision === "released" ? 5 : 3);
+		},
+	);
 });

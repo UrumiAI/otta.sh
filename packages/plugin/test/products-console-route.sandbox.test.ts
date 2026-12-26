@@ -752,45 +752,50 @@ describe("the console's Pricing & inventory branch on the otta admin route", () 
 		beforeAll(async () => {
 			const seeded: string[] = [];
 			for (let i = 0; i < PAGE_LIMIT + 1; i++) {
-				seeded.push((await seedProduct({ term: TERM })).productId);
+				seeded.push((await seedProduct({ term: TERM, onHand: i % (THRESHOLD + 1) })).productId);
 			}
 			all = seeded;
 		}, 120_000);
 
-		test("a page one hands back a cursor, and the continuation carries the filters it was minted under", async () => {
-			// THE INVERSION OF WHAT THIS ONCE PINNED, and the reason is the service's,
-			// inherited by the client that replaced it. Sending only the cursor did not
-			// stop a paged request disagreeing with the page before it — it hid the
-			// disagreement. The token's filter and the caller's are compared as
-			// PREDICATES now and a difference fails closed, which is only useful if the
-			// request states both. So the console re-states the filter on every page,
-			// and the proof is that the continuation is honoured: it returns the
-			// remaining row rather than a flagged page one.
-			const first = await invoke({
-				type: READ,
-				resource: "products.list",
-				filter: { search: TERM },
-			});
-			expect(rows(first)).toHaveLength(PAGE_LIMIT);
-			expect(first["total"]).toBe(PAGE_LIMIT + 1);
-			const cursor = first["nextCursor"];
-			expect(typeof cursor).toBe("string");
+		test.each([false, true])(
+			"first and final pages carry the same exact total (low stock only: %s)",
+			async (lowStock) => {
+				// THE INVERSION OF WHAT THIS ONCE PINNED, and the reason is the service's,
+				// inherited by the client that replaced it. Sending only the cursor did not
+				// stop a paged request disagreeing with the page before it — it hid the
+				// disagreement. The token's filter and the caller's are compared as
+				// PREDICATES now and a difference fails closed, which is only useful if the
+				// request states both. So the console re-states the filter on every page,
+				// and the proof is that the continuation is honoured: it returns the
+				// remaining row rather than a flagged page one.
+				const first = await invoke({
+					type: READ,
+					resource: "products.list",
+					filter: { search: TERM, lowStock },
+				});
+				expect(rows(first)).toHaveLength(PAGE_LIMIT);
+				expect(first["total"]).toBe(PAGE_LIMIT + 1);
+				const cursor = first["nextCursor"];
+				expect(typeof cursor).toBe("string");
 
-			const second = await invoke({
-				type: READ,
-				resource: "products.list",
-				cursor,
-				filter: { search: TERM },
-			});
-			expect(second["cursorRejected"]).toBeUndefined();
-			expect(rows(second)).toHaveLength(1);
-			// Every seeded row appears exactly once across the two pages — the page
-			// size travelled with the token, so "Load more" asked for the same-sized
-			// page the caption above it describes.
-			const seen = [...ids(first), ...ids(second)];
-			expect(new Set(seen).size).toBe(PAGE_LIMIT + 1);
-			expect(new Set(seen)).toEqual(new Set(all));
-		});
+				const second = await invoke({
+					type: READ,
+					resource: "products.list",
+					cursor,
+					filter: { search: TERM, lowStock },
+				});
+				expect(second["cursorRejected"]).toBeUndefined();
+				expect(rows(second)).toHaveLength(1);
+				expect(second["total"]).toBe(PAGE_LIMIT + 1);
+				expect(second["nextCursor"]).toBeNull();
+				// Every seeded row appears exactly once across the two pages — the page
+				// size travelled with the token, so "Load more" asked for the same-sized
+				// page the caption above it describes.
+				const seen = [...ids(first), ...ids(second)];
+				expect(new Set(seen).size).toBe(PAGE_LIMIT + 1);
+				expect(new Set(seen)).toEqual(new Set(all));
+			},
+		);
 
 		test("a cursor beside a DIFFERENT filter comes back as page one, flagged, not as an error", async () => {
 			// THE PRESCRIBED REMEDY, performed at the client: a token whose predicate

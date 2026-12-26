@@ -133,15 +133,9 @@ export type AppliedMovement =
  * short-horizon witness, bounded so the hot document cannot grow without limit
  * (the same device the sku-rename transfer ring uses).
  *
- * **The residual this bound leaves, stated exactly.** A replay delayed past this
- * many later movements on the SAME sku loses its witness and would apply a second
- * time (or, for an adjust whose hold has also been pruned, throw rather than
- * answer). It cannot be closed without a second atomic document, which these
- * primitives do not offer, so it is accepted as BOUNDED and handed to the sweeper
- * as a contract: a movement claim still in `claimed` state whose key is present in
- * the aggregate's ring, or on a hold, is marked `applied` by the sweeper BEFORE
- * eviction can occur. Reaching the residual therefore takes at least this many
- * movements on ONE sku between a crash and the next sweep.
+ * A writer must copy the oldest answer to its claim BEFORE evicting it.
+ * The ring never shrinks, so only a full ring can have forgotten an earlier
+ * application. See EmdashInventoryStore.#beforeMovement.
  */
 export const APPLIED_MOVEMENT_RING_SIZE = 256;
 
@@ -186,11 +180,15 @@ export interface TransferOut {
  * lives here, so every invariant is one document's read-modify-write.
  */
 export interface InventoryDoc {
+	/** Identifies the SKU claim that allocated this row for a rename. */
+	renameAllocationId?: string;
 	sku: string;
 	/** Integer units. Never a float; never driven below 0 by any guarded write. */
 	onHand: number;
 	/** Live holds by reserve idempotency key. Pruned only after the outcome copy. */
 	holds: Record<string, HoldEntry>;
+	/** Cart-held settlements awaiting archival in the reservation index, keyed by reservation id. */
+	pendingSettlements?: Record<string, "committed" | "released">;
 	/** The bounded ring of recently applied movement keys; see the constant. */
 	appliedMovements?: AppliedMovement[];
 	/**
@@ -263,6 +261,8 @@ export type ReservationKeyDoc =
 /** The per-key intent of a `restock`/`removeStock`, and its recorded answer. */
 export interface StockMovementClaim {
 	kind: "stock";
+	/** Written by adapters that archive every ring answer before eviction. */
+	evictionSafe?: true;
 	sku: string;
 	direction: StockDirection;
 	qty: number;
@@ -277,6 +277,8 @@ export interface StockMovementClaim {
 /** The per-key intent of an `adjust`, and its recorded answer. */
 export interface AdjustClaim {
 	kind: "adjust";
+	/** Written by adapters that archive every ring answer before eviction. */
+	evictionSafe?: true;
 	sku: string;
 	reservationId: string;
 	/** The owning reservation's reserve key — where its hold is filed. */
@@ -338,12 +340,38 @@ export function normalizeInventoryDoc(doc: InventoryDoc): InventoryDoc {
 	return { ...doc, holds: doc.holds ?? {} };
 }
 
-/** The recorded answer for `key`, if the aggregate still remembers applying it. */
+/** The terminal decision still on the SKU while it is being copied to the index. */
+export function pendingSettlementOf(
+	doc: InventoryDoc | null,
+	reservationId: string,
+): "committed" | "released" | undefined {
+	const decisions = doc?.pendingSettlements;
+	return decisions !== undefined && Object.hasOwn(decisions, reservationId)
+		? decisions[reservationId]
+		: undefined;
+}
+
+/** A restock or incoming transfer must leave every hold safe to return. */
+export function onHandAfterIncrease(doc: InventoryDoc, qty: number): number | null {
+	const onHand = doc.onHand + qty;
+	let total = onHand;
+	for (const hold of Object.values(doc.holds)) total += hold.qty;
+	return Number.isSafeInteger(total) ? onHand : null;
+}
+
+export function increasedOnHand(doc: InventoryDoc, qty: number): number {
+	const onHand = onHandAfterIncrease(doc, qty);
+	if (onHand === null) throw new RangeError("stock including holds exceeds the safe integer limit");
+	return onHand;
+}
+
+/** Keys are scoped to a ledger. Omitting kind retains the original inspection API. */
 export function findAppliedMovement(
 	ring: readonly AppliedMovement[] | undefined,
 	key: string,
+	kind?: AppliedMovement["kind"],
 ): AppliedMovement | undefined {
-	return ring?.find((entry) => entry.key === key);
+	return ring?.find((entry) => entry.key === key && (kind === undefined || entry.kind === kind));
 }
 
 /** Append to the ring, evicting the oldest entries past the bound. */
@@ -351,7 +379,12 @@ export function pushAppliedMovement(
 	ring: readonly AppliedMovement[] | undefined,
 	entry: AppliedMovement,
 ): AppliedMovement[] {
-	const next = [...(ring ?? []).filter((existing) => existing.key !== entry.key), entry];
+	const next = [
+		...(ring ?? []).filter(
+			(existing) => existing.key !== entry.key || existing.kind !== entry.kind,
+		),
+		entry,
+	];
 	return next.length > APPLIED_MOVEMENT_RING_SIZE
 		? next.slice(next.length - APPLIED_MOVEMENT_RING_SIZE)
 		: next;

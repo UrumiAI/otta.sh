@@ -173,6 +173,9 @@ in-process leniency.
   - **Node:** CI runs the major in `.nvmrc` (22). On Node 26 or later four tests are skipped
     (a URL-parser change, and better-sqlite3's handling of lone surrogates; both test-only,
     see #478); they run on 22 and 24.
+  - **Python 3.9 or newer**, as `python3` on the `PATH`, for the tests of the two stock-check
+    scripts in `scripts/` (`docs/store-emdash/inventory-cutover.md`). They use only its standard
+    library. Without it those test files fail and say so.
   - **`OTTA_E2E_STRIPE_OFFLINE=1`** (issue #378) arms a dev-only offline Stripe gateway, so an
     e2e stack with no Stripe account can create orders. Orders get an unpayable `pi_<orderId>`
     handle and are paid only by a signed test webhook (`sites/staging/scripts/seed-e2e-orders.ts`,

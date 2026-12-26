@@ -2616,6 +2616,33 @@ describe("admin Coupons console — detail/edit leaf (workerd sandbox)", () => {
 		expect((await stored("c-welcome"))?.startsAt, "nothing is written").toBe(before.startsAt);
 	});
 
+	test("a TWO-DIGIT YEAR is refused on both edges: the date field turns 02/03/27 into 0027-02-03, which would open or end the coupon at once", async () => {
+		const state = makeWelcomeState();
+		const before = { ...state.coupons[0]! };
+		await boot(state);
+		const blocks = await openCoupon("WELCOME10");
+		// The other bound is cleared, so the start-before-expiry check cannot fire.
+		for (const [field, other, label] of [
+			["startsAt", "expiresAt", "Starts at"],
+			["expiresAt", "startsAt", "Expires at"],
+		] as const) {
+			const outcome = await submitForm(blocks, "coupons:save", {
+				...formInitialValues(blocks, "coupons:save"),
+				[field]: "0027-02-03",
+				[other]: "",
+			});
+			expect(bannerOf(outcome)).toMatchObject({
+				variant: "error",
+				title: "Coupon not saved",
+				description: `${label} must be a date like 2026-08-01, with a four-digit year.`,
+			});
+			expect(await stored("c-welcome"), "nothing is written").toMatchObject({
+				startsAt: before.startsAt,
+				expiresAt: before.expiresAt,
+			});
+		}
+	});
+
 	test("a date field submitted as a NON-STRING is refused with a banner, never read as a silent 'unchanged'", async () => {
 		const state = makeWelcomeState();
 		await boot(state);

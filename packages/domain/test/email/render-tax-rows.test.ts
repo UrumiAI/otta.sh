@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { cents, currency } from "../../src/money/cents.js";
 import { buildOrderEmailData } from "../../src/orders/transition.js";
@@ -105,6 +106,71 @@ describe("#478: the Display tax totals the order was placed under", () => {
 		const odd = { ...data, taxTotalsDisplay: "none" };
 		expect(renderEmail("order-confirmation", odd, ITEMIZED).text).toMatch(/^GST 5%: /m);
 	});
+});
+
+test("recorded tax display survives a settings change and presents exactly the charged tax", () => {
+	fc.assert(
+		fc.property(
+			fc.array(
+				fc.record({
+					label: fc.constantFrom("VAT A", "VAT B", "VAT C"),
+					taxCents: fc.nat({ max: 2500 }),
+				}),
+				{ minLength: 1, maxLength: 12 },
+			),
+			fc.constantFrom("itemized", "single", undefined),
+			fc.boolean(),
+			(charges, recorded, inclusive) => {
+				// Keep at least one positive charge so single and itemized are distinguishable.
+				const first = { label: "VAT A", taxCents: 1 };
+				const shipping = { ...snapshot().shipping, ...charges[0]! };
+				const lineCharges = [first, ...charges.slice(1)];
+				const lines = lineCharges.map((charge, lineIndex) => ({
+					...snapshot().lines[0],
+					...charge,
+					lineIndex,
+				}));
+				const allCharges = [...lineCharges, shipping];
+				const tax = allCharges.reduce((total, item) => total + item.taxCents, 0);
+				const labels = [
+					...new Set(allCharges.filter((item) => item.taxCents > 0).map((item) => item.label)),
+				];
+				const data = buildOrderEmailData(
+					order(
+						snapshot({
+							lines,
+							shipping,
+							totalsDisplay: recorded,
+							pricesIncludeTax: inclusive,
+						}),
+						tax,
+					),
+					"paid",
+				);
+
+				for (const live of ["single", "itemized"] as const) {
+					const text = renderEmail("order-confirmation", data, {
+						formatMoney: money,
+						taxTotalsDisplay: live,
+					}).text;
+					const chargedRows = text.split("\n").filter((line) => /^(Tax|VAT [ABC])[: (]/.test(line));
+					const suffix = inclusive ? " (included in prices)" : "";
+					const applicable = recorded ?? live;
+					const expected =
+						applicable === "single"
+							? [`Tax${suffix}: ${money(tax, "INR")}`]
+							: labels.map((label) => {
+									const amount = allCharges
+										.filter((item) => item.label === label)
+										.reduce((total, item) => total + item.taxCents, 0);
+									return `${label}${suffix}: ${money(amount, "INR")}`;
+								});
+					expect(chargedRows).toEqual(expected);
+				}
+			},
+		),
+		{ seed: 0x47800422, numRuns: 80 },
+	);
 });
 
 describe("buildOrderEmailData carries the tax rows", () => {

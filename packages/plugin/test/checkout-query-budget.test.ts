@@ -174,6 +174,6 @@ describe("settle invocation: the Stripe webhook marks the order paid", () => {
 		expect(res).toEqual({ ok: true, status: 200 });
 		expect((await h.stores.orderStore.getById(brandOrderId(orderId)))?.state).toBe("paid");
 		expect(counter.calls).toBeLessThanOrEqual(LIMIT);
-		expect(counter.calls).toBe(26); // measured: storage+kv calls in Stripe settle webhook, one physical line
+		expect(counter.calls).toBe(25); // measured: storage+kv calls in Stripe settle webhook, one physical line
 	});
 });

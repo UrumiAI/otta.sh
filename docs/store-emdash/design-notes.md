@@ -198,11 +198,47 @@ silently adopted. The index also carries the reservation's **terminal** state,
 because pruning a hold would otherwise erase the difference between "never existed"
 and "existed and was released".
 
-**Cross-SKU work is not atomic.** `adopt` / `adoptMany` / `commitMany` /
-`releaseAdopted` are N per-SKU writes (one `compareAndSet` per SKU, not per id),
-each idempotent by reservation id, so a partially applied set is safe for any
-replayer to re-run. The order-side intent record and the completing sweeper belong
-to later increments. Duplicate ids in a batch are collapsed before classification.
+**Settlement of cart-held reservations (#617).** With the reserve outcome
+recorded, one SKU compare-and-set removes the live hold, records its decision in
+`pendingSettlements`, and returns units if released. This is the same decision
+point for `releaseHeld`, bare `commit` and `commitMany`, and unscoped `release`.
+A CAS loser re-reads; an adoption that won the intervening revision moves the
+hold to the adopted protocol. An adopted reservation stays under index
+arbitration, with an order-ownership guard for order-scoped release.
+
+The decision is copied into `reservation_index` before the SKU marker is removed.
+A retry can finish either copy or cleanup. A stale caller that finds neither
+hold nor marker checks the index again. Before adding new markers, the deciding
+CAS archives and removes older ones on the same SKU. A single cart release
+archives at most one older marker, so its cost stays bounded even after an
+interrupted grouped commit. The outstanding marker count remains bounded by the
+largest unfinished batch on that SKU. A marker holds no units and is absent
+from live hold reads. The original reservation id can be replayed to finish archival even
+on an otherwise quiet SKU. Cart lifecycle reads and expiry recognize the SKU
+marker before archival. The expiry listing reads only the index, so a hold whose
+copy was interrupted is still offered. Expiry then finishes the copy, mints no
+token and moves no stock. Left alone, that hold would be offered on every tick and,
+at a small limit, keep live holds behind it waiting. An expiry that already has a
+token still completes. A hold found under a refused reserve key is rolled back,
+because no one was sold those units. The rollback returns the units in one SKU write
+and only then marks the index `failed`: the listing skips a final index, so the other
+order would let an interruption hide the hold from every later sweep. Stopped after
+the stock write, the index still reads live and expiry retires the add. An order's
+hold is never rolled back. One window is left. If a second caller of the same reserve
+debits after the refusal was recorded in full, and dies before its own rollback, those
+units wait for a retry of that key. Closing it would cost a stock write on every
+reserve refused after its claim, which today makes none.
+An older terminal index with inventory residue still
+drives the prune. A pre-upgrade cart release found only as an already-pruned
+successful reservation can be archived by `releaseHeld` after it confirms the
+SKU revision held steady while it checked the outcome. Deploy with the older
+inventory writers drained, since they do not recognize the new marker or
+preserve movement witnesses on eviction.
+
+**Cross-SKU work is not atomic.** Each SKU groups its holds under one decisive
+compare-and-set for adoption or cart-held settlement. A replay can complete a
+partial batch, including terminal-state cleanup. Duplicate ids are collapsed
+before classification.
 
 **Ledgers are bounded.** `adjust`, `restock` and `removeStock` keep their
 once-only record in `inventory_movements` — ONE document per key, carrying the full
@@ -213,22 +249,35 @@ grows without limit: it keeps only `appliedMovements`, a ring of the last
 make the one-round-trip window between a movement's `compareAndSet` and its claim
 being marked `applied` idempotent; the claim document is the durable record.
 
-**The residual that bound leaves, and the sweeper contract that closes it.** A
-replay delayed past `APPLIED_MOVEMENT_RING_SIZE` later movements on the SAME sku
-loses its witness: a stock movement would apply a second time, and an `adjust`
-whose hold has also been pruned throws `ReservationNotHeldError` rather than invent
-a recorded answer. Closing it needs a second atomic document, which these
-primitives do not offer, so it is an accepted BOUNDED residual with a contract the
-sweeper must satisfy:
+**Eviction preserves the result.** The writer that needs the oldest slot first
+records its answer in the claim document. A crash leaves either the witness or
+the durable answer, possibly both. A full ring never shrinks, so a caller that
+finds its key absent from a full ring must re-read its own claim after reading
+the inventory revision. Any intervening inventory write then defeats its CAS.
+A partially filled ring cannot have evicted anything. The key includes the ledger
+kind, so a stock movement and an adjustment with identical strings can coexist.
 
-> A movement claim document in `inventory_movements` whose `applied` field is
-> ABSENT — there is no `state` field; an absent `applied` IS the unfinished marker —
-> and whose key still appears in the aggregate's `appliedMovements` ring, or as a
-> hold's `lastMovementKey`, is given its `applied` record by the sweeper **before**
-> that key can be evicted from the ring. The recorded result is the ring entry's
-> `result`, or `{ ok: true, reservationId }` when the witness is a hold's
-> `lastMovementKey`. The residual therefore requires at least ring-size movements on
-> one SKU between a crash and the next sweep.
+A writer encountering a full ring reads the incoming claim and archives the
+oldest answer before its inventory CAS. New claims identify themselves with
+`evictionSafe`. For a legacy pending claim whose key is absent from a full
+ring, the store uses a surviving hold-local adjustment witness when available.
+Without either witness, an unapplied claim and an evicted answer may look
+identical. Enumeration of recent movements cannot reconstruct the original
+count. The store reports `InventoryMovementRecoveryError` on an ambiguous
+movement before changing stock.
+
+To investigate, locate the movement claim by its ledger and key and compare its
+SKU, quantity, direction or target quantity with independent receipts, sale
+records and inventory counts. If those records establish the original result,
+record it against that claim before replay. If the original result cannot be
+established, reconcile the physical count and ledger before submitting a new
+movement. Repeated requests with the ambiguous key leave stock unchanged.
+
+**Reservation retries.** When two callers observe different availability, both
+return the result that won the reservation key. A late decrement that lost to a
+refusal must return its own units. A retry can finish that cleanup if its writer
+crashes. A stock addition must also leave room for every outstanding hold to be
+returned without exceeding the safe integer range.
 
 **`adjust` re-derives; it never refuses.** The port takes an ABSOLUTE target, and
 the SQL reference re-derives the previous qty on every retry — a lost qty CAS rolls
@@ -387,8 +436,9 @@ refusing the cart write would gain nothing, and `HoldExpiredError` is documented
 throwing there would escape unmapped whenever a checkout or the sweep took the hold
 between `inventoryStore.adjust` returning and the re-stamp. The SQL's adjust stamp
 was likewise unguarded. `upsertLine` additionally re-reads the claim's `abandoned`
-marker on every attempt, so a reaping that lands mid-retry is still seen — and that
-marker is only a fast path, which is what makes bounding the abandoned records safe:
+and `expiring` markers on every attempt, so a reaping that lands mid-retry is still
+seen. For a hold already reaped the `abandoned` marker is only a fast path, which is
+what makes bounding the abandoned records safe:
 the guarantee is the guarded stamp, which refuses the same replay one round trip
 later even with the marker evicted. The regression case is in `cart-fence.dialects.test.ts`: a real `addLine`, then
 `adoptMany` for an order, asserting `adopted` and not `lost` — nothing in the cart
@@ -412,6 +462,19 @@ terminal record is written before the hold is pruned, so a `committed` reservati
 can leave a hold that still looks live, and returning its spent units would be an
 oversell. An **existing** token is not gated — it means the expiry is owed its
 completion.
+
+**An expired add that is retried keeps no stock.** An add that stopped before its
+stock debit expires with nothing to return, and a retry of its key then makes that
+debit for a line that can no longer be written. `upsertLine` refuses the attach once
+the claim is retired or carries an expiry token, and first releases the hold that key
+reserved, through `releaseHeld`, so an adopted or committed hold is untouched. The
+token counts because the completion deletes whatever line it finds for the
+reservation: a line attached under it would disappear and strand its hold. The answer
+stays `HOLD_EXPIRED`. If the release fails, the error propagates instead, because
+`HOLD_EXPIRED` sends the shopper to a fresh key and only a retry of the old one
+returns those units. The same holds for a process that dies between that debit and
+the release once the claim is retired: the sweep no longer lists it, so the units
+wait for one more retry. Under an unfinished token the next sweep returns them.
 
 **`adjustLine` converges, and the reconcile is a REPAIR.** The stored qty is
 re-derived from the hold the store just read (ADR-0019's R5), and the hold can move
@@ -486,6 +549,11 @@ typed error rather than a crash. The file says so, rather than claiming otherwis
 - **(g) a release the cart may not perform** — a typed `ReservationNotReleasableError`
   the expiry can classify, rather than a bare `Error` a caller would have to match by
   message.
+
+`test/interrupted-hold-recovery-cases.ts` covers the holds nobody was sold: the
+rollback of a refused reserve, and an expired add that is retried. It cuts each
+sequence after every storage call in turn, then checks that every unit is back. It
+runs on SQLite, Postgres and D1.
 
 ## Order document model
 
@@ -690,10 +758,9 @@ side — it asserts what `adoptMany` WOULD have returned, then asserts the compl
 returns nothing lost.
 
 An intent whose `completedAt` is `null` is the marker that work is owed; each
-completion is idempotent and callable by any replayer. The commit completion drives
-the **singular** `commit`, not a re-run of `commitMany`, because `commitMany` skips
-an already-`committed` id (ADR-0019 §2): a SKU caught between its terminal record
-and its prune is finished by the singular call and by nothing else.
+completion is idempotent and callable by any replayer. The commit completion calls
+`commit` for each reservation. Both `commit` and `commitMany` finish pruning holds
+whose terminal records were already written.
 
 **One honest consequence.** On the happy path the settle use-case runs `commitMany`
 itself and never tells the order store, so `holdsCommitted` stays outstanding until
@@ -904,12 +971,11 @@ cart section draws, for the same reason:
 - **(inject) a partial `adoptMany` across three SKUs** — one adopted, two still held; the
   completion re-adopts idempotently and closes the intent, and a second completion
   is a no-op.
-- **(inject ×2) a partial commit, one id terminal-committed with its hold unpruned** — the state
-  is READ BACK before the replay (all three reservations `committed`, two holds still
-  live), then the singular per-id completion finishes the set and every hold is
-  pruned. That last assertion is what fails if the completion ever re-ran
-  `commitMany`, which `continue`s an already-committed id without touching the
-  aggregate — leaving a live hold over spent units.
+- **(inject ×2) a partial commit across three SKUs** — the first crash leaves a
+  committed index with its hold still present. The batch repairs that prune and
+  crashes after the second terminal index write, leaving the third SKU untouched.
+  Order recovery completes both remaining reservations, and the spent units
+  stay off sale.
 - **(completion robustness) adopt completion on a paid order** — stamp-only,
   `lost: []`, stock untouched, against an `adoptMany` that would have reported every id
   lost. No fault is injected: `markPaid` + `commitMany` is the ordinary path there.
@@ -1095,20 +1161,63 @@ exactly as it is for every other document write in this package.
   `SkuHeldStockError` meanwhile. The contract pins only the SEQUENTIAL refusal, which is
   unchanged and green; the window is reachable only by a concurrent reserve, and
   `product-commerce-crash-seams.dialects.test.ts` drives it deliberately.
+- **A restock can fill the claimed target before the carry lands.** The target CAS
+  checks available stock plus all live holds, so a later release can still return
+  its full quantity. When the whole carry would exceed the safe integer limit,
+  the rename remains committed and both the product record and the source's
+  stamped quantity stay durable. The same command or the sweeper retries once
+  stock removal or a sale makes enough room. A further SKU change waits for this
+  carry to finish. If the carry wins instead, the restock checks the new capacity
+  on its own CAS retry. A completion pins the source revision before checking the
+  target receipt and reuses the target revision for the credit. A replay after the
+  source stamp was cleared therefore leaves any newer source stock in place.
 - **The SOURCE sku's claim is held until the carry is terminal.** Releasing it while the
   carry is owed would leave a sku that still holds units looking free, and a first-sku
   assignment ADOPTS an existing inventory document by design (THE FIRST-SKU ASYMMETRY) —
   so a different owner would take those units and the eventual completion would zero them
   out from under it. The claim is released only by whoever finishes the move.
-- **A contended target claim.** "This owner won the sku's claim while the target had no
-  inventory document, and by the time the document was claimed one existed" has two
-  producers: a second call renaming the SAME product onto the SAME sku (legitimate) and
-  `seedOnHand` slipping into a one-write window (a genuine occupancy). They are
-  indistinguishable from the documents, so the write waits `TARGET_CLAIM_CONTENTION_ATTEMPTS`
-  = 6 jittered attempts — the peer case resolves within a round trip — and refuses
-  `SkuStockConflictError` if it does not.
+- **The TARGET sku's claim outlives a tombstone while units are on their way to it.** A
+  product can be deleted, or a variant dropped, after its rename committed and before the
+  units landed. Releasing the new sku then would let another product adopt its row and be
+  handed the units when the carry finishes. So the tombstone keeps that claim, and
+  `owesCarry` counts a carry in either direction. Once the units have landed, nothing backs
+  the claim and the lease frees it.
+- **A stalled writer cannot disturb a rename BACK.** Once a carry's record is gone, the
+  product may take its old sku again. A call that stalled partway through that carry then
+  resumes with two stale steps, and each checks first. It moves units only while the
+  product still records the carry, asked after the source is read and before the stamp that
+  is pinned to that read: while the record stands, the source's existing row refuses a
+  rename back as occupied. It releases the source's claim only if it removed the record
+  itself, and only at the revision the claim had before that; a rename back renews the
+  claim before it commits, so the stale release misses. The first check costs one product
+  read per stocked rename.
+- **A receipt is not proof that the source is clear.** Two calls can finish one carry. The
+  one that finds the target's receipt may have read the source before the other stamped it,
+  and the other may have died before clearing that stamp. Answering "done" from the old
+  read would drop the product's record, and the sweep finds a stamp only through that
+  record. So the source is read once more: a stamp with this token is finished like any
+  other, and once the receipt exists the token can never be stamped again.
+- **KNOWN GAP: two finishers and a source that was at 0.** One call reads the source at 0,
+  has nothing to move, and drops the record and releases the claim without writing to the
+  source row. If the source is restocked after that read, a second call can read those units
+  and the still-standing record, and nothing then defeats its stamp:
+  - If it stalls and another product takes the sku before it wakes, that product's units move
+    to the renamed one's target.
+  - If it dies after stamping, the stamp is left with no record. Its units are on neither
+    sku until a later rename away from the source finishes it, and the stock report names it
+    `stamp_without_rename_record`.
+
+  Units are conserved in both. Each needs a restock of the old sku while two calls overlap.
+- **Whose empty target row it is.** A rename's claim carries an `allocationId`, and the
+  inventory row it creates carries the same value as `renameAllocationId`. A target row
+  with that id belongs to this rename: a retry, or a second call renaming the SAME product
+  onto the SAME sku, carries on with it. A row with another id, or none (`seedOnHand`
+  slipping into the one-write window), is a genuine occupancy and is refused with
+  `SkuStockConflictError` at once. A claim written by an older release has no id and
+  matches only a row with none.
 - **An abandoned claim, and its inventory residue.** A call that takes a sku claim and
-  then never commits gives it back in a `finally`. A process that DIES in that window
+  then fails gives it back, unless the catalog shows that its write had committed after
+  all or a peer of the same product moved the claim on. A process that DIES in that window
   cannot, and both residues are durable: a live claim nothing backs, plus — for a rename
   — an empty inventory document under the target, which "occupied is occupied" would
   otherwise refuse forever. So the claim is a LEASE, and a live claim held by another
@@ -1122,8 +1231,14 @@ exactly as it is for every other document write in this package.
   | `abandoned` | nothing backs it, nobody owes it, and it is older than the lease | taken over |
 
   A takeover also withdraws the empty inventory document, and only that one, which is
-  what `SkuOwnerDoc.createsTarget` records; a seeded empty row is never withdrawn, so
-  "occupied is occupied" still holds for real stock. `CLAIM_ABANDON_AFTER_MS` defaults to
+  what `SkuOwnerDoc.createsTarget` and the allocation id record; a seeded empty row is
+  never withdrawn, so "occupied is occupied" still holds for real stock. Giving a claim
+  back takes three writes, in this order: mark the claim `withdrawing`, which also stops
+  its owner from using it; delete the row, only if it is still exactly the empty one this
+  claim allocated; release the claim. A row with units, a hold, a stamp, a ring or an
+  unarchived settlement is left alone. A process that dies between the writes leaves a
+  `withdrawing` claim, and the next claimant finishes it after the lease.
+  `CLAIM_ABANDON_AFTER_MS` defaults to
   60 s and is overridable per store.
 
   **What a merchant sees.** Retrying a rename whose first attempt died mid-write is
@@ -1155,14 +1270,16 @@ exactly as it is for every other document write in this package.
   compare-and-set fails and it refuses typed instead of committing a second live row.
   Skew costs a merchant a spurious retry, never a sku with two owners.
 
-  **One residue an overtaken writer can leave.** If its empty target inventory document
-  had already landed before the takeover, it survives under the NEWCOMER's sku, and no
-  claim can withdraw it afterwards: the withdrawal is gated on the claim that created it,
-  and that claim is gone. Nothing is lost — the document holds no units, and it is exactly
-  what `seedOnHand` would have created for that sku anyway. The only visible effect is
-  that a THIRD writer renaming onto that sku is refused `SkuStockConflictError` on an
-  occupancy nobody chose, until the newcomer stocks the sku (at which point the document
-  is legitimately occupied) or a sweep clears it.
+  **One residue an overtaken writer can leave.** If its empty target row lands only after
+  the takeover, it survives under the NEWCOMER's sku with an allocation id no claim
+  carries, so nothing withdraws it. Nothing is lost — the row holds no units. The visible
+  effect is that a writer renaming onto that sku is refused `SkuStockConflictError` on an
+  occupancy nobody chose.
+
+  **One claim a finished rename can leave.** The carry's record is cleared before the
+  source's claim is released. A process that dies between the two leaves a live claim on
+  the old sku that nothing backs and nothing retries. No stock is involved: the units have
+  landed. Another product can take the old sku once the lease has passed.
 - **The audit trail of a swept carry.** A carry finished by
   `completeRecordedRenames`/`completePendingSkuTransfer` writes NO `rename_out`/`rename_in`
   pair: the entry ids derive from the write's idempotency key, which a completion does not
@@ -1577,36 +1694,22 @@ assertion that would fail if the write order were reversed.
 - **(c) the compare-and-set ran, the terminal answer was never written** — the
   replay returns the SAME reservation id, writes no second hold, and leaves
   `onHand` decremented exactly once.
-- **(d) terminal answer written, the prune never ran** — a replay of the
-  commit/release is a no-op success that completes the prune exactly once, a
-  same-key reserve replay is answered from the key document, and a released hold's
-  units come back once and only once.
-- **(e) prune-before-terminal, the FORBIDDEN order** — pinned from the other side,
-  because the store does not do it: the terminal write is PARKED, and while it is
-  parked the hold must still be live and the units still off the shelf; the prune
-  follows only after the release. This is the only test of the ordering rule, and
-  a store that pruned first would pass every replay case above and fail here.
+- **(d) adopted settle indexed, prune interrupted** — a replay completes the
+  committed or released hold without returning units twice. The reserve replay
+  still answers from its key document.
+- **(e) cart-held decision recorded, index copy interrupted** — the hold already
+  left the live set and the SKU marker records the decision. Gated bare commit
+  and cart-release races compare both winning orders and both commit entry
+  points. A loser finishes archival without moving stock.
 - **(f) the movement landed, its claim was never marked applied** — restock,
-  removeStock and adjust each replay to the aggregate's own witness, moving
-  nothing twice. Past ring eviction the suite asserts the **documented, accepted
-  residual** rather than papering over it: a stock movement re-applies, and an
-  adjust whose hold is also gone throws `ReservationNotHeldError`. Both cases name
-  the sweeper contract above, so nobody "fixes" the test instead of the sweeper.
+  removeStock and adjust replay from the aggregate or the durable claim. A
+  parked retry spans an eviction by a real writer for all three operations.
+  Legacy cases cover a surviving adjustment witness and refusal to repeat an
+  ambiguous stock movement.
 - **(g) a partial `commitMany` / `adoptMany` across 3 SKUs** — the first SKU
-  lands, the rest stay held, and a replay of the same batch completes the
-  unreached ones with the already-done ones idempotent. Note what the suite pins
-  about `commitMany`: it SKIPS an id that is already terminal, so a SKU caught
-  between its terminal record and its prune is completed by the singular `commit`
-  a replayer or the order-intent sweeper runs, not by re-running the batch.
+  lands and a replay completes the rest. An already-terminal reservation can
+  also finish its cleanup through the batch.
 
-  **The consequence, handed to INC-C4.** A batch-only replayer therefore leaves a
-  hold in the aggregate's `holds` map whose reservation is already `committed`. Its
-  units are spent, so **any future expiry or reaping path must consult
-  `reservation_index.terminalState` before returning units — returning a committed
-  hold's units to the shelf would be an oversell**, and the hold looks live to
-  anything that reads only the aggregate. The two obligations go together: the
-  sweeper drives per-id `commit` (or prune) rather than re-running the batch, and
-  every expiry path checks the terminal state first.
 - **(h) a late same-key caller after the prune** — not duplicated here: it is the
   gated mid-flight case in `test/inventory-store-contract.dialects.test.ts`, which
   opens the same window with the same helper.

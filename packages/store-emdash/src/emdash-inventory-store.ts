@@ -54,17 +54,10 @@
  * implementation therefore classifies every id first (index lookups), then
  * applies the work grouped by SKU — one `compareAndSet` per SKU, not per id.
  *
- * `releaseHeld` is not atomic across its prune and its terminal state either. Every
- * other settle records its terminal state FIRST and prunes by whichever state won
- * (first-wins, #593), so a lost race never moves the wrong units. `releaseHeld`
- * cannot: its terminal write is unconditional and the cart-scoped release may yet
- * be refused in the aggregate write, so it prunes first. A `commit` that read the
- * same live `held` hold can therefore win `committed` between that prune and that
- * write — leaving a committed reservation whose units are back on sale. That is
- * not healed here; `releaseHeld` throws `ReservationReleaseLostError` (naming the
- * sku and qty to reconcile) instead of answering `true` (#617). Unreachable in
- * production today — every `commit` path sees only adopted holds, which
- * `releaseHeld` refuses in that same aggregate write — but the port allows it.
+ * A cart-held settlement changes live state and available stock in the same SKU
+ * revision. Its decision remains on the SKU until copied to the reservation index.
+ * Adopted holds use the index to arbitrate settlement: adoption on the SKU
+ * permanently excludes cart-held settlement.
  *
  * ## Contention
  *
@@ -101,18 +94,22 @@ import {
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
 import {
+	InventoryMovementRecoveryError,
 	ReservationIdCollisionError,
 	ReservationNotReleasableError,
-	ReservationReleaseLostError,
 } from "./errors.js";
 import type { HoldDeadlineStamper } from "./hold-deadline-stamper.js";
 import {
 	adjustClaimId,
+	APPLIED_MOVEMENT_RING_SIZE,
+	type AppliedMovement,
+	increasedOnHand,
 	findAppliedMovement,
 	INVENTORY_COLLECTION,
 	INVENTORY_MOVEMENTS_COLLECTION,
 	newInventoryDoc,
 	normalizeInventoryDoc,
+	pendingSettlementOf,
 	pushAppliedMovement,
 	RESERVATION_INDEX_COLLECTION,
 	RESERVATION_KEYS_COLLECTION,
@@ -174,6 +171,9 @@ interface LiveRelease {
 	readonly revision: string;
 }
 
+type SettleState = TerminalReservationState | "pending" | "adopted";
+type SettleTarget = { id: string; index: ReservationIndexDoc };
+
 /**
  * The prune as a pure document transform: the holds in `entries` removed, the
  * released ones' units returned. `null` when nothing in `entries` is still there
@@ -181,16 +181,38 @@ interface LiveRelease {
  */
 function withoutPruned(doc: InventoryDoc, entries: readonly PruneEntry[]): InventoryDoc | null {
 	const holds = { ...doc.holds };
+	const pendingSettlements = { ...doc.pendingSettlements };
 	let onHand = doc.onHand;
 	let changed = false;
 	for (const entry of entries) {
+		if (
+			Object.hasOwn(pendingSettlements, entry.reservationId) &&
+			pendingSettlements[entry.reservationId] === entry.terminal
+		) {
+			delete pendingSettlements[entry.reservationId];
+			changed = true;
+		}
 		const hold = holds[entry.reserveKey];
 		if (hold === undefined || hold.reservationId !== entry.reservationId) continue;
 		delete holds[entry.reserveKey];
 		if (entry.terminal === "released") onHand += hold.qty;
 		changed = true;
 	}
-	return changed ? { ...doc, onHand, holds } : null;
+	if (!changed) return null;
+	const next: InventoryDoc = { ...doc, onHand, holds, pendingSettlements };
+	if (Object.keys(pendingSettlements).length === 0) delete next.pendingSettlements;
+	return next;
+}
+
+/** Only a claim marked applied has a durable answer. */
+function recordedMovement(
+	key: string,
+	claim: MovementClaimDoc | null,
+): AppliedMovement | undefined {
+	if (!claim?.applied) return undefined;
+	return claim.kind === "stock"
+		? { kind: "stock", key, result: claim.applied.result }
+		: { kind: "adjust", key, result: claim.applied.result };
 }
 
 /** The port's wording for a recorded stock movement, used in mismatch messages. */
@@ -277,8 +299,18 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		for (let round = 0; round < ROUNDS; round++) {
 			const claim = await this.#keys.get(key);
 			if (claim !== null) {
-				if (claim.state === "terminal") return { ...claim.result };
-				return this.#completeReserveClaim(key, claim, { alreadyGuarded: false });
+				if (claim.state === "terminal") {
+					// A loser may have crashed after writing a late hold, before
+					// seeing the refusal. Only a claimed reserve ever minted an id.
+					if (!claim.result.ok && claim.reservationId !== null) {
+						const index = await this.#index.get(claim.reservationId);
+						if (index?.idempotencyKey === key) {
+							await this.#undoRejectedHold(index.sku, key, claim.reservationId);
+						}
+					}
+					return { ...claim.result };
+				}
+				return this.#completeReserveClaim(key, claim);
 			}
 
 			const doc = await this.#inventory.get(sku);
@@ -310,7 +342,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 			};
 			const written = await this.#keys.compareAndSet(key, null, claimed);
 			if (!written.applied) continue; // a same-key peer claimed first
-			return this.#completeReserveClaim(key, claimed, { alreadyGuarded: true });
+			return this.#completeReserveClaim(key, claimed);
 		}
 		// Unreachable by construction: a create-if-absent claim can only fail because
 		// a document now exists, and the next round reads it. If it ever happens the
@@ -326,28 +358,11 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	 * Finish a claimed reserve: the reverse-lookup document, then the inventory
 	 * `compareAndSet`, then the terminal outcome on the key document. Safe to run
 	 * any number of times, from any caller — this IS the crash-window heal path.
-	 *
-	 * `alreadyGuarded` says the caller just read `onHand >= qty` for this claim, so
-	 * the extra pre-read that would spare an `OUT_OF_STOCK` completion its index
-	 * document is skipped on the hot path and taken on the (exceptional) heal path.
 	 */
 	async #completeReserveClaim(
 		key: string,
 		claim: Extract<ReservationKeyDoc, { state: "claimed" }>,
-		options: { alreadyGuarded: boolean },
 	): Promise<ReserveResult> {
-		if (!options.alreadyGuarded) {
-			const doc = await this.#inventory.get(claim.sku);
-			const holds = doc === null ? {} : normalizeInventoryDoc(doc).holds;
-			if (holds[key] === undefined && (doc === null || doc.onHand < claim.qty)) {
-				// The completion cannot succeed and never wrote a hold, so it needs no
-				// reverse-lookup document either.
-				await this.#markKeyTerminal(key, { ...OUT_OF_STOCK }, claim.reservationId);
-				await this.#setTerminalState(claim.reservationId, "failed");
-				return { ...OUT_OF_STOCK };
-			}
-		}
-
 		// The reverse lookup, BEFORE the hold: an id absent from `reservation_index`
 		// is provably unknown, which is what `commit`'s 404 and `commitMany`'s throw
 		// rest on. A collision must never be silently adopted.
@@ -369,7 +384,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 
 			// This claim's hold is already in place: the decrement happened, and this
 			// caller is a replay (or a same-key peer that lost the race to apply it).
-			const existing = doc.holds[key];
+			const existing = Object.hasOwn(doc.holds, key) ? doc.holds[key] : undefined;
 			if (existing !== undefined) {
 				return casDone<ReserveResult>({ ok: true, reservationId: existing.reservationId });
 			}
@@ -405,9 +420,57 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 			return casDone<ReserveResult>({ ok: true, reservationId: claim.reservationId });
 		});
 
-		await this.#markKeyTerminal(key, result, claim.reservationId);
-		if (!result.ok) await this.#setTerminalState(claim.reservationId, "failed");
-		return result;
+		// A restock between two attempts can make one succeed and the
+		// other fail. Only the durable winner may decide the reservation.
+		const winner = await this.#markKeyTerminal(key, result, claim.reservationId);
+		if (!winner.ok) {
+			await this.#undoRejectedHold(claim.sku, key, claim.reservationId);
+		}
+		return winner;
+	}
+
+	/**
+	 * Roll back a refused reserve: return the units of the hold it left, then record
+	 * the refusal in the index.
+	 *
+	 * **The units come first, and that order is the recovery.** The expiry listing
+	 * skips a reservation whose index is final, so a `failed` written ahead of the
+	 * stock would hide a hold that nothing but a retry of this key could then find.
+	 * Stopped after the stock write, the index still reads live: expiry offers the add,
+	 * finds nothing left to return, and retires it.
+	 *
+	 * One conditional write removes exactly this reservation's cart-held hold and
+	 * returns its units, so racing rollbacks return them once and an adoption that wins
+	 * the revision keeps them. An order can own such a hold: before the refusal became
+	 * the shared answer, the caller that debited late was told it had the units.
+	 */
+	async #undoRejectedHold(
+		sku: string,
+		reserveKey: string,
+		reservationId: string,
+	): Promise<Exclude<SettleState, "pending">> {
+		return this.#cas<Exclude<SettleState, "pending">>("reserveRollback", async () => {
+			const current = await this.#inventory.getVersioned(sku);
+			const doc = current === null ? null : normalizeInventoryDoc(current.value);
+			const hold = doc?.holds[reserveKey];
+			if (current === null || doc === null || hold?.reservationId !== reservationId) {
+				return casDone(await this.#setTerminalState(reservationId, "failed"));
+			}
+			if (hold.state === "adopted") return casDone<"adopted">("adopted");
+			// Read after the SKU: an index that an older release settled before removing
+			// the hold already says where these units went.
+			const index = await this.#index.getVersioned(reservationId);
+			const settled = index?.value.terminalState;
+			if (settled !== undefined && settled !== "failed") return casDone(settled);
+			const returned = await this.#pruneAt(sku, current.revision, doc, [
+				{ reserveKey, reservationId, terminal: "released" },
+			]);
+			if (!returned) return CAS_RETRY;
+			if (index === null || settled === "failed") return casDone<"failed">("failed");
+			return casDone(
+				await this.#setTerminalStateAt(reservationId, index.value, index.revision, "failed"),
+			);
+		});
 	}
 
 	// -- commit / release ------------------------------------------------------
@@ -420,134 +483,43 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	 */
 	async commit(reservationId: string): Promise<void> {
 		const index = await this.#mustIndex(reservationId);
-		if (index.terminalState !== undefined) {
-			// A terminal state, once written, is the truth — even if the prune it
-			// precedes has not run yet. Finish that prune, then answer from it.
-			await this.#prune(index.sku, this.#pruneEntries(index, reservationId), "commit");
-			if (index.terminalState === "committed") return; // benign double-commit
-			throw new ReservationCommitLostError(reservationId, index.terminalState);
+		const winners = await this.#settleGroup(
+			index.sku,
+			[{ id: reservationId, index }],
+			"committed",
+			"commit",
+		);
+		const winner = winners.get(reservationId);
+		if (winner !== "committed") {
+			throw new ReservationCommitLostError(reservationId, winner ?? "pending");
 		}
-		const hold = await this.#liveHold(index, reservationId);
-		// No hold and no terminal state: the reserve claim was abandoned before its
-		// inventory write. The SQL adapter sees a `pending` row here and raises the
-		// same loud anomaly.
-		if (hold === undefined) throw new ReservationCommitLostError(reservationId, "pending");
-		// A peer may have settled it between the read above and this terminal write
-		// (#593): the winner decides the prune, and a lost race is the same anomaly.
-		const winner = await this.#settle(index, reservationId, "committed");
-		if (winner !== "committed") throw new ReservationCommitLostError(reservationId, winner);
 	}
 
 	/** The `held|adopted → released` flip plus the stock return. */
 	async release(reservationId: string): Promise<void> {
 		const index = await this.#mustIndex(reservationId);
-		if (index.terminalState !== undefined) {
-			await this.#prune(index.sku, this.#pruneEntries(index, reservationId), "release");
-			if (index.terminalState === "released") return; // benign double-release
-			// Typed, not a bare Error: a caller that must classify this — a hold an
-			// order already committed is not the cart's to return — should not have
-			// to match on a message. The text is unchanged from the bare error it
-			// replaces.
-			throw new ReservationNotReleasableError(reservationId, index.terminalState);
+		const winners = await this.#settleGroup(
+			index.sku,
+			[{ id: reservationId, index }],
+			"released",
+			"release",
+		);
+		const winner = winners.get(reservationId);
+		if (winner !== "released") {
+			throw new ReservationNotReleasableError(reservationId, winner ?? "pending");
 		}
-		const hold = await this.#liveHold(index, reservationId);
-		if (hold === undefined) {
-			throw new ReservationNotReleasableError(reservationId, "pending");
-		}
-		const winner = await this.#settle(index, reservationId, "released");
-		if (winner !== "released") throw new ReservationNotReleasableError(reservationId, winner);
 	}
 
-	/**
-	 * The CART-SCOPED release (#540): only a hold still `held` is freed, and that
-	 * is decided INSIDE the aggregate `compareAndSet` that returns its units — an
-	 * `adopt` flips the hold on that same document, so the two serialize and a
-	 * hold adopted after this call's first read is never released.
-	 *
-	 * Write order: the reserve key's answer (a hold exists, so the reserve
-	 * succeeded — the outcome-before-prune rule), then the guarded prune, then the
-	 * terminal state. The terminal state cannot go first, as it does in `#settle`:
-	 * it is written unconditionally, and this release may yet be refused. A crash
-	 * between the prune and the terminal state leaves the units returned and the
-	 * reservation with neither a hold nor a terminal state — read as `pending`,
-	 * which nothing adopts, commits or releases, so the units are never returned
-	 * twice and never sold under an order. Any later `releaseHeld` of that hold —
-	 * a concurrent one, or a retry — finds it pruned, completes that terminal
-	 * write and answers `true` (see `#releasedWithoutHold`). That is why the
-	 * domain's `removeLine` routes a `pending` line here too: its retry is what
-	 * heals the crash.
-	 *
-	 * The same prune-first order means a `commit` that read the live `held` hold
-	 * can win the first-wins terminal state between this call's prune and its
-	 * terminal write. The units are then back under a `committed` reservation;
-	 * this call throws `ReservationReleaseLostError` rather than answer `true`
-	 * (#617). A retry reads the terminal state and answers `false`.
-	 */
+	/** Only a hold still cart-held in the deciding SKU revision can be released here. */
 	async releaseHeld(reservationId: string): Promise<boolean> {
 		const index = await this.#mustIndex(reservationId);
-		if (index.terminalState !== undefined) {
-			await this.#prune(index.sku, this.#pruneEntries(index, reservationId), "releaseHeld");
-			return index.terminalState === "released";
-		}
-		const hold = await this.#liveHold(index, reservationId);
-		if (hold === undefined) return this.#releasedWithoutHold(index.idempotencyKey, reservationId);
-		if (hold.state !== "held") return false;
-		await this.#markKeyTerminal(index.idempotencyKey, { ok: true, reservationId }, reservationId);
-		// The units this call returned, or why it returned none.
-		const released = await this.#cas<number | false | "gone">("releaseHeld", async () => {
-			const current = await this.#inventory.getVersioned(index.sku);
-			if (current === null) return casDone<"gone">("gone");
-			const doc = normalizeInventoryDoc(current.value);
-			const live = doc.holds[index.idempotencyKey];
-			if (live === undefined || live.reservationId !== reservationId)
-				return casDone<"gone">("gone");
-			if (live.state !== "held") return casDone(false);
-			const holds = { ...doc.holds };
-			delete holds[index.idempotencyKey];
-			const written = await this.#inventory.compareAndSet(index.sku, current.revision, {
-				...doc,
-				onHand: doc.onHand + live.qty,
-				holds,
-			});
-			return written.applied ? casDone(live.qty) : CAS_RETRY;
-		});
-		if (released === false) return false;
-		if (released === "gone") return this.#releasedWithoutHold(index.idempotencyKey, reservationId);
-		// The units are back, but the terminal state is first-wins: a `commit` that
-		// read this same live hold may have recorded `committed` first (#617). That
-		// cannot be undone here, and answering `true` would hide it — so it is loud.
-		const winner = await this.#setTerminalState(reservationId, "released");
-		if (winner !== "released") {
-			throw new ReservationReleaseLostError(reservationId, index.sku, released, winner);
-		}
-		return true;
-	}
-
-	/**
-	 * `releaseHeld`'s answer for a reservation whose hold is no longer in the
-	 * aggregate. A terminal state, once written, decides it. Without one, the
-	 * reserve key tells the two remaining shapes apart: every other path writes
-	 * its terminal state BEFORE it prunes, so a pruned hold whose key records this
-	 * reservation's successful reserve, with no terminal state yet, is a
-	 * `releaseHeld` between its prune and its terminal write — racing, or crashed
-	 * there. Its units are back, so this finishes that write and answers `true`.
-	 * A key still `claimed` is a reserve that never applied (W1): never held.
-	 */
-	async #releasedWithoutHold(reserveKey: string, reservationId: string): Promise<boolean> {
-		const index = await this.#index.get(reservationId);
-		if (index?.terminalState !== undefined) return index.terminalState === "released";
-		const key = await this.#keys.get(reserveKey);
-		if (
-			key === null ||
-			key.state !== "terminal" ||
-			!key.result.ok ||
-			key.reservationId !== reservationId
-		) {
-			return false;
-		}
-		// The peer that pruned answers for its own lost race; this call moved nothing,
-		// so it only reports the state that won.
-		return (await this.#setTerminalState(reservationId, "released")) === "released";
+		const winners = await this.#settleGroup(
+			index.sku,
+			[{ id: reservationId, index }],
+			"released",
+			"releaseHeld",
+		);
+		return winners.get(reservationId) === "released";
 	}
 
 	/**
@@ -721,56 +693,160 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		if (ids.length === 0) return { lost: [] };
 		const indexes = await this.#resolveMany(ids);
 
-		const lost: string[] = [];
-		const bySku = new Map<string, Array<{ id: string; index: ReservationIndexDoc }>>();
+		const bySku = new Map<string, SettleTarget[]>();
 		for (const id of ids) {
 			const index = indexes.get(id);
-			// Truly unknown: never folded into `lost`.
 			if (index === undefined) throw new ReservationNotFoundError(id);
-			if (index.terminalState === "committed") continue; // benign replay
-			if (index.terminalState !== undefined) {
-				lost.push(id); // released / failed ⇒ the COMMIT_LOST anomaly at settle
-				continue;
-			}
 			const group = bySku.get(index.sku) ?? [];
 			group.push({ id, index });
 			bySku.set(index.sku, group);
 		}
 
+		const lost: string[] = [];
 		for (const [sku, group] of bySku) {
-			const doc = await this.#inventory.get(sku);
-			const holds = doc === null ? {} : normalizeInventoryDoc(doc).holds;
-			const prunable: PruneEntry[] = [];
-			for (const { id, index } of group) {
-				const hold = holds[index.idempotencyKey];
-				if (hold === undefined || hold.reservationId !== id) {
-					lost.push(id); // claim abandoned before its hold ⇒ `pending` at the SQL adapter
-					continue;
-				}
-				prunable.push({
-					reserveKey: index.idempotencyKey,
-					reservationId: id,
-					terminal: "committed",
-				});
+			const winners = await this.#settleGroup(sku, group, "committed", "commitMany");
+			for (const { id } of group) {
+				if (winners.get(id) !== "committed") lost.push(id);
 			}
-			if (prunable.length === 0) continue;
-			// The terminal records for EVERY id first, then one prune per SKU — by
-			// the state that WON (#593): an id a peer released between the read and
-			// this write is pruned as released, and reported lost.
-			const winners = await Promise.all(
-				prunable.map((entry) =>
-					this.#recordTerminal(entry.reserveKey, entry.reservationId, "committed"),
-				),
-			);
-			const settled: PruneEntry[] = [];
-			for (const [i, entry] of prunable.entries()) {
-				const terminal = winners[i] ?? "committed";
-				if (terminal !== "committed") lost.push(entry.reservationId);
-				if (terminal !== "failed") settled.push({ ...entry, terminal });
-			}
-			await this.#prune(sku, settled, "commitMany");
 		}
 		return { lost };
+	}
+
+	/** Decide all cart-held settlements on this SKU before archiving any of them. */
+	async #settleGroup(
+		sku: string,
+		group: readonly SettleTarget[],
+		terminal: "committed" | "released",
+		operation: "commit" | "commitMany" | "release" | "releaseHeld",
+	): Promise<Map<string, SettleState>> {
+		const { states: decisions, snapshot } = await this.#cas(operation, async () => {
+			const current = await this.#inventory.getVersioned(sku);
+			const doc = normalizeInventoryDoc(current?.value ?? newInventoryDoc(sku, 0));
+			const holds = { ...doc.holds };
+			const pendingSettlements = { ...doc.pendingSettlements };
+			const states = new Map<string, SettleState>();
+			let onHand = doc.onHand;
+			let changed = false;
+
+			for (const { id, index } of group) {
+				const tracked = Object.hasOwn(pendingSettlements, id) ? pendingSettlements[id] : undefined;
+				if (
+					tracked !== undefined &&
+					index.terminalState !== undefined &&
+					tracked !== index.terminalState
+				) {
+					throw new Error(`conflicting settlement for reservation ${id}`);
+				}
+				const decided = tracked ?? index.terminalState;
+				if (decided !== undefined) {
+					states.set(id, decided);
+					continue;
+				}
+				const key = index.idempotencyKey;
+				const hold = holds[key];
+				if (hold?.reservationId !== id) {
+					// A peer may have archived the decision and removed the SKU witness
+					// since the caller read the index.
+					const latest = await this.#index.get(id);
+					const state = latest?.terminalState;
+					if (state === undefined && operation === "releaseHeld") {
+						const outcome = await this.#keys.get(key);
+						if (
+							outcome?.state === "terminal" &&
+							outcome.result.ok &&
+							outcome.reservationId === id
+						) {
+							// Legacy cart releases removed the hold before archiving. Verify
+							// absence AFTER seeing success, in case reserve just created it.
+							const checked = await this.#inventory.getVersioned(sku);
+							if (checked?.revision !== current?.revision) return CAS_RETRY;
+							states.set(id, "released");
+							continue;
+						}
+					}
+					states.set(id, state ?? "pending");
+					continue;
+				}
+				if (hold.state === "adopted") {
+					states.set(id, "adopted");
+					continue;
+				}
+				const outcome = await this.#markKeyTerminal(key, { ok: true, reservationId: id }, id);
+				if (!outcome.ok) {
+					// The reserve was refused, so this late hold was never sold to anyone:
+					// give its units back rather than leave them to a replay of the key.
+					states.set(id, await this.#undoRejectedHold(sku, key, id));
+					continue;
+				}
+				if (outcome.reservationId !== id) {
+					states.set(id, "failed");
+					continue;
+				}
+				delete holds[key];
+				Object.defineProperty(pendingSettlements, id, {
+					value: terminal,
+					enumerable: true,
+					configurable: true,
+				});
+				if (terminal === "released") onHand += hold.qty;
+				states.set(id, terminal);
+				changed = true;
+			}
+			if (!changed) {
+				return casDone({ states, snapshot: current && { value: doc, revision: current.revision } });
+			}
+			if (current === null) return CAS_RETRY;
+			// Keep older evidence until archived. A single cart release replaces
+			// at most one old marker, so it can run on the cron's Free budget even
+			// after a large interrupted commitMany. The marker count stays bounded
+			// by the largest unsettled batch.
+			const older = Object.entries(doc.pendingSettlements ?? {});
+			await Promise.all(
+				(operation === "releaseHeld" ? older.slice(0, 1) : older).map(async ([id, state]) => {
+					await this.#archiveSettlement(id, state);
+					delete pendingSettlements[id];
+				}),
+			);
+			const next = { ...doc, holds, pendingSettlements, onHand };
+			const written = await this.#inventory.compareAndSet(sku, current.revision, next);
+			return written.applied
+				? casDone({ states, snapshot: { value: next, revision: written.revision } })
+				: CAS_RETRY;
+		});
+
+		const prunable = await Promise.all(
+			group.map(async ({ id, index }) => {
+				const state = decisions.get(id);
+				if (state === undefined || state === "pending" || state === "failed") return [];
+				// Once adopted, this reservation is permanently outside the cart-held
+				// CAS. Preserve the adopted paths' index arbitration and batched prune.
+				if (state === "adopted" && operation === "releaseHeld") return [];
+				const winner =
+					index.terminalState ??
+					(state === "adopted"
+						? await this.#recordTerminal(index.idempotencyKey, id, terminal)
+						: await this.#archiveSettlement(id, state));
+				decisions.set(id, winner);
+				return this.#pruneEntries({ ...index, terminalState: winner }, id);
+			}),
+		);
+		const entries = prunable.flat();
+		if (
+			snapshot !== null &&
+			!(await this.#pruneAt(sku, snapshot.revision, snapshot.value, entries))
+		) {
+			await this.#prune(sku, entries, operation);
+		}
+		return decisions;
+	}
+
+	async #archiveSettlement(
+		id: string,
+		state: "committed" | "released",
+	): Promise<"committed" | "released"> {
+		const archived = await this.#setTerminalState(id, state);
+		if (archived !== state) throw new Error(`conflicting settlement for reservation ${id}`);
+		return archived;
 	}
 
 	// -- adopt ----------------------------------------------------------------
@@ -792,6 +868,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	 */
 	async adopt(input: AdoptInput): Promise<AdoptResult> {
 		const index = await this.#mustIndex(input.reservationId);
+		if (index.terminalState !== undefined) return { ok: false, reason: "RESERVATION_LOST" };
 		const result = await this.#adoptGrouped(
 			index.sku,
 			[{ id: input.reservationId, index }],
@@ -907,12 +984,10 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	 * arriving after later same-reservation adjusts. Guards run BEFORE the claim, so
 	 * an unknown or non-`held` reservation never consumes the key.
 	 *
-	 * **A claimed-but-unapplied intent is RE-DERIVED, not refused.** `adjust` takes
-	 * an absolute target, and the SQL reference re-derives the previous qty on every
-	 * retry (its lost qty CAS rolls the claim back with the transaction), so it
-	 * always applies. This adapter matches that: a completion reads the hold's
-	 * CURRENT qty and applies the absolute `toQty` against it. The claim's `fromQty`
-	 * is the qty observed when the intent was recorded — audit, not a guard.
+	 * **A claimed-but-unapplied intent is re-derived while the hold is live.** A
+	 * completion reads the hold's current qty and applies the absolute `toQty`
+	 * against it. The claim's `fromQty` records what the caller observed when it
+	 * claimed the intent. Replay also checks for a legacy index-first settlement.
 	 *
 	 * **Every caller's answer comes from the durable record only**, never from a
 	 * locally computed value a same-key peer could disagree with: after the write
@@ -920,14 +995,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	 * own witness (the applied-movement ring, or the hold's `lastMovementKey`) which
 	 * is then recorded on the claim. First writer wins, and both callers return it.
 	 *
-	 * **Documented residual.** If the hold is gone AND the key is neither in the
-	 * aggregate's ring nor on a hold, there is no durable witness left that this key
-	 * ever applied, and the call throws `ReservationNotHeldError` rather than invent
-	 * a recorded answer. Reaching that state takes a crash between the aggregate
-	 * write and the claim update, followed by the hold being pruned and the key being
-	 * evicted from a ring of {@link APPLIED_MOVEMENT_RING_SIZE} entries. Closing it
-	 * would need a second atomic document, which these primitives do not offer; the
-	 * sweeper contract that bounds it is in `docs/store-emdash/design-notes.md`.
+	 * Before a full ring evicts an answer, #beforeMovement makes it durable.
 	 */
 	async adjust(reservationId: string, newQty: number, key: IdempotencyKey): Promise<ReserveResult> {
 		assertPositiveInt(newQty, "adjust", "newQty");
@@ -937,19 +1005,23 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		if (existing !== null) {
 			const claim = this.#asAdjustClaim(key, existing, reservationId);
 			if (claim.applied !== undefined) return { ...claim.applied.result };
-			// The crash window: the intent is durable but the units never moved.
-			return this.#applyAdjustClaim(key, claimId, claim);
+			return this.#applyAdjustClaim(key, claimId, claim, true);
 		}
 
 		const index = await this.#mustIndex(reservationId);
-		const hold = await this.#liveHold(index, reservationId);
-		if (hold === undefined) {
-			throw new ReservationNotHeldError(reservationId, index.terminalState ?? "pending");
+		if (index.terminalState !== undefined) {
+			throw new ReservationNotHeldError(reservationId, index.terminalState);
+		}
+		const doc = await this.#inventory.get(index.sku);
+		const hold = doc?.holds?.[index.idempotencyKey];
+		if (hold?.reservationId !== reservationId) {
+			throw await this.#notHeld(reservationId, doc);
 		}
 		if (hold.state !== "held") throw new ReservationNotHeldError(reservationId, hold.state);
 
 		const intent: AdjustClaim = {
 			kind: "adjust",
+			evictionSafe: true,
 			sku: index.sku,
 			reservationId,
 			reserveKey: index.idempotencyKey,
@@ -964,7 +1036,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 			if (peer !== null) {
 				const claim = this.#asAdjustClaim(key, peer, reservationId);
 				if (claim.applied !== undefined) return { ...claim.applied.result };
-				return this.#applyAdjustClaim(key, claimId, claim);
+				return this.#applyAdjustClaim(key, claimId, claim, true);
 			}
 		}
 		return this.#applyAdjustClaim(key, claimId, intent);
@@ -991,108 +1063,53 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		key: string,
 		claimId: string,
 		claim: AdjustClaim,
+		replayingPendingClaim = false,
 	): Promise<ReserveResult> {
-		await this.#cas<void>("adjust", async () => {
+		const result = await this.#cas<ReserveResult>("adjust", async () => {
+			// A legacy settlement can leave a terminal index beside a held row.
+			// Read the index before the SKU so any movement applied before settlement
+			// is visible as a witness. Fresh claims already checked the index.
+			const terminal = replayingPendingClaim
+				? (await this.#index.get(claim.reservationId))?.terminalState
+				: undefined;
 			const current = await this.#inventory.getVersioned(claim.sku);
-			if (current === null) return casDone<void>(undefined); // answered below
+			if (current === null) throw await this.#notHeld(claim.reservationId, null);
 			const doc = normalizeInventoryDoc(current.value);
-
-			// Already applied, as remembered by the aggregate.
-			if (findAppliedMovement(doc.appliedMovements, key) !== undefined) {
-				return casDone<void>(undefined);
-			}
+			const remembered = await this.#beforeMovement(doc, key, claim, claimId);
+			if (remembered?.kind === "adjust") return casDone(remembered.result);
 
 			const hold = doc.holds[claim.reserveKey];
 			if (hold === undefined || hold.reservationId !== claim.reservationId) {
-				return casDone<void>(undefined); // no hold to move; answered below
+				throw await this.#notHeld(claim.reservationId, doc);
 			}
-			// The hold's own witness, which outlives eviction from the ring.
-			if (hold.lastMovementKey === key) return casDone<void>(undefined);
-			if (hold.state !== "held") {
-				throw new ReservationNotHeldError(claim.reservationId, hold.state);
-			}
+			const success: ReserveResult = { ok: true, reservationId: claim.reservationId };
+			if (hold.lastMovementKey === key) return casDone(success);
+			const state = terminal ?? hold.state;
+			if (state !== "held") throw new ReservationNotHeldError(claim.reservationId, state);
+			await this.#prepareMovementAppend(doc, key, claim);
 
-			// Re-derived against the hold AS STORED — exactly what a rolled-back and
-			// retried SQL adjust does. The absolute target is what the caller asked
-			// for; the delta is whatever gets the hold there from where it is now.
+			// Re-derive the delta after each lost CAS. A refusal also consumes its key.
 			const delta = claim.toQty - hold.qty;
-			if (delta > 0 && doc.onHand < delta) {
-				// Genuinely insufficient stock: the port's own outcome for an increase
-				// that cannot be backed by units. Recorded so it replays deterministically.
-				const failed: ReserveResult = { ...OUT_OF_STOCK };
-				const written = await this.#inventory.compareAndSet(claim.sku, current.revision, {
-					...doc,
-					appliedMovements: pushAppliedMovement(doc.appliedMovements, {
-						key,
-						kind: "adjust",
-						result: failed,
-					}),
-				});
-				return written.applied ? casDone<void>(undefined) : CAS_RETRY;
-			}
-
+			const answer = delta > doc.onHand ? OUT_OF_STOCK : success;
 			const written = await this.#inventory.compareAndSet(claim.sku, current.revision, {
 				...doc,
-				onHand: doc.onHand - delta,
-				holds: {
-					...doc.holds,
-					[claim.reserveKey]: { ...hold, qty: claim.toQty, lastMovementKey: key },
-				},
+				...(answer.ok && {
+					onHand: doc.onHand - delta,
+					holds: {
+						...doc.holds,
+						[claim.reserveKey]: { ...hold, qty: claim.toQty, lastMovementKey: key },
+					},
+				}),
 				appliedMovements: pushAppliedMovement(doc.appliedMovements, {
 					key,
 					kind: "adjust",
-					result: { ok: true, reservationId: claim.reservationId },
+					result: answer,
 				}),
 			});
-			return written.applied ? casDone<void>(undefined) : CAS_RETRY;
+			return written.applied ? casDone<ReserveResult>(answer) : CAS_RETRY;
 		});
-
-		return this.#resolveAdjustAnswer(key, claimId, claim);
-	}
-
-	/**
-	 * The answer phase: the durable record, or the aggregate's witness promoted onto
-	 * the claim document. Never a locally computed value.
-	 */
-	async #resolveAdjustAnswer(
-		key: string,
-		claimId: string,
-		claim: AdjustClaim,
-	): Promise<ReserveResult> {
-		const stored = await this.#movements.get(claimId);
-		if (stored !== null && stored.kind === "adjust" && stored.applied !== undefined) {
-			return { ...stored.applied.result };
-		}
-
-		const doc = await this.#inventory.get(claim.sku);
-		const aggregate = doc === null ? undefined : normalizeInventoryDoc(doc);
-		const remembered = findAppliedMovement(aggregate?.appliedMovements, key);
-		let witnessed: ReserveResult | undefined;
-		if (remembered?.kind === "adjust") {
-			witnessed = remembered.result;
-		} else {
-			const hold = aggregate?.holds[claim.reserveKey];
-			if (hold?.reservationId === claim.reservationId && hold?.lastMovementKey === key) {
-				witnessed = { ok: true, reservationId: claim.reservationId };
-			}
-		}
-		if (witnessed === undefined) {
-			// No durable witness: nothing moved and the hold is no longer this
-			// reservation's to move — or the documented residual above.
-			throw new ReservationNotHeldError(claim.reservationId, "pending");
-		}
-
-		await this.#markMovementApplied(claimId, (doc2) =>
-			doc2.kind === "adjust"
-				? { ...doc2, applied: { result: witnessed, appliedAt: this.#clock.now().toISOString() } }
-				: undefined,
-		);
-		// Re-read: whoever marked first owns the answer, and both callers return it.
-		const settled = await this.#movements.get(claimId);
-		if (settled !== null && settled.kind === "adjust" && settled.applied !== undefined) {
-			return { ...settled.applied.result };
-		}
-		return witnessed;
+		const stored = await this.#recordMovement({ kind: "adjust", key, result });
+		return stored.kind === "adjust" ? { ...stored.result } : result;
 	}
 
 	// -- the cart's hold deadline ---------------------------------------------
@@ -1170,10 +1187,8 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 	}
 
 	/**
-	 * Merchant restock: an unconditional, oversell-safe increment. Adding units can
-	 * never invalidate a concurrent reservation, so there is no guard to fail and
-	 * no watermark to judge (the port doc says why a restock takes none) — only the
-	 * claim discipline that makes a double-clicked restock add once.
+	 * Restocks have no watermark. The aggregate must still fit in a safe
+	 * integer even if every live hold is subsequently released.
 	 */
 	async restock(sku: string, qty: number, key: IdempotencyKey): Promise<RestockResult> {
 		assertPositiveInt(qty, "restock", "qty");
@@ -1218,19 +1233,37 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		expectedOnHand: number | undefined,
 	): Promise<StockRemovalResult> {
 		const claimId = stockClaimId(key);
-		const existing = await this.#movements.get(claimId);
-		if (existing !== null) {
+		const resume = (existing: MovementClaimDoc): Promise<StockRemovalResult> => {
 			const claim = this.#asStockClaim(key, existing, sku, direction, qty, expectedOnHand);
-			if (claim.applied !== undefined) return replayedAnswer(claim.applied.result);
-			return this.#applyStockClaim(key, claimId, claim);
-		}
+			return claim.applied !== undefined
+				? Promise.resolve(replayedAnswer(claim.applied.result))
+				: this.#applyStockClaim(key, claimId, claim);
+		};
+		const existing = await this.#movements.get(claimId);
+		if (existing !== null) return resume(existing);
 
-		// Unknown sku: `seedOnHand` is the sole create path, so a typo'd sku can
-		// never conjure phantom inventory — and the key stays unconsumed.
-		if ((await this.#inventory.get(sku)) === null) return { ok: false, reason: "UNKNOWN_SKU" };
+		// Stock movements require a row allocated by a seed or catalog rename.
+		// An unknown SKU leaves the key unconsumed.
+		const initial = await this.#inventory.get(sku);
+		if (initial === null) return { ok: false, reason: "UNKNOWN_SKU" };
+		// Reject invalid input before claiming its key. Check again at the
+		// pinned revision below in case another delivery landed meanwhile.
+		if (direction === "restock") {
+			try {
+				increasedOnHand(normalizeInventoryDoc(initial), qty);
+			} catch (error) {
+				// A peer may have used the last safe unit with THIS key
+				// between the claim read and the inventory read.
+				if (!(error instanceof RangeError)) throw error;
+				const peer = await this.#movements.get(claimId);
+				if (peer === null) throw error;
+				return resume(peer);
+			}
+		}
 
 		const intent: StockMovementClaim = {
 			kind: "stock",
+			evictionSafe: true,
 			sku,
 			direction,
 			qty,
@@ -1240,11 +1273,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		const written = await this.#movements.compareAndSet(claimId, null, intent);
 		if (!written.applied) {
 			const peer = await this.#movements.get(claimId);
-			if (peer !== null) {
-				const claim = this.#asStockClaim(key, peer, sku, direction, qty, expectedOnHand);
-				if (claim.applied !== undefined) return replayedAnswer(claim.applied.result);
-				return this.#applyStockClaim(key, claimId, claim);
-			}
+			if (peer !== null) return resume(peer);
 		}
 		return this.#applyStockClaim(key, claimId, intent);
 	}
@@ -1296,12 +1325,13 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 					return casDone<StockRemovalResult>({ ok: false, reason: "UNKNOWN_SKU" });
 				}
 				const doc = normalizeInventoryDoc(current.value);
-				const remembered = findAppliedMovement(doc.appliedMovements, key);
+				const remembered = await this.#beforeMovement(doc, key, claim, claimId);
 				if (remembered?.kind === "stock") {
 					replayed = true;
 					return casDone<StockRemovalResult>({ ...remembered.result });
 				}
 
+				await this.#prepareMovementAppend(doc, key, claim);
 				let moved: StockRemovalResult;
 				let onHand = doc.onHand;
 				if (claim.expectedOnHand !== undefined && doc.onHand !== claim.expectedOnHand) {
@@ -1309,7 +1339,7 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 					// on, so the count cannot move between this check and the write.
 					moved = { ok: false, reason: "STALE_ON_HAND", onHand: doc.onHand };
 				} else if (claim.direction === "restock") {
-					onHand = doc.onHand + claim.qty;
+					onHand = increasedOnHand(doc, claim.qty);
 					moved = { ok: true, onHand };
 				} else if (doc.onHand < claim.qty) {
 					moved = { ok: false, reason: "INSUFFICIENT_STOCK", onHand: doc.onHand };
@@ -1332,33 +1362,74 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 			},
 		);
 
-		await this.#markMovementApplied(claimId, (stored) =>
-			stored.kind === "stock"
-				? { ...stored, applied: { result, appliedAt: this.#clock.now().toISOString() } }
-				: undefined,
-		);
-		// Read the answer back out of the durable record, so a same-key pair cannot
-		// disagree: whoever marked the claim first owns the recorded result.
-		const settled = await this.#movements.get(claimId);
-		const answer =
-			settled !== null && settled.kind === "stock" && settled.applied !== undefined
-				? settled.applied.result
-				: result;
+		const stored = await this.#recordMovement({ kind: "stock", key, result });
+		const answer = stored.kind === "stock" ? stored.result : result;
 		return replayed ? replayedAnswer(answer) : { ...answer };
 	}
 
-	/** Record a movement claim's terminal answer. First writer wins; idempotent. */
-	async #markMovementApplied(
+	/**
+	 * A full ring may have evicted this caller's key since it read the claim.
+	 * Old writers also replaced same-key entries across kinds in short rings.
+	 * Read the claim after pinning the aggregate revision so a concurrent
+	 * application can be replayed and a later eviction defeats our CAS.
+	 */
+	async #beforeMovement(
+		doc: InventoryDoc,
+		key: string,
+		claim: MovementClaimDoc,
 		claimId: string,
-		build: (stored: MovementClaimDoc) => MovementClaimDoc | undefined,
+	): Promise<AppliedMovement | undefined> {
+		const ring = doc.appliedMovements;
+		const remembered = findAppliedMovement(ring, key, claim.kind);
+		if (remembered !== undefined) return remembered;
+		if (
+			(ring?.length ?? 0) < APPLIED_MOVEMENT_RING_SIZE &&
+			(claim.evictionSafe === true || findAppliedMovement(ring, key) === undefined)
+		) {
+			return undefined;
+		}
+		return recordedMovement(key, await this.#movements.get(claimId));
+	}
+
+	async #prepareMovementAppend(
+		doc: InventoryDoc,
+		key: string,
+		claim: MovementClaimDoc,
 	): Promise<void> {
-		await this.#cas<void>("movementApplied", async () => {
-			const current = await this.#movements.getVersioned(claimId);
-			if (current === null || current.value.applied !== undefined) return casDone<void>(undefined);
-			const next = build(current.value);
-			if (next === undefined) return casDone<void>(undefined);
-			const written = await this.#movements.compareAndSet(claimId, current.revision, next);
-			return written.applied ? casDone<void>(undefined) : CAS_RETRY;
+		const ring = doc.appliedMovements;
+		const full = ring !== undefined && ring.length >= APPLIED_MOVEMENT_RING_SIZE;
+		// Reached only after checking for this kind's witness and the durable
+		// result. A raw key match here may be a legacy cross-ledger overwrite.
+		if (claim.evictionSafe !== true && (full || findAppliedMovement(ring, key) !== undefined)) {
+			throw new InventoryMovementRecoveryError(key, claim.kind, claim.sku);
+		}
+		if (full) {
+			const oldest = ring[0];
+			if (oldest) await this.#recordMovement(oldest);
+		}
+	}
+
+	/** Return the first durable answer, including when a peer won the write. */
+	async #recordMovement(entry: AppliedMovement): Promise<AppliedMovement> {
+		const id = entry.kind === "stock" ? stockClaimId(entry.key) : adjustClaimId(entry.key);
+		return this.#cas<AppliedMovement>("movementApplied", async () => {
+			const current = await this.#movements.getVersioned(id);
+			if (current === null) throw new Error("missing inventory movement claim");
+			const claim = current.value;
+			const recorded = recordedMovement(entry.key, claim);
+			if (recorded) return casDone(recorded);
+
+			const appliedAt = this.#clock.now().toISOString();
+			let next: MovementClaimDoc;
+			if (claim.kind === "stock" && entry.kind === "stock") {
+				next = { ...claim, applied: { result: entry.result, appliedAt } };
+			} else if (claim.kind === "adjust" && entry.kind === "adjust") {
+				next = { ...claim, applied: { result: entry.result, appliedAt } };
+			} else {
+				throw new Error("mismatched inventory movement claim");
+			}
+			const written = await this.#movements.compareAndSet(id, current.revision, next);
+			return written.applied ? casDone(entry) : CAS_RETRY;
 		});
 	}
 
@@ -1385,11 +1456,23 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		return byId;
 	}
 
+	async #notHeld(
+		reservationId: string,
+		doc: InventoryDoc | null,
+	): Promise<ReservationNotHeldError> {
+		const state =
+			pendingSettlementOf(doc, reservationId) ??
+			(await this.#index.get(reservationId))?.terminalState ??
+			"pending";
+		return new ReservationNotHeldError(reservationId, state);
+	}
+
 	/** The hold this reservation owns, if it is still live in the aggregate. */
 	async #liveHold(
 		index: ReservationIndexDoc,
 		reservationId: string,
 	): Promise<HoldEntry | undefined> {
+		if (index.terminalState !== undefined) return undefined;
 		const doc = await this.#inventory.get(index.sku);
 		if (doc === null) return undefined;
 		const hold = normalizeInventoryDoc(doc).holds[index.idempotencyKey];
@@ -1444,22 +1527,17 @@ export class EmdashInventoryStore implements InventoryStore, HoldDeadlineStamper
 		key: string,
 		result: ReserveResult,
 		reservationId: string | null,
-	): Promise<void> {
-		await this.#cas<void>("reserveKeyTerminal", async () => {
-			const terminal: ReservationKeyDoc = {
+	): Promise<ReserveResult> {
+		return this.#cas<ReserveResult>("reserveKeyTerminal", async () => {
+			const current = await this.#keys.getVersioned(key);
+			if (current?.value.state === "terminal") return casDone({ ...current.value.result });
+			const written = await this.#keys.compareAndSet(key, current?.revision ?? null, {
 				state: "terminal",
 				result,
 				reservationId,
 				recordedAt: this.#clock.now().toISOString(),
-			};
-			const current = await this.#keys.getVersioned(key);
-			if (current === null) {
-				const created = await this.#keys.compareAndSet(key, null, terminal);
-				return created.applied ? casDone<void>(undefined) : CAS_RETRY;
-			}
-			if (current.value.state === "terminal") return casDone<void>(undefined);
-			const written = await this.#keys.compareAndSet(key, current.revision, terminal);
-			return written.applied ? casDone<void>(undefined) : CAS_RETRY;
+			});
+			return written.applied ? casDone(result) : CAS_RETRY;
 		});
 	}
 

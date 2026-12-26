@@ -76,7 +76,9 @@ export function isReservationNotReleasableError(
  * A cart-scoped `releaseHeld` returned a hold's units and then LOST the
  * first-wins terminal-state write to a concurrent `commit` (#617).
  *
- * `releaseHeld` prunes before it records its terminal state (its terminal write is
+ * @deprecated EmDash used this error before cart-held settlements became atomic.
+ *
+ * The former `releaseHeld` pruned before it recorded its terminal state (its terminal write is
  * unconditional, and the release may yet be refused in the aggregate write), so a
  * `commit` that read the same live `held` hold can win `committed` in between. The
  * units are then back on sale under a committed reservation — the one outcome a
@@ -120,6 +122,23 @@ export function isReservationReleaseLostError(err: unknown): err is ReservationR
 		err !== null &&
 		(err as { code?: unknown }).code === "RESERVATION_RELEASE_LOST"
 	);
+}
+
+/**
+ * An older pending movement has no witness in a saturated ring. Inventory
+ * records are needed to distinguish an unapplied claim from a lost answer.
+ */
+export class InventoryMovementRecoveryError extends Error {
+	override readonly name = "InventoryMovementRecoveryError";
+	readonly code = "INVENTORY_MOVEMENT_RECOVERY_REQUIRED";
+
+	constructor(
+		readonly key: string,
+		readonly kind: "adjust" | "stock",
+		readonly sku: string,
+	) {
+		super(`Cannot determine whether ${kind} movement ${key} already applied to ${sku}`);
+	}
 }
 
 /**

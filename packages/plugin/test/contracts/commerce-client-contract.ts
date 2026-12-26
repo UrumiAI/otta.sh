@@ -332,6 +332,27 @@ export interface CommerceClientTierClock {
 	advance(ms: number): Promise<void>;
 }
 
+/** Place an order at exactly `.500` of a second, and answer that second. */
+async function arrangeAtHalfSecond(
+	tier: CommerceClientTier,
+	orders: Pick<AdminOrdersSurface, "getOrder">,
+	orderId: string,
+): Promise<string> {
+	const createdAt = async (id: string) => {
+		const found = await orders.getOrder(id);
+		if (found === null) throw new Error("arranged order did not read back");
+		return found.order.createdAt;
+	};
+	// The tier's clock can only be moved, so read it off an order first.
+	await tier.arrange.order({ orderId: `clock-${orderId}`, buyerRef: "clock@example.test" });
+	const ms = new Date(await createdAt(`clock-${orderId}`)).getUTCMilliseconds();
+	await tier.clock!.advance(1500 - ms);
+	await tier.arrange.order({ orderId, buyerRef: "half@example.test" });
+	const at = await createdAt(orderId);
+	if (!at.endsWith(".500Z")) throw new Error(`arranged at ${at}, not at half past a second`);
+	return at.slice(0, 19);
+}
+
 /**
  * OPTIONAL. Whether this tier composes a payment gateway at all, i.e. whether a
  * checkout can SUCCEED on it and a refund can reach a provider. Absent ⇒ neither
@@ -3374,6 +3395,21 @@ export function storefrontCommerceClientContract(tier: CommerceClientTier): void
 		// into the contract that exists to be free of it.
 
 		test("a garbage watermark is refused on the product upsert, and nothing is written", async () => {
+			// A shape-valid date that never existed would also poison lexical ordering.
+			for (const year of [1900, 2000, 2026, 2100, 9999]) {
+				for (const month of [2, 4, 6, 9, 11]) {
+					const day = new Date(Date.UTC(year, month, 0)).getUTCDate() + 1;
+					const contentUpdatedAt = `${year}-${String(month).padStart(2, "0")}-${day}T00:00:00.000Z`;
+					await expectRejectedInput(
+						client.upsertProductCommerce(
+							"prod-bnd-wm",
+							{ contentUpdatedAt },
+							`wm-${year}-${month}`,
+						),
+						"contentUpdatedAt",
+					);
+				}
+			}
 			await expectRejectedInput(
 				client.upsertProductCommerce(
 					"prod-bnd-wm",
@@ -3779,6 +3815,43 @@ export function adminOrdersProductsClientContract(tier: CommerceClientTier): voi
 			// claim about a question nobody asked.
 			expect("cursorRejected" in page).toBe(false);
 		});
+
+		test("equivalent UTC spellings give the same half-open order window", async () => {
+			const search = "adm-o-window-edge";
+			await tier.arrange.order({ orderId: search, buyerRef: "edge@example.test" });
+			const [order] = (await orders.listOrders({ search })).orders;
+			if (order === undefined) throw new Error("arranged order did not read back");
+			const second = order.createdAt.slice(0, 19);
+			for (const fraction of ["", ".0", ".000", ".000000"]) {
+				const edge = `${second}${fraction}Z`;
+				expect((await orders.listOrders({ search, from: edge })).orders).toEqual([order]);
+				expect((await orders.listOrders({ search, to: edge })).orders).toEqual([]);
+			}
+			for (const extra of ["1", "000001", "9999"]) {
+				const later = order.createdAt.replace("Z", `${extra}Z`);
+				expect((await orders.listOrders({ search, from: later })).orders).toEqual([]);
+				expect((await orders.listOrders({ search, to: later })).orders).toEqual([order]);
+			}
+		});
+
+		test.skipIf(tier.clock === undefined)(
+			"a bound with ten or more fraction digits is read to its own millisecond (needs a movable clock)",
+			async () => {
+				const search = "adm-o-long-fraction";
+				const second = await arrangeAtHalfSecond(tier, orders, search);
+				const ids = async (window: { from?: string; to?: string }) =>
+					(await orders.listOrders({ search, ...window })).orders.map((o) => o.id);
+				// Each names a time before .500, so the order is after it.
+				for (const fraction of [".0400000000", ".0884058856306", ".0999999999999"]) {
+					const bound = `${second}${fraction}Z`;
+					expect(await ids({ from: bound }), bound).toEqual([search]);
+					expect(await ids({ to: bound }), bound).toEqual([]);
+				}
+				expect(await ids({ from: `${second}.5000000000Z` })).toEqual([search]);
+				expect(await ids({ from: `${second}.5000000001Z` })).toEqual([]);
+				expect(await ids({ to: `${second}.5000000001Z` })).toEqual([search]);
+			},
+		);
 
 		test("paging walks the filtered set by cursor, repeats no row, and keeps the same total", async () => {
 			for (const n of [1, 2, 3]) {
@@ -5659,6 +5732,37 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 
 		// ── reporting: getOrdersByStatus ──────────────────────────────────
 
+		test("reports include both endpoints, even when the input is finer than milliseconds", async () => {
+			const orderId = "rep-time-edge";
+			await tier.arrange.order({ orderId, buyerRef: "edge@example.test" });
+			const order = await orders.getOrder(orderId);
+			if (order === null) throw new Error("arranged order did not read back");
+			const at = order.order.createdAt;
+			const later = at.replace("Z", "1Z");
+			const pending = async (from: string, to: string) =>
+				countOf(await reporting.getOrdersByStatus({ from, to }), "pending");
+			expect(await pending(at, at)).toBeGreaterThan(0);
+			expect(await pending(at, later)).toBe(await pending(at, at));
+			expect(await pending(later, later)).toBe(0);
+		});
+
+		test.skipIf(tier.clock === undefined)(
+			"a report end with ten or more fraction digits is read to its own millisecond (needs a movable clock)",
+			async () => {
+				const second = await arrangeAtHalfSecond(tier, orders, "rep-long-fraction");
+				const pending = async (from: string, to: string) =>
+					countOf(await reporting.getOrdersByStatus({ from, to }), "pending");
+				// Each names a time before .500, so the order is after it.
+				for (const fraction of [".0400000000", ".0884058856306", ".0999999999999"]) {
+					const bound = `${second}${fraction}Z`;
+					expect(await pending(bound, `${second}.999Z`), bound).toBe(1);
+					expect(await pending(`${second}.000Z`, bound), bound).toBe(0);
+				}
+				expect(await pending(`${second}.5000000000Z`, `${second}.5000000001Z`)).toBe(1);
+				expect(await pending(`${second}.5000000001Z`, `${second}.999Z`)).toBe(0);
+			},
+		);
+
 		test("orders-by-status counts EVERY state, with no allow-list, and omits the empty ones", async () => {
 			await tier.arrange.order({
 				orderId: "rep-obs-1",
@@ -6443,6 +6547,36 @@ export function adminRulesReportingClientContract(tier: CommerceClientTier): voi
 			await expect(
 				client.updateCoupon("win-c", { amountCents: 500, expiresAt: "2026-13-01" }),
 			).rejects.toMatchObject({ code: "INVALID_INPUT", field: "expiresAt" });
+		});
+
+		test("a coupon window bound with a two-digit year is refused on create and edit, and the stored window is kept", async () => {
+			// 0027-02-03 is what a browser's date field makes of "02/03/27". Stored as
+			// a start, it would open a coupon scheduled for 2027 at once; as an expiry,
+			// it would end a live one.
+			const mistyped = "0027-02-03T00:00:00.000Z";
+			const window = {
+				startsAt: "2027-02-03T00:00:00.000Z",
+				expiresAt: "2027-03-03T23:59:59.999Z",
+			};
+			const base = {
+				id: "two-digit",
+				code: "TWODIGIT",
+				type: "fixed_amount",
+				amountCents: 500,
+				currency: "USD",
+			};
+			for (const field of ["startsAt", "expiresAt"]) {
+				await expect(
+					client.createCoupon({ ...base, ...window, [field]: mistyped }),
+				).rejects.toMatchObject({ code: "INVALID_INPUT", field });
+			}
+			expect((await client.createCoupon({ ...base, ...window })).ok).toBe(true);
+			for (const field of ["startsAt", "expiresAt"]) {
+				await expect(
+					client.updateCoupon("two-digit", { amountCents: 500, ...window, [field]: mistyped }),
+				).rejects.toMatchObject({ code: "INVALID_INPUT", field });
+			}
+			expect((await client.listCoupons({ search: "TWODIGIT" })).coupons[0]).toMatchObject(window);
 		});
 
 		test("tax: create class+rate, CAS-edit, delete", async () => {

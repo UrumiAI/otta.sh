@@ -1874,7 +1874,7 @@ function parseSharedFields(values: Record<string, unknown>, current: CurrentValu
 	};
 }
 
-const DATE_HINT = "must be a date like 2026-08-01.";
+const DATE_HINT = "must be a date like 2026-08-01, with a four-digit year.";
 
 /**
  * A window bound, from whatever the form submitted plus the instant it carried.
@@ -1934,9 +1934,9 @@ function resolveBound(
 		// The shape is not the check. `2026-13-45` fails to parse at all, but
 		// `2026-02-30` PARSES — into 2 March — so a bare `Number.isNaN` guard
 		// would store a day that does not exist verbatim, and it would then sort
-		// after every real day in February. Only a string that survives
-		// `parse → toISOString` unchanged is a real, canonical instant.
-		return isCanonicalInstant(at) ? { ok: true, value: at } : { ok: false };
+		// after every real day in February. The domain's reader refuses that, and
+		// the `0027-02-03` a date field makes of a two-digit year.
+		return parseCouponInstant(at) === null ? { ok: false } : { ok: true, value: at };
 	}
 	const t = Date.parse(trimmed);
 	if (Number.isNaN(t)) return { ok: false };
@@ -1945,7 +1945,7 @@ function resolveBound(
 
 /** Whether `iso` survives `Date.parse` → `toISOString` unchanged — the only
  *  test that distinguishes a real instant from a merely parseable one (see
- *  {@link carriedInstant} and {@link resolveBound}). */
+ *  {@link carriedInstant}). */
 function isCanonicalInstant(iso: string): boolean {
 	const t = Date.parse(iso);
 	return !Number.isNaN(t) && new Date(t).toISOString() === iso;

@@ -45,6 +45,7 @@ import type {
 	ReservationKeyDoc,
 	StorageAccess,
 	StorageCollection,
+	SkuRenameLedgerDoc,
 } from "../src/index.js";
 import {
 	adjustClaimId,
@@ -54,15 +55,15 @@ import {
 	EmdashInventoryStore,
 	INVENTORY_COLLECTION,
 	INVENTORY_MOVEMENTS_COLLECTION,
-	isReservationReleaseLostError,
+	InventoryMovementRecoveryError,
 	isStorageContentionError,
 	newInventoryDoc,
 	normalizeInventoryDoc,
 	RESERVATION_INDEX_COLLECTION,
 	RESERVATION_KEYS_COLLECTION,
 	ReservationNotReleasableError,
-	ReservationReleaseLostError,
 	stockClaimId,
+	SkuStockTransfer,
 	uuidIdGen,
 } from "../src/index.js";
 import {
@@ -76,11 +77,15 @@ import {
 	InjectedCrashError,
 	isClaimWrite,
 	isUpdateWrite,
+	isVersionedRead,
+	nthCall,
 	onId,
 	parkCall,
+	parkRead,
 	settleOne,
 	withCollection,
 } from "./helpers/fault-injection.js";
+import { inventoryAdjustReplayCases } from "./inventory-adjust-replay-cases.js";
 import { INVENTORY_LAYOUT } from "./inventory-collections.js";
 
 /** Every store in this file shares one frozen clock, so timestamps are legible. */
@@ -123,6 +128,7 @@ export const CAS_ATTEMPT_BUDGET = 8;
 
 describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 	const bound = ctx.useStorage(INVENTORY_LAYOUT);
+	inventoryAdjustReplayCases(bound);
 
 	/** The real, undecorated collection a wrapper decorates. */
 	const raw = (name: string): StorageCollection => {
@@ -182,11 +188,25 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 		});
 	};
 
+	const adoptForSettlement = async (
+		sku: string,
+		key: string,
+		reservationId: string,
+	): Promise<void> => {
+		await stampDeadline(sku, key, "2026-07-10T00:15:00.000Z");
+		expect(
+			await makeStore().adopt({
+				reservationId,
+				orderId: "order",
+				now: NOW,
+				holdExpiresAt: "2026-07-10T00:30:00.000Z",
+			}),
+		).toEqual({ ok: true });
+	};
+
 	/**
-	 * Overwrite the aggregate's applied-movement ring with a FULL ring of unrelated
-	 * keys — the cheap, exact equivalent of performing
-	 * {@link APPLIED_MOVEMENT_RING_SIZE} further movements on this sku, which is
-	 * what it takes to evict a crashed movement's witness.
+	 * Simulate data left by an older build that evicted a pending answer
+	 * without recording it. The next eviction sees a completed stock claim.
 	 */
 	const evictRing = async (sku: string, options: { keepHolds: boolean }): Promise<void> => {
 		const current = await inventory().getVersioned(sku);
@@ -200,6 +220,14 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 				result: { ok: true, onHand: doc.onHand },
 			}),
 		);
+		await movements().put(stockClaimId("evicted-filler-0"), {
+			kind: "stock",
+			sku,
+			direction: "restock",
+			qty: 1,
+			createdAt: NOW,
+			applied: { result: { ok: true, onHand: doc.onHand }, appliedAt: NOW },
+		});
 		await inventory().compareAndSet(sku, current.revision, {
 			...doc,
 			holds: options.keepHolds ? doc.holds : {},
@@ -227,6 +255,105 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 	// -- (a) claim written, the inventory compare-and-set never ran -------------
 
 	describe("(a) the claim landed and the inventory compare-and-set never ran", () => {
+		it.each([1, 2, 5])(
+			"a slow replay sees the winner even after the last %i units were sold",
+			async (qty) => {
+				const sku = "last";
+				const key = idempotencyKey("race");
+				await seed(sku, qty);
+				const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isClaimWrite, {
+					mode: "instead",
+				});
+				await expect(
+					storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).reserve(sku, qty, key),
+				).rejects.toThrow(InjectedCrashError);
+				const wait = parkRead(
+					raw(INVENTORY_COLLECTION),
+					(call) => call.method === "get" || isVersionedRead(call),
+				);
+				const slow = storeWith(INVENTORY_COLLECTION, wait.collection).reserve(sku, qty, key);
+				await wait.arrived;
+				const peer = await makeStore().reserve(sku, qty, key);
+				if (!peer.ok) throw new Error("expected the last units");
+				await makeStore().commit(peer.reservationId);
+				wait.release();
+				expect(await slow).toEqual(peer);
+				expect(await onHand(sku)).toBe(0);
+				expect(await holdCount(sku)).toBe(0);
+			},
+		);
+
+		it("a stale out-of-stock attempt cannot contradict a successful completion after restock", async () => {
+			const sku = "back-in-stock";
+			const key = idempotencyKey("race");
+			await seed(sku, 1);
+			const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isClaimWrite, { mode: "instead" });
+			await expect(
+				storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).reserve(sku, 1, key),
+			).rejects.toThrow(InjectedCrashError);
+			const store = makeStore();
+			await store.removeStock(sku, 1, idempotencyKey("remove"));
+			const wait = parkCall(raw(RESERVATION_KEYS_COLLECTION), isUpdateWrite);
+			const slow = storeWith(RESERVATION_KEYS_COLLECTION, wait.collection).reserve(sku, 1, key);
+			await wait.arrived;
+			await store.restock(sku, 1, idempotencyKey("add"));
+			const peer = await store.reserve(sku, 1, key);
+			if (!peer.ok) throw new Error("expected a hold");
+			wait.release();
+			expect(await slow).toEqual(peer);
+			expect(await store.commitMany([peer.reservationId])).toEqual({ lost: [] });
+			expect(await holdCount(sku)).toBe(0);
+			expect(await onHand(sku)).toBe(0);
+		});
+
+		it.each(["none", "after decrement", "before rollback"])(
+			"returns late units when OUT_OF_STOCK wins (crash = %s)",
+			async (crashAt) => {
+				const sku = "late-hold";
+				const key = idempotencyKey("race");
+				await seed(sku, 1);
+				const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isClaimWrite, {
+					mode: "instead",
+				});
+				await expect(
+					storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).reserve(sku, 1, key),
+				).rejects.toThrow(InjectedCrashError);
+				const store = makeStore();
+				await store.removeStock(sku, 1, idempotencyKey("remove"));
+				const first = parkCall(raw(RESERVATION_KEYS_COLLECTION), isUpdateWrite);
+				const refusal = storeWith(RESERVATION_KEYS_COLLECTION, first.collection).reserve(
+					sku,
+					1,
+					key,
+				);
+				await first.arrived;
+				await store.restock(sku, 1, idempotencyKey("add"));
+				let inventoryWrites = raw(INVENTORY_COLLECTION);
+				if (crashAt === "after decrement") {
+					inventoryWrites = failCall(inventoryWrites, isUpdateWrite, { mode: "after" }).collection;
+				} else if (crashAt === "before rollback") {
+					inventoryWrites = failCall(inventoryWrites, nthCall(2, isUpdateWrite), {
+						mode: "instead",
+					}).collection;
+				}
+				const second = parkCall(inventoryWrites, isUpdateWrite);
+				const late = storeWith(INVENTORY_COLLECTION, second.collection).reserve(sku, 1, key);
+				await second.arrived;
+				first.release();
+				expect(await refusal).toEqual({ ok: false, reason: "OUT_OF_STOCK" });
+				second.release();
+				if (crashAt !== "none") {
+					await expect(late).rejects.toThrow(InjectedCrashError);
+					expect(await onHand(sku)).toBe(0);
+				} else {
+					expect(await late).toEqual(await refusal);
+				}
+				expect(await store.reserve(sku, 1, key)).toEqual(await refusal);
+				expect(await holdCount(sku)).toBe(0);
+				expect(await onHand(sku)).toBe(1);
+			},
+		);
+
 		it("replays to the RECORDED id with one hold and exactly one decrement", async () => {
 			await seed("SKU-A", 5);
 			const key = idempotencyKey("k-a");
@@ -381,6 +508,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			const key = idempotencyKey("k-d1");
 			const first = await makeStore().reserve("SKU-D1", 2, key);
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-D1", key, first.reservationId);
 
 			// The prune is the only inventory UPDATE in the commit path.
 			const crash = failCall(raw(INVENTORY_COLLECTION), isUpdateWrite, { mode: "instead" });
@@ -425,6 +553,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			const key = idempotencyKey("k-d2");
 			const first = await makeStore().reserve("SKU-D2", 2, key);
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-D2", key, first.reservationId);
 
 			const crash = failCall(raw(INVENTORY_COLLECTION), isUpdateWrite, { mode: "instead" });
 			await expect(
@@ -473,6 +602,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			const key = idempotencyKey("k-e1");
 			const first = await makeStore().reserve("SKU-E1", 2, key);
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-E1", key, first.reservationId);
 
 			// The terminal STATE write (the reverse-lookup update) is the last terminal
 			// record the settle makes before it prunes.
@@ -504,6 +634,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			const key = idempotencyKey("k-e2");
 			const first = await makeStore().reserve("SKU-E2", 2, key);
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-E2", key, first.reservationId);
 
 			const parked = parkCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite);
 			const settling = storeWith(RESERVATION_INDEX_COLLECTION, parked.collection).release(
@@ -539,6 +670,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			await seed("SKU-E3", 5);
 			const first = await makeStore().reserve("SKU-E3", 2, idempotencyKey("k-e3"));
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-E3", "k-e3", first.reservationId);
 
 			const parked = parkCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite);
 			const releasing = settleOne(
@@ -567,6 +699,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			await seed("SKU-E4", 5);
 			const first = await makeStore().reserve("SKU-E4", 2, idempotencyKey("k-e4"));
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-E4", "k-e4", first.reservationId);
 
 			const parked = parkCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite);
 			const committing = settleOne(
@@ -593,6 +726,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			await seed("SKU-E5", 5);
 			const first = await makeStore().reserve("SKU-E5", 2, idempotencyKey("k-e5"));
 			if (!first.ok) throw new Error("the seed reserve must succeed");
+			await adoptForSettlement("SKU-E5", "k-e5", first.reservationId);
 
 			const parked = parkCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite);
 			const committing = storeWith(RESERVATION_INDEX_COLLECTION, parked.collection).commitMany([
@@ -611,57 +745,184 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			expect(await holdCount("SKU-E5")).toBe(0);
 		});
 
-		/**
-		 * `releaseHeld` is the one settle that prunes BEFORE its terminal write (its
-		 * terminal state is unconditional, and the cart-scoped release may yet be
-		 * refused), so the first-wins rule cannot decide its prune — only its answer
-		 * (#617). The window is a plain race, no crash: `releaseHeld` has read the
-		 * live `held` hold and its index entry and is parked at the prune; a `commit`
-		 * reads the same hold, wins the terminal state and parks at its own prune;
-		 * then the release prunes (the units come back) and loses the terminal write.
-		 */
-		it("releaseHeld loses to commit on a held hold: it never answers true, and throws ReservationReleaseLostError", async () => {
-			await seed("SKU-E6", 5);
-			const first = await makeStore().reserve("SKU-E6", 2, idempotencyKey("k-e6"));
-			if (!first.ok) throw new Error("the seed reserve must succeed");
+		it.each(
+			(["commit", "release"] as const).flatMap((winner) =>
+				[false, true].flatMap((bulk) =>
+					[false, true].map((crashed) => ({ winner, bulk, crashed })),
+				),
+			),
+		)(
+			"$winner settles once against cart release (bulk=$bulk, crash=$crashed)",
+			async ({ winner, bulk, crashed }) => {
+				const sku = "SKU-E6";
+				const key = idempotencyKey("k-e6");
+				await seed(sku, 5);
+				const store = makeStore();
+				const first = await store.reserve(sku, 2, key);
+				if (!first.ok) throw new Error("the seed reserve must succeed");
+				const id = first.reservationId;
+				const commit = (adapter: EmdashInventoryStore) =>
+					bulk ? adapter.commitMany([id, id]) : adapter.commit(id);
 
-			const releaseGate = parkCall(raw(INVENTORY_COLLECTION), isUpdateWrite);
-			const releasing = settleOne(
-				storeWith(INVENTORY_COLLECTION, releaseGate.collection).releaseHeld(first.reservationId),
-			);
-			await releaseGate.arrived;
+				const gate = parkCall(raw(INVENTORY_COLLECTION), isUpdateWrite);
+				const loser = storeWith(INVENTORY_COLLECTION, gate.collection);
+				const losing = settleOne<unknown>(
+					winner === "commit" ? loser.releaseHeld(id) : commit(loser),
+				);
+				await gate.arrived;
+				const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite, {
+					mode: "instead",
+				});
+				const winning = crashed ? storeWith(RESERVATION_INDEX_COLLECTION, crash.collection) : store;
+				const terminal = winner === "commit" ? "committed" : "released";
+				try {
+					const result = winner === "commit" ? commit(winning) : winning.releaseHeld(id);
+					if (crashed) {
+						await expect(result).rejects.toThrow(InjectedCrashError);
+					} else {
+						await expect(result).resolves.toEqual(
+							winner === "release" ? true : bulk ? { lost: [] } : undefined,
+						);
+					}
+					expect((await reverseIndex().get(id))?.terminalState).toBe(
+						crashed ? undefined : terminal,
+					);
+					expect(await onHand(sku)).toBe(winner === "commit" ? 3 : 5);
+				} finally {
+					gate.release();
+				}
+				if (winner === "commit") {
+					expect(await losing).toBe(false);
+					await expect(commit(store)).resolves.toEqual(bulk ? { lost: [] } : undefined);
+				} else {
+					expect(await losing).toEqual(
+						bulk ? { lost: [id] } : expect.any(ReservationCommitLostError),
+					);
+					await expect(store.releaseHeld(id)).resolves.toBe(true);
+				}
+				expect(await store.reserve(sku, 2, key)).toEqual(first);
+				expect(await holdCount(sku)).toBe(0);
+				expect(await onHand(sku)).toBe(winner === "commit" ? 3 : 5);
+			},
+		);
 
-			const commitGate = parkCall(raw(INVENTORY_COLLECTION), isUpdateWrite);
-			const committing = storeWith(INVENTORY_COLLECTION, commitGate.collection).commit(
-				first.reservationId,
-			);
-			await commitGate.arrived;
-			expect((await reverseIndex().get(first.reservationId))?.terminalState).toBe("committed");
-			expect(await holdCount("SKU-E6")).toBe(1);
+		it("archives an abandoned SKU decision before adding another", async () => {
+			const sku = "marker-drain";
+			await seed(sku, 5);
+			const store = makeStore();
+			const first = await store.reserve(sku, 2, idempotencyKey("first"));
+			const second = await store.reserve(sku, 1, idempotencyKey("second"));
+			if (!first.ok || !second.ok) throw new Error("the seed reserves must succeed");
 
-			releaseGate.release();
-			const answer = await releasing;
-			expect(answer).not.toBe(true);
-			expect(answer).toBeInstanceOf(ReservationReleaseLostError);
-			expect(isReservationReleaseLostError(answer)).toBe(true);
-			expect(answer).toMatchObject({
-				reservationId: first.reservationId,
-				sku: "SKU-E6",
-				qty: 2,
-				state: "committed",
+			const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite, { mode: "instead" });
+			await expect(
+				storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).releaseHeld(first.reservationId),
+			).rejects.toThrow(InjectedCrashError);
+			expect((await inventory().get(sku))?.pendingSettlements).toEqual({
+				[first.reservationId]: "released",
 			});
+			expect(await store.stampHoldDeadline(first.reservationId, "2026-07-10T00:15:00.000Z")).toBe(
+				false,
+			);
+			await expect(
+				store.adjust(first.reservationId, 1, idempotencyKey("adjust")),
+			).rejects.toBeInstanceOf(ReservationNotHeldError);
 
-			commitGate.release();
-			await expect(committing).resolves.toBeUndefined();
-			// The documented residual the error reports: the reservation is committed,
-			// and its units are back on sale — returned by the release that lost.
-			expect((await reverseIndex().get(first.reservationId))?.terminalState).toBe("committed");
-			expect(await holdCount("SKU-E6")).toBe(0);
-			expect(await onHand("SKU-E6")).toBe(5);
-			// Every later caller is told the truth, and nothing moves again.
-			expect(await makeStore().releaseHeld(first.reservationId)).toBe(false);
-			await expect(makeStore().commit(first.reservationId)).resolves.toBeUndefined();
-			expect(await onHand("SKU-E6")).toBe(5);
+			await store.commit(second.reservationId);
+			expect((await inventory().get(sku))?.pendingSettlements).toBeUndefined();
+			expect((await reverseIndex().get(first.reservationId))?.terminalState).toBe("released");
+			expect(await store.releaseHeld(first.reservationId)).toBe(true);
+			expect(await onHand(sku)).toBe(4);
+		});
+
+		// The allocation id is what lets a claim withdraw its own row, so the row a rename
+		// allocated is the case where only the decision itself stands in the way.
+		it.each([
+			{ row: "with no allocation", allocationId: undefined },
+			{ row: "the claim allocated", allocationId: "allocation" },
+		])("cannot withdraw a zero-stock SKU $row with an unarchived decision", async (row) => {
+			const { allocationId } = row;
+			const sku = "settled-claim";
+			await seed(sku, 1);
+			if (allocationId !== undefined) {
+				const seeded = await inventory().get(sku);
+				if (seeded === null) throw new Error("the seed must exist");
+				await inventory().put(sku, { ...seeded, renameAllocationId: allocationId });
+			}
+			const store = makeStore();
+			const held = await store.reserve(sku, 1, idempotencyKey("reserve"));
+			if (!held.ok) throw new Error("the seed reserve must succeed");
+			const crash = failCall(raw(RESERVATION_INDEX_COLLECTION), isUpdateWrite, { mode: "instead" });
+			await expect(
+				storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).commit(held.reservationId),
+			).rejects.toThrow(InjectedCrashError);
+			const transfer = new SkuStockTransfer({
+				inventory: inventory(),
+				ledger: collectionOf<SkuRenameLedgerDoc>(bound.storage, INVENTORY_MOVEMENTS_COLLECTION),
+				clock: new FixedClock(new Date(NOW)),
+			});
+			await transfer.withdrawPristineClaim(sku, allocationId);
+			expect((await inventory().get(sku))?.pendingSettlements).toEqual({
+				[held.reservationId]: "committed",
+			});
+			await expect(store.commit(held.reservationId)).resolves.toBeUndefined();
+			expect((await reverseIndex().get(held.reservationId))?.terminalState).toBe("committed");
+			expect(await onHand(sku)).toBe(0);
+		});
+
+		it("retries a mixed held and adopted commit batch on one SKU", async () => {
+			const sku = "mixed-batch";
+			await seed(sku, 5);
+			const store = makeStore();
+			const first = await store.reserve(sku, 2, idempotencyKey("held"));
+			const second = await store.reserve(sku, 1, idempotencyKey("adopted"));
+			if (!first.ok || !second.ok) throw new Error("the seed reserves must succeed");
+			await adoptForSettlement(sku, "adopted", second.reservationId);
+
+			const ids = [first.reservationId, second.reservationId];
+			const crash = failCall(
+				raw(RESERVATION_INDEX_COLLECTION),
+				onId(first.reservationId, isUpdateWrite),
+				{
+					mode: "instead",
+				},
+			);
+			await expect(
+				storeWith(RESERVATION_INDEX_COLLECTION, crash.collection).commitMany(ids),
+			).rejects.toThrow(InjectedCrashError);
+			expect((await inventory().get(sku))?.pendingSettlements).toEqual({
+				[first.reservationId]: "committed",
+			});
+			expect(await store.commitMany(ids)).toEqual({ lost: [] });
+			expect(await holdCount(sku)).toBe(0);
+			expect(await onHand(sku)).toBe(2);
+		});
+
+		it("recovers index-first and prune-first states left by older releases", async () => {
+			const sku = "legacy-settlements";
+			await seed(sku, 5);
+			const store = makeStore();
+			const first = await store.reserve(sku, 2, idempotencyKey("legacy-index-first"));
+			const second = await store.reserve(sku, 1, idempotencyKey("legacy-prune-first"));
+			if (!first.ok || !second.ok) throw new Error("the seed reserves must succeed");
+
+			await reverseIndex().put(first.reservationId, {
+				sku,
+				idempotencyKey: "legacy-index-first",
+				terminalState: "committed",
+			});
+			const doc = await inventory().get(sku);
+			if (doc === null) throw new Error("missing inventory");
+			delete doc.holds["legacy-prune-first"];
+			await inventory().put(sku, { ...doc, onHand: doc.onHand + 1 });
+
+			expect(await store.releaseHeld(first.reservationId)).toBe(false);
+			expect(await store.releaseHeld(second.reservationId)).toBe(true);
+			expect(await store.commitMany([first.reservationId, second.reservationId])).toEqual({
+				lost: [second.reservationId],
+			});
+			expect(await holdCount(sku)).toBe(0);
+			expect(await onHand(sku)).toBe(3);
 		});
 
 		/**
@@ -717,6 +978,23 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 	// -- (f) the movement landed, the claim was never marked applied ------------
 
 	describe("(f) the movement landed on the aggregate and its claim was never marked applied", () => {
+		it("a concurrent restock reaching the safe integer limit replays its winner", async () => {
+			const sku = "last-safe-unit";
+			const key = idempotencyKey("last-safe-unit");
+			const max = Number.MAX_SAFE_INTEGER;
+			await seed(sku, max - 1);
+			const wait = parkRead(raw(INVENTORY_COLLECTION), (call) => call.method === "get");
+			const retry = storeWith(INVENTORY_COLLECTION, wait.collection).restock(sku, 1, key);
+			await wait.arrived;
+			try {
+				expect(await makeStore().restock(sku, 1, key)).toEqual({ ok: true, onHand: max });
+			} finally {
+				wait.release();
+			}
+			expect(await retry).toEqual({ ok: true, onHand: max, replayed: true });
+			expect(await onHand(sku)).toBe(max);
+		});
+
 		it("restock: the replay marks the claim applied and moves nothing twice", async () => {
 			await seed("SKU-F1", 10);
 			const key = idempotencyKey("k-f1");
@@ -817,19 +1095,60 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			expect((await movements().get(adjustClaimId(key)))?.applied?.result).toEqual(replay);
 		});
 
-		it("restock past ring eviction RE-APPLIES — the documented, ACCEPTED residual the sweeper contract bounds (do not 'fix' this test)", async () => {
-			// This is not a bug being tolerated quietly; it is the residual the
-			// applied-movement ring's bound leaves, stated in `inventory-documents.ts`
-			// and in `docs/store-emdash/design-notes.md`, together with the contract that closes it:
-			//
-			//   a movement claim whose `applied` is ABSENT and whose key still appears
-			//   in the aggregate's ring (or on a hold) is given its `applied` record by
-			//   the sweeper BEFORE that key can be evicted from the ring.
-			//
-			// Reaching this state therefore takes a crash plus at least
-			// APPLIED_MOVEMENT_RING_SIZE further movements on ONE sku before the next
-			// sweep. Asserting it is how the residual stays a known, bounded, sweeper-
-			// owned fact instead of quietly widening.
+		it.each(["restock", "removeStock", "adjust"] as const)(
+			"flushes a crashed %s before eviction, even with an old caller still in flight",
+			async (kind) => {
+				const sku = "eviction";
+				const store = makeStore();
+				await seed(sku, 10);
+				const held = await store.reserve(sku, 1, idempotencyKey("hold"));
+				if (!held.ok) throw new Error("expected a hold");
+				const key = idempotencyKey("evicted");
+				const move = (s: EmdashInventoryStore) =>
+					kind === "adjust" ? s.adjust(held.reservationId, 12, key) : s[kind](sku, 2, key);
+				const fault = failCall(raw(INVENTORY_MOVEMENTS_COLLECTION), isUpdateWrite, {
+					mode: "instead",
+				});
+				await expect(
+					move(storeWith(INVENTORY_MOVEMENTS_COLLECTION, fault.collection)),
+				).rejects.toThrow(InjectedCrashError);
+				const after = kind === "restock" ? 11 : kind === "removeStock" ? 7 : 9;
+				expect(await onHand(sku)).toBe(after);
+
+				// Stop after reading the pending claim, before reading the aggregate.
+				const wait = parkRead(raw(INVENTORY_COLLECTION), isVersionedRead);
+				const retry = move(storeWith(INVENTORY_COLLECTION, wait.collection));
+				await wait.arrived;
+				try {
+					// Fill the remaining slots without changing the first entry. The
+					// last push goes through the real CAS and must preserve its answer.
+					const doc = await inventory().get(sku);
+					if (doc === null) throw new Error("missing inventory");
+					const filler = Array.from(
+						{ length: APPLIED_MOVEMENT_RING_SIZE - 1 },
+						(_, i) =>
+							({ key: String(i), kind: "stock", result: { ok: true, onHand: after } }) as const,
+					);
+					await inventory().put(sku, {
+						...doc,
+						appliedMovements: [...(doc.appliedMovements ?? []), ...filler],
+					});
+					await store.restock(sku, 5, idempotencyKey("next"));
+					expect((await ringOf(sku)).some((e) => e.key === key)).toBe(false);
+				} finally {
+					wait.release();
+				}
+				const expected =
+					kind === "adjust"
+						? { ok: false, reason: "OUT_OF_STOCK" }
+						: { ok: true, onHand: after, replayed: true };
+				expect(await retry).toEqual(expected);
+				expect(await move(store)).toEqual(expected);
+				expect(await onHand(sku)).toBe(after + 5);
+			},
+		);
+
+		it("an ambiguous legacy movement fails without changing stock", async () => {
 			await seed("SKU-F4", 10);
 			const key = idempotencyKey("k-f4");
 			const crash = failCall(raw(INVENTORY_MOVEMENTS_COLLECTION), isUpdateWrite, {
@@ -840,26 +1159,146 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			).rejects.toThrow(InjectedCrashError);
 			expect(await onHand("SKU-F4")).toBe(17);
 
-			// The witness is evicted — the cheap equivalent of 256 later movements.
+			const claimId = stockClaimId(key);
+			const claim = await movements().get(claimId);
+			if (claim?.kind !== "stock") throw new Error("missing stock claim");
+			delete claim.evictionSafe;
+			await movements().put(claimId, claim);
 			await evictRing("SKU-F4", { keepHolds: true });
 			expect((await ringOf("SKU-F4")).some((entry) => entry.key === key)).toBe(false);
-			expect((await movements().get(stockClaimId(key)))?.applied).toBeUndefined();
-
-			// With no witness left, the replay applies the movement a SECOND time.
-			const reapplied = await makeStore().restock("SKU-F4", 7, key);
-			expect(reapplied).toEqual({ ok: true, onHand: 24 });
-			expect(await onHand("SKU-F4")).toBe(24);
-			// It is at least self-limiting: the claim is now applied, so a THIRD
-			// replay returns the recorded answer and moves nothing.
-			// The re-application above was a real movement (no flag); this is a replay.
-			expect(await makeStore().restock("SKU-F4", 7, key)).toEqual({
-				...reapplied,
-				replayed: true,
-			});
-			expect(await onHand("SKU-F4")).toBe(24);
+			await expect(makeStore().restock("SKU-F4", 7, key)).rejects.toBeInstanceOf(
+				InventoryMovementRecoveryError,
+			);
+			expect((await movements().get(claimId))?.applied).toBeUndefined();
+			expect(await onHand("SKU-F4")).toBe(17);
 		});
 
-		it("adjust past ring eviction and prune throws ReservationNotHeldError rather than inventing an answer — the same ACCEPTED residual", async () => {
+		it("a legacy cross-ledger collision can erase a witness from a short ring", async () => {
+			const sku = "legacy-shared-key";
+			const key = idempotencyKey("shared");
+			const store = makeStore();
+			await seed(sku, 10);
+			const held = await store.reserve(sku, 2, idempotencyKey("hold"));
+			if (!held.ok) throw new Error("the seed reserve must succeed");
+
+			const crash = failCall(raw(INVENTORY_MOVEMENTS_COLLECTION), isUpdateWrite, {
+				mode: "instead",
+			});
+			await expect(
+				storeWith(INVENTORY_MOVEMENTS_COLLECTION, crash.collection).restock(sku, 3, key),
+			).rejects.toThrow(InjectedCrashError);
+			await store.adjust(held.reservationId, 3, key);
+			expect((await ringOf(sku)).map((entry) => entry.kind)).toEqual(["stock", "adjust"]);
+			await expect(store.adjust(held.reservationId, 3, key)).resolves.toEqual(held);
+			const claimId = stockClaimId(key);
+			const claim = await movements().get(claimId);
+			const doc = await inventory().get(sku);
+			if (claim?.kind !== "stock" || doc === null) throw new Error("missing crash evidence");
+			delete claim.evictionSafe;
+			await movements().put(claimId, claim);
+			// The old append deduplicated by raw key across both kinds. The second
+			// write replaced the stock witness while leaving the ring one entry long.
+			await inventory().put(sku, {
+				...doc,
+				appliedMovements: doc.appliedMovements?.filter((entry) => entry.kind === "adjust"),
+			});
+			expect(await ringOf(sku)).toEqual([{ key, kind: "adjust", result: held }]);
+			expect(await onHand(sku)).toBe(10);
+
+			await expect(store.restock(sku, 3, key)).rejects.toBeInstanceOf(
+				InventoryMovementRecoveryError,
+			);
+			expect(await onHand(sku)).toBe(10);
+			expect((await movements().get(claimId))?.applied).toBeUndefined();
+		});
+
+		it("a restock can erase a legacy adjustment refusal from a short ring", async () => {
+			const sku = "legacy-adjust-shared-key";
+			const key = idempotencyKey("shared");
+			const reserveKey = idempotencyKey("hold");
+			const store = makeStore();
+			await seed(sku, 10);
+			const held = await store.reserve(sku, 2, reserveKey);
+			if (!held.ok) throw new Error("the seed reserve must succeed");
+
+			const crash = failCall(raw(INVENTORY_MOVEMENTS_COLLECTION), isUpdateWrite, {
+				mode: "instead",
+			});
+			await expect(
+				storeWith(INVENTORY_MOVEMENTS_COLLECTION, crash.collection).adjust(
+					held.reservationId,
+					12,
+					key,
+				),
+			).rejects.toThrow(InjectedCrashError);
+			await expect(store.restock(sku, 3, key)).resolves.toEqual({ ok: true, onHand: 11 });
+			expect(await ringOf(sku)).toEqual([
+				{ key, kind: "adjust", result: { ok: false, reason: "OUT_OF_STOCK" } },
+				{ key, kind: "stock", result: { ok: true, onHand: 11 } },
+			]);
+			const claimId = adjustClaimId(key);
+			const claim = await movements().get(claimId);
+			const doc = await inventory().get(sku);
+			if (claim?.kind !== "adjust" || doc === null) throw new Error("missing crash evidence");
+			delete claim.evictionSafe;
+			await movements().put(claimId, claim);
+			await inventory().put(sku, {
+				...doc,
+				appliedMovements: doc.appliedMovements?.filter((entry) => entry.kind === "stock"),
+			});
+
+			await expect(store.adjust(held.reservationId, 12, key)).rejects.toBeInstanceOf(
+				InventoryMovementRecoveryError,
+			);
+			await expect(store.restock(sku, 3, key)).resolves.toEqual({
+				ok: true,
+				onHand: 11,
+				replayed: true,
+			});
+			expect((await movements().get(claimId))?.applied).toBeUndefined();
+			expect((await holdsOf(sku))[reserveKey]?.qty).toBe(2);
+			expect(await onHand(sku)).toBe(11);
+		});
+
+		it("an evicted legacy adjust can recover from the hold's last movement key after settlement", async () => {
+			const sku = "SKU-F4-ADJUST";
+			await seed(sku, 10);
+			const store = makeStore();
+			const reserveKey = idempotencyKey("hold");
+			const held = await store.reserve(sku, 2, reserveKey);
+			if (!held.ok) throw new Error("the seed reserve must succeed");
+
+			const key = idempotencyKey("legacy-adjust");
+			const claimId = adjustClaimId(key);
+			const crash = failCall(raw(INVENTORY_MOVEMENTS_COLLECTION), isUpdateWrite, {
+				mode: "instead",
+			});
+			await expect(
+				storeWith(INVENTORY_MOVEMENTS_COLLECTION, crash.collection).adjust(
+					held.reservationId,
+					5,
+					key,
+				),
+			).rejects.toThrow(InjectedCrashError);
+			const claim = await movements().get(claimId);
+			if (claim?.kind !== "adjust") throw new Error("missing adjust claim");
+			delete claim.evictionSafe;
+			await movements().put(claimId, claim);
+			await evictRing(sku, { keepHolds: true });
+			await reverseIndex().put(held.reservationId, {
+				sku,
+				idempotencyKey: reserveKey,
+				terminalState: "committed",
+			});
+			expect((await ringOf(sku)).some((entry) => entry.key === key)).toBe(false);
+			expect((await holdsOf(sku))[reserveKey]?.lastMovementKey).toBe(key);
+
+			expect(await store.adjust(held.reservationId, 5, key)).toEqual(held);
+			expect((await movements().get(claimId))?.applied?.result).toEqual(held);
+			expect(await onHand(sku)).toBe(5);
+		});
+
+		it("legacy data missing both the adjustment witness and the hold still throws ReservationNotHeldError", async () => {
 			await seed("SKU-F5", 20);
 			const reserveKey = idempotencyKey("k-f5-hold");
 			const held = await makeStore().reserve("SKU-F5", 2, reserveKey);
@@ -1000,17 +1439,15 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 				storeWith(INVENTORY_COLLECTION, crash.collection).commitMany(ids),
 			).rejects.toThrow(InjectedCrashError);
 
-			// SKU 1 fully committed; SKU 2 terminal-but-unpruned; SKU 3 untouched.
+			// SKU 1 fully committed; SKU 2 still held; SKU 3 untouched.
 			expect(await holdCount(SKUS[0])).toBe(0);
 			expect(await onHand(SKUS[0])).toBe(8);
 			expect(await holdCount(SKUS[1])).toBe(1);
-			expect((await reverseIndex().get(id2))?.terminalState).toBe("committed");
+			expect((await reverseIndex().get(id2))?.terminalState).toBeUndefined();
 			expect(await holdCount(SKUS[2])).toBe(1);
 			expect((await reverseIndex().get(id3))?.terminalState).toBeUndefined();
 
-			// THE REVERSED-ORDER ASSERTION, for the SKU caught mid-settle: its terminal
-			// record exists while its hold is still live, so a same-key reserve replay
-			// is answered terminally instead of decrementing again.
+			// The interrupted decision left the reserve answer and held stock intact.
 			const store = makeStore();
 			expect(await store.reserve(SKUS[1], 2, idempotencyKey(KEYS[1]))).toEqual({
 				ok: true,
@@ -1024,11 +1461,6 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			expect(await store.commitMany(ids)).toEqual({ lost: [] });
 			expect(await holdCount(SKUS[2])).toBe(0);
 			expect(await onHand(SKUS[2])).toBe(8);
-			// `commitMany` skips an id that is ALREADY terminal, so SKU 2's orphaned
-			// prune is not what completes it — the singular `commit` any replayer (and
-			// the order-intent sweeper) runs is, and it completes it exactly once.
-			expect(await holdCount(SKUS[1])).toBe(1);
-			await expect(store.commit(id2)).resolves.toBeUndefined();
 			expect(await holdCount(SKUS[1])).toBe(0);
 			await expect(store.commit(id2)).resolves.toBeUndefined();
 

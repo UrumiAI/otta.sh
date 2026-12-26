@@ -40,10 +40,6 @@ export interface InventoryStore {
 	// is released (by this call, or already), `false` — moving nothing — when it
 	// is not the cart's to free (`adopted`, `committed`, or never held). An id
 	// that does not exist throws `ReservationNotFoundError`, as `release` does.
-	// An adapter that returns the units before it records the terminal state may
-	// also THROW when it loses that first-wins race to a `commit` (#617: store-
-	// emdash's `ReservationReleaseLostError`); the units have moved, so neither
-	// answer is true. A retry then reads `committed` and answers `false`.
 	releaseHeld(reservationId: string): Promise<boolean>;
 	// Additive (Phase 4 §5): the single guarded `held → adopted` flip that hands a
 	// cart's live reservation to an order. Sets `order_id` and re-points
@@ -217,13 +213,9 @@ export interface InventoryStore {
 	// movement on the raw `on_hand` count with its OWN per-mutation idempotency
 	// ledger (`qty > 0`).
 	//
-	// RACE-SAFETY: a restock is a single unconditional `on_hand = on_hand + qty`
-	// — commutative with every concurrent `reserve`/`removeStock` (each a guarded
-	// `on_hand >= n` decrement). Adding units can NEVER cause an oversell: it only
-	// ever raises the available count, so no concurrent reservation is invalidated
-	// and the final `on_hand` is order-independent. No guard is needed (unlike a
-	// decrement); the movement is the single statement, exactly like `reserve`'s
-	// decrement but with the sign flipped and no `WHERE on_hand >= …` predicate.
+	// Restocks commute within the representable range. Throw RangeError if
+	// the sum of available units, live holds and the addition would exceed
+	// MAX_SAFE_INTEGER. A release must always be able to return all its units.
 	//
 	// Exactly-once, ledger-first: every call claims `key` in the shared
 	// `inventory_stock_movements` ledger BEFORE the movement (mirroring `adjust`'s

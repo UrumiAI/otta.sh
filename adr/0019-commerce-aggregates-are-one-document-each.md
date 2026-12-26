@@ -181,7 +181,17 @@ fresh, and **decrements a second time** — a once-only violation on the money p
 from the forbidden side: the terminal write is parked, and while parked the hold must still be live and
 the units still off the shelf. A store that pruned first would pass every replay case and fail that one.
 
-#### Movements: bounded ledgers, a witness ring, and one accepted residual
+#### Movements and the bounded witness ring
+
+**Amendment, 2026-12-21.** The eviction rule below is now enforced by the writer.
+Before replacing the oldest entry, it finishes the corresponding movement claim.
+On a full ring it also re-reads the incoming claim after pinning the aggregate
+revision, so a retry delayed across an eviction sees the saved answer. No schema
+change or background job is needed. Entries are identified by ledger and key.
+A pending legacy claim without an answer or witness in a saturated ring can
+represent either an unapplied intent or an evicted answer. For this ambiguous
+case the adapter requires reconciliation before applying a movement.
+See [the protocol](../docs/store-emdash/design-notes.md).
 
 `adjust`, `restock` and `removeStock` keep their once-only record in `inventory_movements` — one
 document per key, carrying the full intent and then `applied` with the recorded result. **There is no
@@ -189,7 +199,7 @@ document per key, carrying the full intent and then `applied` with the recorded 
 `appliedMovements`, a ring of the last **256** applied keys with their answers, plus `lastMovementKey`
 on a hold — written **only by `adjust`**, and pruned with the hold.
 
-**The accepted bounded residual, and the sweeper contract that closes it.** A replay delayed past 256
+**Historical design, superseded by the amendment above.** A replay delayed past 256
 later movements on the same sku loses its witness: a stock movement would apply a second time, and an
 `adjust` whose hold has also been pruned throws `ReservationNotHeldError` rather than invent an answer.
 Closing it needs a second atomic document. It is therefore an accepted **bounded** residual with a
@@ -203,16 +213,21 @@ contract the sweeper must satisfy:
 > The residual therefore requires at least ring-size movements on one SKU between a crash and the next
 > sweep.
 
-**Cross-SKU work is not atomic.** `adoptMany` and `commitMany` are N per-SKU writes (one
-compare-and-set per SKU, not per id), each idempotent by reservation id, so a partial set is safe to
-re-run; duplicate ids are collapsed first. `commitMany` **skips only an already-`committed` id**; a
-`released` or `failed` one is reported `lost`, and a hold whose claim was abandoned before the hold
-existed is also `lost`. So a SKU caught between its terminal record and its prune is completed by the
-singular `commit` a replayer or the order-intent sweeper runs, **not** by re-running the batch. A
-batch-only replayer therefore leaves a hold whose reservation is already committed: its units are
-spent, so **every future expiry or reaping path must consult the reservation's terminal state before
-returning units**, because returning a committed hold's units to the shelf is an oversell and the hold
-looks live to anything reading only the aggregate.
+**Cart-held settlement (#617).** The decisive SKU revision removes the live
+hold, records the winner in `pendingSettlements`, and returns released units.
+Bare commit, batched commit, and cart release therefore share one CAS decision.
+Adoption on that revision excludes cart release and gives the adopted paths
+their existing index arbitration. Before deleting a marker, the adapter archives
+it in `reservation_index`. A retry completes interrupted archival and cleanup.
+A later cart-held settlement on the SKU archives earlier markers before adding
+its own batch. A known terminal state in an older index still governs any
+corresponding inventory residue.
+
+**Cross-SKU work is not atomic.** Decisions remain grouped per SKU and duplicate
+ids are collapsed. Re-running a partially applied batch completes outstanding
+settlement and cleanup. Released, failed and never-held reservations are reported
+lost by `commitMany`. Checkout and cart expiry continue to honor the reservation
+index for index-first adopted settlements and pre-upgrade residue.
 
 #### The contention budget, as numbers
 
@@ -428,7 +443,9 @@ write, on **every attempt** of the retry loop, and an overtaken writer is refuse
 (surfaced as `SKU_TAKEN`) rather than committing. Withdrawal is gated on a `createsTarget` flag recorded
 on the claim, which says whether this claim **created** the target's inventory document or **adopted** a
 pre-existing one: only a created one may be withdrawn, because withdrawing an adopted document would
-delete units that were never this owner's. The accepted residuals are named in the Amendment.
+delete units that were never this owner's. **Amended 2026-12-22:** the claim and the document it creates
+also share an allocation id, so a claim can only use or withdraw its own document, and a claim being
+given back is first marked `withdrawing`, so that nobody can use it until its document is gone. The accepted residuals are named in the Amendment.
 
 **R5 — `adjust` loses its qty CAS and is serialised by the document revision instead.** The SQL
 serialised an adjust against a concurrent checkout on one hold with a CAS on the hold's own previous qty
@@ -713,8 +730,7 @@ does not poll and echo; it **completes the claim** and derives the same answer f
 so a stalled winner cannot leave a caller spinning against a deadline.
 *Proven by:* the crash-seam cases that park each write in turn — claim-written-nothing-else,
 compare-and-set-ran-terminal-never-written, terminal-written-prune-never-ran — plus the
-**prune-before-terminal** case, the only test of the ordering rule and the one a prune-first store would
-fail.
+cart-held settlement cases that interrupt marker archival and race both commit entry points.
 
 #### 7.3 The adopt scope — `WHERE state = 'held' AND expires_at > :now`
 
@@ -1226,13 +1242,12 @@ scheduling, their batch sizes and their anomaly reporting. This record's obligat
 ones the adapters as built now *depend* on, because a missing sweeper is a correctness bug (Consequences)
 and that list has grown:
 
-1. **Inventory movement claims** — mark a claim `applied` while its key is still witnessed by the
-   aggregate's ring or a hold's `lastMovementKey`, before eviction can occur (§2's sweeper contract).
+1. **Inventory movement claims** — *no longer owed (§2, amendment of 2026-12-21)*: the writer that
+   evicts a ring entry records that entry's answer on its claim first.
 2. **Orphan reservation index entries, and claimed-but-never-completed reservation key documents.**
 3. **Partial cross-SKU hold batches** — driven from the order's own recorded intent via the
-   `holdsPendingAt` index and the singular per-id calls, **never** by re-running the batch: a batch skips
-   an id already terminal in the index, so a SKU caught between its terminal record and its prune is not
-   healed by a replay (§2).
+   `holdsPendingAt` index and the corresponding completion calls. A commit replay
+   finishes any prune left outstanding after the terminal index write (§2).
 4. **Partial cart hold expiries** — a line flipped to `expiring` whose release or removal did not follow.
 5. **Partial sku transfers** — an owed carry whose source is stamped. Note this one has an in-path
    healer too: **any later write on the product completes it first**, so the sweeper is the backstop
