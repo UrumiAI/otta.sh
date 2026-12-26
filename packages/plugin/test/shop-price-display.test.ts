@@ -17,7 +17,7 @@ import {
 	type TaxCalculator,
 	type TaxSettings,
 } from "@urumi.ai/otta-domain";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CatalogProductCommerce } from "../src/catalog/commerce-view.js";
 import { joinProduct, type CmsProductContent } from "../src/catalog/join-product.js";
 import { withShopDisplayPrice } from "../src/catalog/shop-display.js";
@@ -181,13 +181,15 @@ describe("the shop listing (storefront/list)", () => {
 		});
 	});
 
-	test("including tax: each product at its own class's rate; a non-taxable product as stored", async () => {
+	test("including tax: prices follow the configured rates without reading payment settings", async () => {
 		await saveTax(ON);
+		const kvGet = vi.spyOn(h.ctx.kv, "get");
 		expect(await listPrices(["p-std", "p-red", "p-none"])).toEqual({
 			"p-std": { amount: 1199, currency: "GBP", formatted: "£11.99", taxNote: "incl" },
 			"p-red": { amount: 1050, currency: "GBP", formatted: "£10.50", taxNote: "incl" },
 			"p-none": { amount: 999, currency: "GBP", formatted: "£9.99", taxNote: "incl" },
 		});
+		expect(kvGet).not.toHaveBeenCalled();
 	});
 
 	test("prices entered with tax, shown excluding: the tax inside is taken out (half down)", async () => {

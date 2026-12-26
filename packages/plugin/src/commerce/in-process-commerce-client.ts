@@ -115,6 +115,7 @@ import {
 	type PaymentMethod,
 	type PaymentIntentHandle,
 	type ProductCommerce as DomainProductCommerce,
+	type ProductCommerceStore,
 	type ProductCommerceView,
 	type ProductId,
 	type ProductVariant,
@@ -217,6 +218,7 @@ import {
 	requireWatermark,
 } from "./commerce-input.js";
 import {
+	createCatalogCommerceStores,
 	createInProcessCommerceStores,
 	type InProcessCommerceStores,
 	type InProcessCommerceStoresOptions,
@@ -316,6 +318,37 @@ function warnOnce(key: string, message: string): void {
 	if (loggedOnce.has(key)) return;
 	loggedOnce.add(key);
 	console.warn(message);
+}
+
+/** Build only the stores a listing can read. */
+export function createInProcessCatalogClient(
+	ctx: PluginContext,
+	hasOutsideTaxCalculator: boolean,
+): Pick<CommerceClient, "getCommerceBatch" | "getShopPriceDisplay"> {
+	const { productCommerce, settingsStore, taxRules, shippingRules } =
+		createCatalogCommerceStores(ctx);
+	return {
+		getCommerceBatch: (productIds) => readCommerceBatch(productCommerce, productIds),
+		getShopPriceDisplay: () =>
+			loadShopPriceDisplay({
+				settings: settingsStore,
+				taxRules,
+				shippingRules,
+				hasOutsideTaxCalculator,
+			}),
+	};
+}
+
+async function readCommerceBatch(
+	store: ProductCommerceStore,
+	productIds: string[],
+): Promise<ProductCommerceBatchItem[]> {
+	requireBatchIds(productIds);
+	const views = await listProductCommerceByIds(
+		store,
+		productIds.map((id) => toProductId(id)),
+	);
+	return views.map(serializeView);
 }
 
 export class InProcessCommerceClient implements CommerceClient {
@@ -508,13 +541,8 @@ export class InProcessCommerceClient implements CommerceClient {
 
 	/** A pure read. An id with no commerce row — or an incomplete one — is OMITTED
 	 *  rather than reported, exactly as the port's own contract says. */
-	async getCommerceBatch(productIds: string[]): Promise<ProductCommerceBatchItem[]> {
-		requireBatchIds(productIds);
-		const views = await listProductCommerceByIds(
-			this.#stores.productCommerce,
-			productIds.map((id) => toProductId(id)),
-		);
-		return views.map(serializeView);
+	getCommerceBatch(productIds: string[]): Promise<ProductCommerceBatchItem[]> {
+		return readCommerceBatch(this.#stores.productCommerce, productIds);
 	}
 
 	/**

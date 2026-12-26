@@ -120,26 +120,17 @@ import {
 	type ReportingOrderEvent,
 	type ReportingProductLine,
 } from "./reporting-documents.js";
-import type {
-	NumericDelta,
-	StorageAccess,
-	StorageCollection,
-	Versioned,
-	WhereClause,
+import {
+	readIndexedIds,
+	type NumericDelta,
+	type StorageAccess,
+	type StorageCollection,
+	type Versioned,
+	type WhereClause,
 } from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so that is the page every scan here reads. */
 const PAGE_SIZE = 100;
-
-/**
- * Values per `in` query. Each value is a bound parameter, D1 allows 100 per
- * statement, and the host spends some on the plugin, the collection and the
- * cursor — so a batch stays well under the limit rather than at it. The host's
- * own precedent is the same number: emdash's `SQL_BATCH_SIZE = 50`
- * (`src/utils/chunks.ts`), there "to keep SQL `IN (?, ?, …)` clauses within
- * Cloudflare D1's bound-parameter limit".
- */
-const IN_BATCH = 50;
 
 /**
  * The separator that joins two values into one grouping key.
@@ -292,36 +283,6 @@ function holdsClaimedSku(product: ProductCommerceDoc, claim: SkuOwnerDoc): boole
 function liveTitleOf(owner: LiveSkuOwner | undefined): string | null {
 	if (owner === undefined || owner.claim.ownerKind !== "product") return null;
 	return owner.product.lifecycle === "live" ? owner.product.title : null;
-}
-
-/**
- * Every document whose indexed `field` is one of `values`, {@link IN_BATCH}
- * values per `in` query, each query paged to its end.
- *
- * Each query orders on `field` (#789): the host's default `created_at` order is one
- * SQLite and D1 serve by walking the whole collection rather than search the index.
- */
-async function queryIn<T extends object>(
-	collection: StorageCollection<T>,
-	field: string,
-	values: readonly string[],
-): Promise<T[]> {
-	const docs: T[] = [];
-	for (let start = 0; start < values.length; start += IN_BATCH) {
-		const chunk = values.slice(start, start + IN_BATCH);
-		let cursor: string | undefined;
-		do {
-			const page = await collection.query({
-				where: { [field]: { in: [...chunk] } },
-				orderBy: { [field]: "asc" },
-				limit: PAGE_SIZE,
-				cursor,
-			});
-			for (const { data } of page.items) docs.push(data);
-			cursor = page.hasMore ? page.cursor : undefined;
-		} while (cursor !== undefined);
-	}
-	return docs;
 }
 
 /**
@@ -1346,7 +1307,7 @@ export class EmdashReportingStore implements ReportingStore {
 	async dayBuildPages(day: string): Promise<{ pages: number; legacy: boolean; claims: number }> {
 		const docs = await this.#daily.query({
 			where: { date: day },
-			// Ordered on `date`, not the host's `created_at` default (#789): see `queryIn`.
+			// Ordered on `date`, not the host's `created_at` default (#789): see `readIndexedIds`.
 			orderBy: { date: "asc" },
 			limit: PAGE_SIZE,
 		});
@@ -1786,11 +1747,15 @@ export class EmdashReportingStore implements ReportingStore {
 	async #ownersOf(
 		skus: readonly string[],
 	): Promise<{ live: Map<string, LiveSkuOwner>; retired: Set<string> }> {
-		const claims = await queryIn(this.#skuOwners, "sku", [...new Set(skus)]);
+		const claims = await readIndexedIds(this.#skuOwners, "sku", skus);
 		const products = new Map(
-			(await queryIn(this.#products, "productId", [...new Set(claims.map((c) => c.ownerId))])).map(
-				(product) => [product.productId, product],
-			),
+			(
+				await readIndexedIds(
+					this.#products,
+					"productId",
+					claims.map((c) => c.ownerId),
+				)
+			).map((product) => [product.productId, product]),
 		);
 		const live = new Map<string, LiveSkuOwner>();
 		const retired = new Set<string>();
@@ -2000,7 +1965,7 @@ export class EmdashReportingStore implements ReportingStore {
 				);
 			}
 			budget.used++;
-			// Ordered on `date`, not the host's `created_at` default (#789): see `queryIn`.
+			// Ordered on `date`, not the host's `created_at` default (#789): see `readIndexedIds`.
 			const page = await this.#daily.query({
 				where: { date: day },
 				orderBy: { date: "asc" },
