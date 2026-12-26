@@ -443,7 +443,9 @@ write, on **every attempt** of the retry loop, and an overtaken writer is refuse
 (surfaced as `SKU_TAKEN`) rather than committing. Withdrawal is gated on a `createsTarget` flag recorded
 on the claim, which says whether this claim **created** the target's inventory document or **adopted** a
 pre-existing one: only a created one may be withdrawn, because withdrawing an adopted document would
-delete units that were never this owner's. The accepted residuals are named in the Amendment.
+delete units that were never this owner's. **Amended 2026-12-22:** the claim and the document it creates
+also share an allocation id, so a claim can only use or withdraw its own document, and a claim being
+given back is first marked `withdrawing`, so that nobody can use it until its document is gone. The accepted residuals are named in the Amendment.
 
 **R5 — `adjust` loses its qty CAS and is serialised by the document revision instead.** The SQL
 serialised an adjust against a concurrent checkout on one hold with a CAS on the hold's own previous qty

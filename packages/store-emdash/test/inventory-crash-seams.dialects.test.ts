@@ -835,9 +835,20 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 			expect(await onHand(sku)).toBe(4);
 		});
 
-		it("cannot withdraw a zero-stock SKU with an unarchived decision", async () => {
+		// The allocation id is what lets a claim withdraw its own row, so the row a rename
+		// allocated is the case where only the decision itself stands in the way.
+		it.each([
+			{ row: "with no allocation", allocationId: undefined },
+			{ row: "the claim allocated", allocationId: "allocation" },
+		])("cannot withdraw a zero-stock SKU $row with an unarchived decision", async (row) => {
+			const { allocationId } = row;
 			const sku = "settled-claim";
 			await seed(sku, 1);
+			if (allocationId !== undefined) {
+				const seeded = await inventory().get(sku);
+				if (seeded === null) throw new Error("the seed must exist");
+				await inventory().put(sku, { ...seeded, renameAllocationId: allocationId });
+			}
 			const store = makeStore();
 			const held = await store.reserve(sku, 1, idempotencyKey("reserve"));
 			if (!held.ok) throw new Error("the seed reserve must succeed");
@@ -850,7 +861,7 @@ describeEachDialect("EmdashInventoryStore crash seams", (ctx) => {
 				ledger: collectionOf<SkuRenameLedgerDoc>(bound.storage, INVENTORY_MOVEMENTS_COLLECTION),
 				clock: new FixedClock(new Date(NOW)),
 			});
-			await transfer.withdrawPristineClaim(sku);
+			await transfer.withdrawPristineClaim(sku, allocationId);
 			expect((await inventory().get(sku))?.pendingSettlements).toEqual({
 				[held.reservationId]: "committed",
 			});

@@ -48,8 +48,9 @@ then does the new one start. The first such change is the settlement of cart-hel
 
 These steps are for a store made from the template. A store deployed by hand, and one on
 Postgres, are covered after them. **They were checked against Cloudflare's documentation and with
-Wrangler 4.131.1 on a local machine, never on a live Cloudflare account.** Plan for the store to
-be closed for an hour or more, at a quiet time.
+Wrangler 4.131.1 on a local machine, never on a live Cloudflare account.** The stock check was
+rehearsed the same way, on local databases. Plan for the store to be closed for an hour or more, at a
+quiet time.
 
 ### Before you start
 
@@ -69,6 +70,28 @@ be closed for an hour or more, at a quiet time.
    Dependabot pull request's own branch, never to the production branch.
 4. **Note the version that is live**: `npx wrangler deployments status`. The steps below call it
    the old version.
+5. **Get the stock check that belongs to this release.** You need Git and Python 3.9 or newer, Node,
+   the store's own Wrangler (run `npm install` in the store's repository) and your Wrangler login. Take
+   the full 40-character commit from the release notes, and fetch exactly that one next to the store's
+   repository. A plain `git clone` gives you `main`, which can already have moved on:
+
+   ```bash
+   release=<commit from the release notes>
+   git init ../otta-release
+   git -C ../otta-release fetch --depth 1 https://github.com/UrumiAI/otta.sh.git "$release"
+   git -C ../otta-release checkout --detach FETCH_HEAD
+   git -C ../otta-release rev-parse HEAD
+   node -p "require('../otta-release/sites/store/package.json').version"
+   mkdir -p ../otta-check
+   ```
+
+   The last two lines printed must be that same commit, and the version of `@urumi.ai/otta-store` that
+   the Dependabot pull request installs. If either is different, a command fails, or the release notes
+   name no commit, do not close the store and do not use `main` instead: ask which commit it is.
+
+   Read `docs/store-emdash/inventory-cutover.md` in that folder now, not while the store is closed. It is
+   [the guide to the check](./docs/store-emdash/inventory-cutover.md), and says which results let you
+   continue.
 
 ### Close the store
 
@@ -139,8 +162,9 @@ connected. Then check **all** of these:
   when the number of documents does not. Every row must be the same both times.
 
 **If any check fails, keep the store closed, wait and repeat them all.** If the data keeps
-changing, something is still writing: find it before you go on, or stop the upgrade. Passing
-every check is good evidence, not a guarantee: a stalled old request could still write later.
+changing, something is still writing: find it before you go on, or
+[stop before the switch](#stop-before-the-switch). Passing every check is good evidence, not a
+guarantee: a stalled old request could still write later.
 
 ### Back up
 
@@ -149,20 +173,87 @@ keep it somewhere safe: `npx wrangler d1 time-travel info <your-database-name>`.
 7 days of history on Workers Free and 30 on Workers Paid. The bookmark can move on without any
 write by the store, so use the query above, not the bookmark, to see whether data changed.
 
+### Check the stock records
+
+1. Make a folder for this attempt, and copy the stock records into it. Wait at least five minutes, then
+   copy them again and compare. Run everything from the store's repository, in one terminal:
+
+   ```bash
+   check=../otta-check/attempt-1
+   mkdir "$check"
+   python3 ../otta-release/scripts/copy-inventory-snapshot.py <your-database-name> "$check/first.sqlite"
+   ```
+
+   ```bash
+   python3 ../otta-release/scripts/copy-inventory-snapshot.py <your-database-name> "$check/second.sqlite" --compare "$check/first.sqlite"
+   ```
+
+   **Each time you start this section again, use a new folder**: `attempt-2`, then `attempt-3`. The
+   script never writes over a file, and you may need the earlier results.
+
+   The script only reads. It runs `wrangler d1 execute` page by page, because D1
+   [does not support exporting](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+   a database with virtual tables, and product search creates some. If either command says `CHANGED`,
+   something is still writing: go back to "Confirm that the old version has stopped".
+2. Run the report on the second file. If the second copy printed a command with higher limits, which a
+   large store needs, add those limits here:
+
+   ```bash
+   python3 ../otta-release/scripts/check-inventory-cutover.py "$check/second.sqlite" > "$check/report.json"
+   echo $?
+   ```
+
+3. Decide by the number it prints:
+   - **0**: continue.
+   - **1**: look up every code under `counts` in
+     [the guide](./docs/store-emdash/inventory-cutover.md#decide). Continue only if it says you may. If
+     units are still held, it asks you to stop and account for every reservation first.
+   - **2**, a copy that failed, or anything you are unsure about: do not switch. Follow the next
+     section. An error does not show that the old version may reopen.
+
+The copies and the report contain product, stock and cart identifiers. Never commit or post them.
+
+### Stop before the switch
+
+Whatever made you stop, one question decides what happens next: **has the new version ever run on this
+database?** The old version does not understand what the new one writes, not even after one write.
+
+**Reopen the old version only if you know that it has not.** All of these must be true:
+
+- The new version was never deployed, not even for a moment or for part of the traffic. Check
+  `npx wrangler deployments list`, and your Worker's **Deployments** in the dashboard for anything older
+  than the ten it shows.
+- No branch build, Preview or Version URL of it was ever opened while it could reach this database.
+- No stock report shows a code that only the new version writes. The guide
+  [names them](./docs/store-emdash/inventory-cutover.md#continue), and says when they count.
+
+The report alone never proves it: a report without those codes, an error and a failed copy all leave the
+question open.
+
+- **All true:** build and deploy the old version again by pushing an empty commit to the production
+  branch (`git commit --allow-empty`). A rollback in **Deployments** is not enough: it selects a version,
+  and
+  [cron triggers are deployed separately](https://developers.cloudflare.com/workers/versions-and-deployments/deployment-management/).
+  Keep the attempt's folder. To try again, start from "Close the store", with a new bookmark and a new
+  folder.
+- **Any of them false, or you cannot tell:** do not deploy the old version. Keep the store closed, keep
+  the bookmark and every copy and report, and ask for help. If the new version is live now, follow "You
+  merged first, by mistake" below.
+
 ### Switch
 
 1. Do anything the release notes ask for before the switch.
 2. Run the data query once more. **If it differs from your last result, an old write arrived
    late.** What you checked and backed up no longer describes the store: go back to "Confirm that
-   the old version has stopped", then take a new bookmark.
+   the old version has stopped", then take a new bookmark and check the stock records again, in a new
+   folder.
 3. Merge the Dependabot pull request. Workers Builds deploys the new version
    to all traffic and restores the cron. Never split traffic between the two versions with a
    gradual deployment.
 
-**To stop before the switch instead**, build and deploy the old version again by pushing an empty
-commit to the production branch (`git commit --allow-empty`). That is safe, because the new
-version has written nothing. A rollback in **Deployments** is not enough: it selects a version, and
-[cron triggers are deployed separately](https://developers.cloudflare.com/workers/versions-and-deployments/deployment-management/).
+**Once the new version may have run, the old one must not come back**, not even after an error or an
+unclear result. If the build fails, the store stays closed: fix the build, or go through
+["Stop before the switch"](#stop-before-the-switch).
 
 ### After the switch
 
@@ -171,35 +262,61 @@ version has written nothing. A rollback in **Deployments** is not enough: it sel
 2. Load a product page, place a test order, and check that the product's stock went down by what
    you ordered. Look again 30 minutes later, after the cron's maintenance work has run at least
    twice: stock and orders should still agree.
-3. Delete `maintenance-worker.js` and `wrangler.maintenance.jsonc` once you are satisfied.
+3. Copy the stock records once more, and run the report. One copy is enough here. Use a new folder each
+   time, as before:
+
+   ```bash
+   check=../otta-check/after-switch-1
+   mkdir "$check"
+   python3 ../otta-release/scripts/copy-inventory-snapshot.py <your-database-name> "$check/second.sqlite"
+   python3 ../otta-release/scripts/check-inventory-cutover.py "$check/second.sqlite" > "$check/report.json"
+   echo $?
+   ```
+
+   The guide says
+   [what should be gone, what can stay, and what to do about the rest](./docs/store-emdash/inventory-cutover.md#after-the-switch).
+4. **While anything in that report is unexplained, delete nothing.** Afterwards, delete what is in
+   `../otta-check`, except the list of held units if the guide tells you to keep it.
+5. Then delete `maintenance-worker.js` and `wrangler.maintenance.jsonc` too.
 
 **If the old version turns out to have written after the switch** (it appears in **Invocations by
-version**), close the store again, keep the data as it is, and compare the affected products' stock
-with a physical count before you reopen.
+version**), close the store again, keep the data as it is, check the stock records again in a new
+folder, and compare the affected products' stock with a physical count before you reopen the new version.
 
 ### If something goes wrong
 
 - **You merged first, by mistake.** Do not roll back: the new version has already written, and the
   old one does not understand what it wrote. Take a bookmark now, check that only the new version
-  is deployed, and compare stock with your orders, starting with products that sold during the
-  deploy.
+  is deployed, and compare stock with your orders, starting with products that sold during the deploy.
+  Check the stock records as in step 3 of ["After the switch"](#after-the-switch), and follow that part
+  of the guide. If it tells you to close the store, use the maintenance Worker. Never reopen the old
+  version, whatever the report says.
 - **You need to go back after the switch.** Deploying the old version again is **not** safe on its
   own, for the same reason, and a Worker rollback
   [does not change the database](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
   Restoring the bookmark does undo the new version's writes, but it also discards every order,
-  cart and customer since then. Close the store and prefer a fixed new version.
+  cart and customer since then. Close the store and prefer a fixed new version. The guide's
+  ["Going back"](./docs/store-emdash/inventory-cutover.md#going-back) says why a clean report does
+  not change this.
 
 ### A site deployed by hand, or on Postgres
 
 **By hand** (DEPLOYMENT.md §2.1 to §2.5): the same steps, run in `sites/staging`, copying
 `wrangler.local.jsonc` instead of `wrangler.jsonc`, and passing `--config wrangler.local.jsonc` to
-the other `wrangler` commands. Merging Otta's code into your checkout deploys nothing. The switch
-is your own build and plain `wrangler deploy` (§2.1), with `"preview_urls": false` in
-`wrangler.local.jsonc` first: `sites/staging/wrangler.jsonc` does not set it.
+the other `wrangler` commands and to `copy-inventory-snapshot.py`. Skip fetching Otta: once you have
+merged its new code, both scripts are in your checkout, at `../../scripts/`. Keep the copies
+outside it: run `mkdir -p ../../../otta-check`, and use `../../../otta-check` wherever these steps say
+`../otta-check`. Merging Otta's code into your checkout deploys nothing. The switch is your own build and
+plain `wrangler deploy` (§2.1), with `"preview_urls": false` in `wrangler.local.jsonc` first:
+`sites/staging/wrangler.jsonc` does not set it. Before you merge, write down the commit you last
+deployed. If "Stop before the switch" lets you reopen the old version, check out that commit, then build
+and deploy it: building your merged checkout would deploy the new version.
 
 **On Postgres:** the same order. Stop **every** process that runs the store, scheduled jobs
 included, and confirm that none is left and that no database session of theirs is open. Back up
-with `pg_dump`, then start only the new version. Never do a rolling restart.
+with `pg_dump`, then start only the new version. Never do a rolling restart. The stock check is not
+available on Postgres: the report reads SQLite only. The rule in "Stop before the switch" is the same:
+start the old version again only if you know that the new one has never run on this database.
 
 ## Deploying this repository's `sites/staging` by hand
 
