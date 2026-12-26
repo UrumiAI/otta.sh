@@ -10,65 +10,22 @@ import {
 } from "@urumi.ai/otta-admin-presentation";
 
 /**
- * What `Load more` does to the rows already on screen (F24).
- *
- * THE DEFECT THIS EXISTS TO CLOSE. Both React lists used to assign the freshly
- * fetched page straight into list state, so a successful `Load more` REPLACED
- * the rows the operator was reading instead of adding to them. Nothing had to
- * fail for that to happen — the success path alone lost the page above. On
- * Pricing & inventory it is what made a low-stock scan useless: the matches the
- * operator had already gathered vanished at the exact moment they asked to see
- * more of them.
- *
- * MERGE ON IDENTITY, NEVER ON POSITION. The two requests are two statements
- * about a collection that keeps moving underneath them: a record inserted,
- * edited or re-sorted between them can appear on both pages, and blind
- * concatenation renders it twice — a duplicate row and, on React, a duplicate
- * key. So a row is matched by the id it is keyed and navigated by.
- *
- * TWO RULES, both deliberate:
- *
- *  - **Arrival order is preserved.** A row keeps the position it first
- *    appeared at, so the page an operator is mid-scan through does not reorder
- *    under them when the next one lands.
- *  - **The newer page wins on content.** A row that arrives again is the same
- *    record read more recently, so its fields replace the older read's — while
- *    keeping the older read's POSITION, per the rule above. A duplicate WITHIN
- *    one incoming page resolves the same way, last occurrence winning, because
- *    a page that names a record twice is the same disagreement in one response.
- *
- * PURE, and generic over the row, so both lists share the decision and it can
- * be tested as the function of `(accumulated, incoming)` that it is.
+ * `Load more` extends an operator's scan (F24). Overlapping pages and even
+ * repeated rows in one response must render once, in first-arrival order.
+ * Map updates replace the content without moving the key.
  */
 export function mergeById<T>(
 	accumulated: readonly T[],
 	incoming: readonly T[],
 	identify: (row: T) => string,
 ): readonly T[] {
-	// The common case — the first page of a fresh accumulation — has nothing to
-	// merge against, and answering it with the incoming array keeps the identity
-	// React's reconciler and the `useMemo` over these rows both compare on.
-	if (accumulated.length === 0) return incoming;
-	if (incoming.length === 0) return accumulated;
-
-	const newer = new Map<string, T>();
-	for (const row of incoming) newer.set(identify(row), row);
-
-	const merged: T[] = [];
-	const seen = new Set<string>();
-	for (const row of accumulated) {
-		const id = identify(row);
-		if (seen.has(id)) continue;
-		seen.add(id);
-		merged.push(newer.get(id) ?? row);
-	}
-	for (const row of incoming) {
-		const id = identify(row);
-		if (seen.has(id)) continue;
-		seen.add(id);
-		merged.push(newer.get(id) ?? row);
-	}
-	return merged;
+	const rows = new Map<string, T>();
+	for (const row of accumulated) rows.set(identify(row), row);
+	for (const row of incoming) rows.set(identify(row), row);
+	// Keep the original array when a single page was already unique.
+	if (accumulated.length === 0 && rows.size === incoming.length) return incoming;
+	if (incoming.length === 0 && rows.size === accumulated.length) return accumulated;
+	return [...rows.values()];
 }
 
 /**
