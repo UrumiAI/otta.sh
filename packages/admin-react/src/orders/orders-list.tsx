@@ -216,43 +216,20 @@ interface LoadedPage extends OrdersResponse {
 }
 
 /**
- * WHAT A SUCCESSFUL RESPONSE DOES TO THE ROWS ALREADY ON SCREEN (F24).
- *
- * The defect this replaces was one line: the response was ASSIGNED into list
- * state, so a successful `Load more` threw away the page the operator was
- * reading and showed them page two alone. Nothing had to fail for that.
- *
- * A CONTINUATION EXTENDS; EVERYTHING ELSE RESETS. `continuation` is "this
- * request carried a cursor", which is exactly the request `Load more` (and a
- * Retry of it) issues. A filter change clears the cursor before re-fetching, so
- * it arrives here as a reset and the previous filter's rows go — and a first
- * mount, including one deep-linked to a filtered address, is the same reset.
- * Getting that backwards shows either the old filter's rows under the new
- * filter, or page two alone with everything above it dropped.
- *
- * THE CURSOR, THE TOTAL AND THE VOCABULARY TAKE THE NEW PAGE'S VALUES; the rows
- * merge by id (see {@link mergeById}) and `firstPage` is inherited, because a
- * scan that began at the first page still starts there after its second page
- * lands.
+ * Only Load more extends the current scan. Every arrival replaces the
+ * vocabulary, total and cursor, and deduplicates its own rows (F24).
  */
 export function nextPage(
 	current: LoadedPage | null,
 	incoming: OrdersResponse,
 	arrival: PageArrival,
 ): LoadedPage {
-	if (arrival === "reset") return { ...incoming, firstPage: true, pages: 1 };
-	// A WINDOW THAT MOVED, or one with nothing to merge into. Either way the page
-	// stands on its own and does NOT start at the first page: `replace` is how a
-	// pager step and a deep link arrive, and a `current` of `null` is an `extend`
-	// with no accumulation behind it.
-	if (arrival === "replace" || current === null) {
-		return { ...incoming, firstPage: false, pages: 1 };
-	}
+	const prior = arrival === "extend" ? current : null;
 	return {
 		...incoming,
-		orders: mergeById(current.orders, incoming.orders, (order) => order.id),
-		firstPage: current.firstPage,
-		pages: current.pages + 1,
+		orders: mergeById(prior?.orders ?? [], incoming.orders, (order) => order.id),
+		firstPage: prior?.firstPage ?? arrival === "reset",
+		pages: (prior?.pages ?? 0) + 1,
 	};
 }
 

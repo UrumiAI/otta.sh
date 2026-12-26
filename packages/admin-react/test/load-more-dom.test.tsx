@@ -619,6 +619,73 @@ test("a refresh re-reads every page on screen, from page one, following fresh cu
 	expect(text(view, "orders-page-position")).toContain("Pages 1–3");
 });
 
+test.each([
+	{ start: 1, anchor: undefined, expectedCount: "3 orders" },
+	{ start: 2, anchor: "cursor-2", expectedCount: "3 orders loaded so far" },
+])(
+	"a refresh rebuilds four pages from page $start with empty and overlapping responses",
+	async ({ start, anchor, expectedCount }) => {
+		serveShortPages({ lastPage: start + 3 });
+		view = await mount(<OrdersList onOpen={() => {}} />);
+		await settle();
+		if (start === 2) {
+			await press(view, "orders-next");
+			await settle();
+		}
+		for (let more = 0; more < 3; more++) {
+			await press(view, "orders-load-more");
+			await settle();
+		}
+		expect(rowIds(view, "orders-row")).toEqual(ids("o", start * 3 - 2, (start + 3) * 3));
+
+		const refreshedPages = [
+			{
+				cursor: anchor,
+				orders: [
+					["o-2", "#01001"],
+					["o-4", "#01002"],
+					["o-2", "#01003"],
+				],
+			},
+			{ cursor: "fresh-2", orders: [] },
+			{
+				cursor: "fresh-3",
+				orders: [
+					["o-4", "#03001"],
+					["o-1", "#03002"],
+				],
+			},
+			{ cursor: "fresh-4", orders: [] },
+		] as const;
+		asked = [];
+		serve(({ cursor }) => {
+			const index = refreshedPages.findIndex((page) => page.cursor === cursor);
+			const page = refreshedPages[index];
+			if (page === undefined) throw new Error(`unexpected refresh cursor: ${cursor}`);
+			return envelope({
+				ok: true,
+				orders: page.orders.map(([id, orderNumber]) => ({ ...order(id, ""), orderNumber })),
+				nextCursor: refreshedPages[index + 1]?.cursor ?? null,
+				vocabulary: VOCABULARY,
+			});
+		});
+
+		await press(view, "orders-refresh");
+		await settle();
+
+		expect(asked.map(({ cursor }) => cursor)).toEqual([anchor, "fresh-2", "fresh-3", "fresh-4"]);
+		expect(rowIds(view, "orders-row")).toEqual(["o-2", "o-4", "o-1"]);
+		expect(rows(view, "order-link").map((link) => link.textContent)).toEqual([
+			"#01003",
+			"#03001",
+			"#03002",
+		]);
+		expect(text(view, "orders-page-position")).toContain(`Pages ${start}–${start + 3}`);
+		expect(text(view, "orders-intro").split(" · ")[0]).toBe(expectedCount);
+		expect(absent(view, "orders-load-more")).toBe(true);
+	},
+);
+
 test("a refresh shows what changed, and stops showing what has gone", async () => {
 	view = await scanThreePages();
 	// Between the scan and the click: one row is edited, and one is deleted.

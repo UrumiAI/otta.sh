@@ -7,7 +7,13 @@ import type {
 import { buildReportsBlocks, type ReportsData } from "../src/admin/reports-page.js";
 import { periodFromDays, previousPeriod } from "../src/admin/reports-period.js";
 import { assertBlockContract } from "./helpers/block-contract.js";
-import { findBlocks, sectionBlocks, type LooseBlock } from "./helpers/blocks.js";
+import {
+	findBlocks,
+	sectionBlocks,
+	sectionHeading,
+	tableRows,
+	type LooseBlock,
+} from "./helpers/blocks.js";
 
 /**
  * `buildReportsBlocks` — the pure `ReportsData → BlockResponse` half of the
@@ -59,6 +65,28 @@ function render(overrides: Partial<ReportsData>): LooseBlock[] {
 	assertBlockContract(blocks, { screen: "reports", level: "list" });
 	return blocks;
 }
+
+test("the Reports low-stock caption counts the displayed rows and names a known threshold", () => {
+	for (const count of [0, 1, 25, 26]) {
+		const low = Array.from({ length: count }, (_, i) => ({
+			sku: `sku-${String(i)}`,
+			title: `Product ${String(i)}`,
+			onHand: 0,
+		}));
+		for (const threshold of [undefined, 0, 5]) {
+			const blocks = render({
+				low,
+				...(threshold === undefined ? {} : { lowStockThreshold: threshold }),
+			});
+			const section = sectionBlocks(blocks, "reports:low");
+			expect(tableRows(section)).toHaveLength(count);
+			const scope = threshold === undefined ? "" : ` — at or below ${String(threshold)}`;
+			expect(sectionHeading(blocks, "reports:low")?.text).toBe(
+				`Low stock (${String(count)})${scope}`,
+			);
+		}
+	}
+});
 
 function statItems(blocks: readonly LooseBlock[]): Array<Record<string, unknown>> {
 	const stats = findBlocks(blocks, "stats")[0] as { items?: Array<Record<string, unknown>> };
