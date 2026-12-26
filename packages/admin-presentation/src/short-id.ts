@@ -51,26 +51,20 @@ export function shortIdsFor(
 	min: number = SHORT_ID_MIN,
 ): Map<string, string> {
 	const floor = Number.isFinite(min) ? Math.max(SHORT_ID_MIN, Math.trunc(min)) : SHORT_ID_MIN;
-	// De-duplicate FIRST: an id is never its own collision, and a page that
-	// happens to list one record twice must not push every prefix to full length.
-	const candidates = [...new Set(ids)];
-	const longest = candidates.reduce((n, id) => Math.max(n, id.length), 0);
+	// Seed in input order so iterating the map still follows the caller's rows.
 	const prefixes = new Map<string, string>();
-	for (const id of candidates) {
-		// The fallback, reached only when EVERY id is shorter than the floor — in
-		// which case this IS `id.slice(0, floor)`. Within the loop a unique length
-		// always exists: two ids that never diverge are equal, and equal ids were
-		// removed above, so the worst case is one id being a proper prefix of
-		// another, which the character after it separates.
-		let prefix = id;
-		for (let len = floor; len <= longest; len++) {
-			const candidate = id.slice(0, len);
-			if (candidates.every((other) => other === id || other.slice(0, len) !== candidate)) {
-				prefix = candidate;
-				break;
-			}
-		}
-		prefixes.set(id, prefix);
+	for (const id of ids) prefixes.set(id, id);
+
+	// In lexical order every set sharing a prefix is contiguous. If a prefix
+	// collides at all, it collides with at least one immediate neighbour.
+	const sorted = [...prefixes.keys()].toSorted();
+	let sharedWithPrevious = 0;
+	for (const [i, id] of sorted.entries()) {
+		const next = sorted[i + 1];
+		let shared = 0;
+		while (shared < id.length && id[shared] === next?.[shared]) shared++;
+		prefixes.set(id, id.slice(0, Math.max(floor, sharedWithPrevious + 1, shared + 1)));
+		sharedWithPrevious = shared;
 	}
 	return prefixes;
 }

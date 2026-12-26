@@ -1,3 +1,4 @@
+import { fitLabel } from "@urumi.ai/otta-admin-presentation";
 import type { Block, Element, EmptyBlock, FormBlock, PlainBlockId } from "../../types.js";
 import { decodeCarrier, prefillDigest, PREFILL_FIELD } from "./carrier.js";
 
@@ -168,46 +169,7 @@ export function emptyState(opts: {
 	};
 }
 
-/** The group-heading budget (X-11, §1): a section heading is at most this many
- *  characters. {@link section} enforces it on every `title`. */
-export const LABEL_BUDGET = 60;
-
-/** Separator between the values on a D-6 label. */
-const VALUE_SEPARATOR = " · ";
-
-/** Trim `text` to `max` characters, ellipsis included, keeping the leading part. */
-export function fit(text: string, max: number): string {
-	return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
-}
-
-/** Fit a heading to {@link LABEL_BUDGET} by plain tail truncation. */
-export function fitLabel(text: string): string {
-	return fit(text, LABEL_BUDGET);
-}
-
-/**
- * A D-6 `<group> — <value> · <value>` label, kept inside {@link LABEL_BUDGET}
- * by shortening a VALUE rather than the tail. Right-truncation would eat the
- * LAST value outright: an operator-supplied name has no length bound of its own,
- * and the values after it (an id, a flag) are worth keeping. So the truncation
- * costs the LONGEST value, and only by the overflow; when no value can absorb
- * it, the whole label is tail-truncated.
- */
-export function valueLabel(prefix: string, values: readonly string[]): string {
-	if (values.length === 0) return fitLabel(prefix);
-	const full = `${prefix} — ${values.join(VALUE_SEPARATOR)}`;
-	if (full.length <= LABEL_BUDGET) return full;
-	let longest = 0;
-	values.forEach((value, index) => {
-		if (value.length > (values[longest] ?? "").length) longest = index;
-	});
-	const room = (values[longest] ?? "").length - (full.length - LABEL_BUDGET) - 1;
-	if (room < 1) return fitLabel(full);
-	const shortened = values.map((value, index) =>
-		index === longest ? `${value.slice(0, room)}…` : value,
-	);
-	return `${prefix} — ${shortened.join(VALUE_SEPARATOR)}`;
-}
+export { fit, fitLabel, LABEL_BUDGET, valueLabel } from "@urumi.ai/otta-admin-presentation";
 
 /**
  * A titled group that is ALWAYS OPEN: a `header` naming it, an optional `context`

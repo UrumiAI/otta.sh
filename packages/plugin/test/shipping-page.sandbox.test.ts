@@ -742,6 +742,46 @@ describe("admin Shipping console — methods level, depth 1 (workerd sandbox)", 
 		expect(label).not.toMatch(/free|\$0|0\.00/i);
 	});
 
+	test.each([
+		["USD", 0, "$0.00"],
+		["EUR", 1200, "€12.00"],
+		["JPY", 1250, "¥1,250"],
+		["KWD", 1250, "KWD 1.250"],
+	] as const)(
+		"methods lead with the %s amount and scope absent rates to that currency",
+		async (currency, amountCents, formatted) => {
+			await seedShipping({
+				methods: [
+					{ id: "standard", zoneId: "us", name: "Standard", type: "flat_rate" },
+					{ id: "free", zoneId: "us", name: "Free over threshold", type: "free_shipping" },
+					{ id: "bare", zoneId: "us", name: "No rates yet", type: "flat_rate" },
+				],
+				rates: [
+					{ methodId: "standard", currency, amountCents, minSubtotalCents: null },
+					{ methodId: "free", currency, amountCents, minSubtotalCents: 2000 },
+				],
+			});
+			const initial = await openUsMethods();
+			const blocks = await submitForm(
+				"shipping:apply-filter",
+				{ currency },
+				formFor(initial, "shipping:apply-filter")?.block_id,
+			);
+			expect(sectionHeading(blocks, "ship:method:us:standard")?.text).toBe(
+				`${formatted} — Standard · standard · flat rate`,
+			);
+			expect(sectionHeading(blocks, "ship:method:us:free")?.text).toBe(
+				`${formatted} — Free over threshold · free · free shipping`,
+			);
+			expect(sectionHeading(blocks, "ship:method:us:bare")?.text).toBe(
+				"No rate set — No rates yet · bare · flat rate",
+			);
+			expect(contextTexts(blocks).join(" ")).toContain(
+				`Prices in ${currency} — "No rate set" means no ${currency} rate.`,
+			);
+		},
+	);
+
 	test("a method priced in ANOTHER currency reads as unset FOR THIS CURRENCY, not as unconfigured — and prices once the filter names its currency", async () => {
 		// THE FALSE-ABSENCE CASE. A store that prices solely in EUR, read under
 		// the USD default, must not report a fully configured method as having no
