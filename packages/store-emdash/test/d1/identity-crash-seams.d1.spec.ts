@@ -27,7 +27,13 @@ import {
 	type CustomerDoc,
 	type CustomerEmailDoc,
 } from "../../src/index.js";
-import { isUpdateWrite, parkCall, settleOne, withCollection } from "../helpers/fault-injection.js";
+import {
+	isClaimWrite,
+	isUpdateWrite,
+	parkCall,
+	settleOne,
+	withCollection,
+} from "../helpers/fault-injection.js";
 import { IDENTITY_LAYOUT } from "../identity-collections.js";
 import {
 	CHALLENGE_TTL_MS,
@@ -81,6 +87,40 @@ test("the prune's two arms remove consumed and expired challenges and nothing li
 	expect(await h.verifier.pruneChallenges(h.now())).toBe(2);
 	expect(await h.verifier.pruneChallenges(h.now())).toBe(0);
 	expect((await h.verifier.verifyChallenge(live.challengeId, live.token)).ok).toBe(true);
+});
+
+test("a redeem that gives up waiting for a peer's account leaves its own link unspent (#647)", async () => {
+	const TO = email("waiting@example.com");
+	const live = makeIdentityHarness(bound.storage, { sleep: async () => undefined });
+	const one = await live.verifier.issueChallenge(TO);
+	const two = await live.verifier.issueChallenge(TO);
+	if (!one.ok || !two.ok) throw new Error("both requests must be admitted");
+	const customers = collectionOf<CustomerDoc>(bound.storage, CUSTOMERS_COLLECTION);
+	const parked = parkCall(customers, isClaimWrite);
+	const stalled = makeIdentityHarness(bound.storage, {
+		clock: live.clock,
+		idPrefix: "stalled-",
+		storageForStore: withCollection(bound.storage, CUSTOMERS_COLLECTION, parked.collection),
+	});
+	const first = stalled.verifier.verifyChallenge(one.challengeId, one.token);
+	await parked.arrived;
+
+	expect(await settleOne(live.verifier.verifyChallenge(two.challengeId, two.token))).toMatchObject({
+		code: "STORAGE_CONTENTION",
+		retryable: true,
+	});
+	expect((await live.challenges.get(two.challengeId))?.consumedAt).toBeNull();
+
+	parked.release();
+	const winner = await first;
+	expect(winner.ok).toBe(true);
+	// The same link, to the same account, and only once.
+	expect(await live.verifier.verifyChallenge(two.challengeId, two.token)).toEqual(winner);
+	expect(await live.verifier.verifyChallenge(two.challengeId, two.token)).toEqual({
+		ok: false,
+		reason: "CONSUMED",
+	});
+	expect(await customers.count()).toBe(1);
 });
 
 test("a registrant parked past the abandon window is fenced out by its own re-assertion", async () => {

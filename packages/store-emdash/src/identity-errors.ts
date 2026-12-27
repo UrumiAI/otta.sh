@@ -5,9 +5,41 @@
  * The ports' own failures are deliberately NOT here: a duplicate email is the
  * domain's `DuplicateCustomerEmailError`, a foreign address id is a `null`/`false`
  * miss by port contract, and every credential outcome is a discriminated union.
- * What is left is the one condition the SQL adapter answered with a primary-key
- * violation.
+ * What is left is the id collisions the SQL adapter answered with a primary-key
+ * violation, and the one duplicate-email refusal that says more than the domain's.
  */
+import { DuplicateCustomerEmailError, type CustomerId } from "@urumi.ai/otta-domain";
+
+/**
+ * The address is claimed by a registration that is still IN FLIGHT: refused as the
+ * duplicate it is about to become, but no account is readable yet.
+ *
+ * To every caller it IS a `DuplicateCustomerEmailError` — a subclass, same `name`.
+ * What it adds is the id that registration will write its account under, so a caller
+ * that has to wait for the account can look for one document by id instead of
+ * repeating the whole address lookup.
+ */
+export class EmailRegistrationInFlightError extends DuplicateCustomerEmailError {
+	/** Structural discriminator — survives a sandbox bridge, unlike `instanceof`. */
+	readonly code = "EMAIL_REGISTRATION_IN_FLIGHT";
+	readonly pendingCustomerId: CustomerId;
+
+	constructor(email: string, pendingCustomerId: CustomerId) {
+		super(email);
+		this.pendingCustomerId = pendingCustomerId;
+	}
+}
+
+/** Structural test for {@link EmailRegistrationInFlightError}. */
+export function isEmailRegistrationInFlightError(
+	err: unknown,
+): err is EmailRegistrationInFlightError {
+	return (
+		typeof err === "object" &&
+		err !== null &&
+		(err as { code?: unknown }).code === "EMAIL_REGISTRATION_IN_FLIGHT"
+	);
+}
 
 /**
  * A generated customer id came back already taken by an ACCOUNT.

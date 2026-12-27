@@ -1720,11 +1720,13 @@ so the depth is at most N (measured 5–7 at N=12). Its deepest step, though, is
 contention at all — it is the WAIT a redeemer spends re-reading until the winner's account
 document is readable, because the claim refuses a second registration from the moment it
 is taken, which is a moment before the account behind it exists. That depth grows with how
-long the winner's write takes, not with the crowd (measured 1–2 locally, 13 on a loaded CI
-runner, 22–24 with the winner's write delayed 400 ms), so nothing bounds it in attempts and it
-is not left to the runner: the suite holds the winner's account write until a peer has
-retried, and keeps the peers from re-reading while it lands, so it asserts one account and
-a retry rather than a depth.
+long the winner's write takes, not with the crowd, so the wait is bounded by time instead: a
+fixed schedule of six waits, three seconds in all, with one document read after each and the
+whole address lookup after the last
+([ADR-0049](../../adr/0049-a-sign-in-link-is-spent-once-its-account-is-resolved.md)). The suite
+holds the winner's account write until a peer has retried and asserts one account and a retry
+rather than a depth; a second case slows that write by 600 ms and asserts that every redeem
+still succeeds.
 
 `restock-concurrency.pg.test.ts` reports its depth and contention count **per case**
 rather than per file, so a ceiling is attributed to the shape that produced it by
@@ -1975,6 +1977,7 @@ The window is a claim document instead, and the state machine is small:
 admit    : read the claim → drop lapsed slots → refuse if the rest fill the cap
            → compare-and-set the value it counted, with this slot added
 write    : create-if-absent the challenge the slot names
+resolve  : check the token, then get-or-create the account behind the address
 consume  : compare-and-set the challenge (revision + consumedAt absent)
 release  : remove this slot at the revision read AFTER the consume committed,
            deleting the document when it empties
@@ -2052,11 +2055,12 @@ One caller feels that refusal legitimately: the verifier's get-or-create behind 
 redeem. The claim refuses a second registration from the moment it is taken, which is
 a moment before the account behind it is readable, so a single re-read after the
 duplicate could find nothing and report a duplicate for an address the caller was
-logging into. Its re-read is therefore **inside** the bounded retry, and only an
-exhausted budget is reported — as the typed retryable contention failure, never as a
-duplicate. That wait is the step's deepest depth, and it tracks how long the winner's
-account write takes, not contention (see the per-shape measurements above; the race suite
-holds that write behind a gate so the depth does not depend on the runner's speed).
+logging into. It waits instead. The refusal names the id the account will have
+(`EmailRegistrationInFlightError`), so each look is one document read rather than the
+whole lookup, and the last attempt starts over from the address in case the winner gave
+it back. Only a wait that ran out is reported — as the typed retryable contention
+failure, never as a duplicate — and it costs a second click, not the link, because the
+link is consumed only after the account is resolved (ADR-0049).
 
 ### The claim is the fast path; the email lookup heals
 
@@ -2111,7 +2115,9 @@ residue back before proving what a later caller sees:
 | consume committed, release lost | a held slot for a spent challenge | the replay is `CONSUMED`; the window resets at the expiry |
 | an address update that loses its revision to a concurrent delete | none | the retry re-checks ownership and answers the miss rather than resurrecting the address |
 | a registrant parked past its lease, overtaken by a peer | none | its own re-assertion refuses before any account write: one account owns the address, and it is the peer's |
-| consume committed and slot released, then `#resolveCustomer` exhausts its budget | a spent challenge with no account resolved | the caller sees the typed retryable failure and the link cannot be replayed (`CONSUMED`) — one lost login, never a second redemption. Not enumerated in the suite: it needs the winner's account write to outlast the attempt-limited wait (24 jittered attempts, roughly 0.5 s), not contention — measured exhausting at a 600 ms write, and succeeding only on its last attempt at 400 ms ([#647](https://github.com/UrumiAI/otta.sh/issues/647)) |
+| a redeem whose account write fails | none, or an account with no session | the link is unspent: the same link signs in, to the account that exists |
+| a redeem that waits three seconds for a peer's account and gives up ([#647](https://github.com/UrumiAI/otta.sh/issues/647)) | none — the link is unspent and keeps its slot | the typed retryable failure, then a sign-in from the same link |
+| a link that expires while its redeem waits | an account with no session | `EXPIRED`; the link is not consumed after its expiry |
 
 ### What the identity tier does NOT carry
 

@@ -35,6 +35,11 @@ export type VerifyChallengeResult =
  */
 export interface CustomerCredentialVerifier {
 	issueChallenge(email: Email): Promise<IssueChallengeResult>;
+	/**
+	 * Redeem a challenge. It succeeds at most once per challenge, however many
+	 * redeems race. A call that REJECTS because it could not resolve the customer has
+	 * not spent the challenge: the same link still works until it expires (ADR-0049).
+	 */
 	verifyChallenge(challengeId: string, token: string): Promise<VerifyChallengeResult>;
 	/**
 	 * Delete consumed and expired challenges (review round H1: the table must

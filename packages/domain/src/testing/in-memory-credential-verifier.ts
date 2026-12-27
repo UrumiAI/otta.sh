@@ -29,7 +29,7 @@ export const DEFAULT_MAX_ACTIVE_CHALLENGES = 3;
  * pass `credentialVerifierContract`. Models the real adapter: a one-time token
  * (stored as a hash by the DB adapter; here directly), single-use
  * (`consumedAt`), TTL expiry against the clock, get-or-create of the customer
- * on the first successful verify, the per-email rate-limit window, and the
+ * on the first redeem of a valid link, the per-email rate-limit window, and the
  * consumed/expired prune (review round H1).
  */
 export class InMemoryCredentialVerifier implements CustomerCredentialVerifier {
@@ -97,8 +97,13 @@ export class InMemoryCredentialVerifier implements CustomerCredentialVerifier {
 		if (challenge.expiresAt <= this.#clock.now().toISOString()) {
 			return { ok: false, reason: "EXPIRED" };
 		}
-		challenge.consumedAt = this.#clock.now().toISOString();
+		// The account first: a redeem that cannot resolve it must not spend the link.
 		const customerId = await this.#resolveCustomer(challenge.email);
+		// Asked again after the await: a concurrent redeem may have spent it, or it expired.
+		if (challenge.consumedAt !== null) return { ok: false, reason: "CONSUMED" };
+		const nowIso = this.#clock.now().toISOString();
+		if (challenge.expiresAt <= nowIso) return { ok: false, reason: "EXPIRED" };
+		challenge.consumedAt = nowIso;
 		return { ok: true, customerId };
 	}
 

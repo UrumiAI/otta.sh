@@ -46,23 +46,24 @@ const CAS_ATTEMPT_BUDGET = 12;
 /**
  * The redeemer's get-or-create re-read. It is a WAIT, not a compare-and-set
  * contention depth: a redeemer that finds the address claimed but the account not
- * yet readable re-runs the step until the winner's account write lands. No peer's
- * progress is what it loses to — it is the winner's own few statements still in
- * flight — so its attempt count is the winner's write latency divided by the
- * redeemer's poll cycle, and nothing in the algorithm bounds that in attempts
- * (observed at 13 under CI load, issue #636). Left to the runner's speed, a slow
- * enough account write runs the attempt-limited wait out (#647) — so the suite does
- * not leave it to the runner's speed: see {@link gateAccountWrite}.
+ * yet readable looks again, on a fixed schedule, until the winner's account write
+ * lands. No peer's progress is what it loses to — it is the winner's own few
+ * statements still in flight — so its attempt count says how long that write took,
+ * not how many callers there were (#636), and the suite holds it to no depth. That a
+ * redeemer waits at all is not left to the runner's speed: see
+ * {@link gateAccountWrite}.
  */
 const RESOLVE_WAIT_OPERATION = "verifyChallenge.resolveCustomer";
 
 /**
- * Empty `customers` lookups one wait attempt makes while the winner's account is
- * unreadable: the step's `getByEmail`, the `create`'s own claim-step lookup before
- * it is refused as a duplicate, and the re-read after that refusal. Each one finds
- * the claim, misses its account and falls through to the indexed query.
+ * The most times a redeemer's FIRST attempt can read the winner's account and miss:
+ * the step's `getByEmail`, and the `create`'s own claim-step lookup before it is
+ * refused. Any miss past these is a wait attempt looking for the account.
  */
-const LOOKUPS_PER_WAIT_ATTEMPT = 3;
+const MISSES_IN_FIRST_ATTEMPT = 2;
+
+/** The account write the issue measured: 9 of 12 redeems failed behind it (#647). */
+const SLOW_ACCOUNT_WRITE_MS = 600;
 
 /** A gate that is never opened by a wait fails the loop instead of hanging it. */
 const GATE_TIMEOUT_MS = 10_000;
@@ -81,15 +82,13 @@ interface AccountWriteGate {
 }
 
 /**
- * Hold the winner's account write until a peer is provably WAITING for it, and keep
- * every peer from re-reading while the write is landing.
+ * Hold the winner's account write until a peer is provably WAITING for it.
  *
  * This takes the runner's speed out of the get-or-create race. The write is let go
- * the moment one redeemer starts its SECOND wait attempt (its lookups exceed
- * {@link LOOKUPS_PER_WAIT_ATTEMPT}), so a retry is guaranteed rather than hoped for.
- * And from release until the write has landed, the lookups are held too: a redeemer
- * cannot spend attempts on an account that is still being written, however long the
- * write takes — which is the #647 limit a slow runner would otherwise hit.
+ * once one redeemer has read the unwritten account more often than a first attempt
+ * can ({@link MISSES_IN_FIRST_ATTEMPT}), so a retry is guaranteed rather than hoped
+ * for. The peers go on looking while the write lands: their wait is bounded by time
+ * (#647), so a slow landing does not run it out.
  *
  * `onCasAttempts` cannot be the release signal: it reports a step's depth when the
  * step FINISHES, and no waiting step can finish while the account write is held.
@@ -101,8 +100,7 @@ function gateAccountWrite(storage: StorageAccess): AccountWriteGate {
 	let byWait = false;
 	let open: (() => void) | undefined;
 	let gate = Promise.resolve();
-	let landed = Promise.resolve();
-	const lookups = new Map<number, number>();
+	const misses = new Map<number, number>();
 	const release = (fromWait: boolean): void => {
 		if (released) return;
 		released = true;
@@ -117,23 +115,19 @@ function gateAccountWrite(storage: StorageAccess): AccountWriteGate {
 			}
 			held++;
 			const timer = setTimeout(() => release(false), GATE_TIMEOUT_MS);
-			const written = gate.then(() => raw.compareAndSet(id, expectedRevision, data));
-			landed = written.then(
-				() => clearTimeout(timer),
-				() => clearTimeout(timer),
-			);
-			return written;
+			return gate
+				.then(() => raw.compareAndSet(id, expectedRevision, data))
+				.finally(() => clearTimeout(timer));
 		},
-		async query(options) {
-			if (released) await landed;
-			const result = await raw.query(options);
+		async get(id) {
+			const account = await raw.get(id);
 			const who = redeemer.getStore();
-			if (held > 0 && !released && who !== undefined && result.items.length === 0) {
-				const seen = (lookups.get(who) ?? 0) + 1;
-				lookups.set(who, seen);
-				if (seen > LOOKUPS_PER_WAIT_ATTEMPT) release(true);
+			if (who !== undefined && account === null) {
+				const missed = (misses.get(who) ?? 0) + 1;
+				misses.set(who, missed);
+				if (held > 0 && missed > MISSES_IN_FIRST_ATTEMPT) release(true);
 			}
-			return result;
+			return account;
 		},
 	});
 	return {
@@ -142,8 +136,7 @@ function gateAccountWrite(storage: StorageAccess): AccountWriteGate {
 			held = 0;
 			released = false;
 			byWait = false;
-			lookups.clear();
-			landed = Promise.resolve();
+			misses.clear();
 			gate = new Promise<void>((resolve) => {
 				open = resolve;
 			});
@@ -266,8 +259,7 @@ describe.skipIf(!PG_ENABLED)("customer email claim [postgres]", () => {
 				);
 				const ids = new Set<string>();
 				for (const result of verified) {
-					// A StorageContentionError here is the attempt-limited wait running out
-					// (#647) — the gate is meant to make that impossible in this shape.
+					// A StorageContentionError here is the wait for the account running out (#647).
 					expect(result, `loop ${String(loop)}: redeem (see #647)`).toMatchObject({ ok: true });
 					const answer = result as { ok: true; customerId: string };
 					ids.add(answer.customerId);
@@ -291,4 +283,49 @@ describe.skipIf(!PG_ENABLED)("customer email claim [postgres]", () => {
 			await fx.close();
 		}
 	}, 180_000);
+
+	test("N concurrent redeems outlast a slow account write, and none loses its link (#647)", async () => {
+		const EMAIL = email("slowaccount@example.com");
+		// 3 is the most production admits per address; 12 is the crowd the issue measured.
+		for (const N of [3, 12]) {
+			let slowed = 0;
+			const fx = await fresh(N + 4, N, (storage) => {
+				const raw = storage[CUSTOMERS_COLLECTION] as StorageCollection;
+				return withCollection(
+					storage,
+					CUSTOMERS_COLLECTION,
+					delegatingCollection(raw, {
+						async compareAndSet(id, expectedRevision, data) {
+							if (expectedRevision === null) {
+								slowed++;
+								await new Promise((resolve) => setTimeout(resolve, SLOW_ACCOUNT_WRITE_MS));
+							}
+							return raw.compareAndSet(id, expectedRevision, data);
+						},
+					}),
+				);
+			});
+			try {
+				const issued = [];
+				for (let i = 0; i < N; i++) {
+					const result = await fx.harness.verifier.issueChallenge(EMAIL);
+					if (!result.ok) throw new Error("the cap was widened for this shape");
+					issued.push(result);
+				}
+				const verified = await Promise.all(
+					issued.map((link) =>
+						settleOne(fx.harness.verifier.verifyChallenge(link.challengeId, link.token)),
+					),
+				);
+				const account = await fx.harness.customerStore.getByEmail(EMAIL);
+				expect(slowed, `N=${String(N)}: account writes slowed`).toBe(1);
+				expect(verified, `N=${String(N)}: every redeem`).toEqual(
+					issued.map(() => ({ ok: true, customerId: account?.id })),
+				);
+				expect(await fx.harness.customers.count(), `N=${String(N)}: documents`).toBe(1);
+			} finally {
+				await fx.close();
+			}
+		}
+	}, 60_000);
 });
