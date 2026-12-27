@@ -1354,7 +1354,11 @@ adds keep the cart scan moving; see "The sweep's bookmarks" below).
 
 `stranded-holds` is a one-off repair (#631): it reads the inventory until one whole pass releases
 nothing, then records `done` in its kv cursor (`cron:sweep:cursor:stranded-holds`) and costs one kv
-read a run from then on. Deleting that key starts it again. `coupon-recount` sets a
+read a run from then on. Deleting that key starts it again. `coupon-orphans` waits at an order that is
+past its hold until it expires, but only for an hour. Then it goes on to the others, keeps that order's
+coupon use, and logs `coupon-orphans ANOMALY` with the order ids as it runs, until they expire or are
+paid (#643). An `expiring order` line for the same id says why its expiry fails. Without one, the order
+is waiting its turn in an expiry backlog, or for its payment to be withdrawn. `coupon-recount` sets a
 coupon's use count back to the uses its redemptions hold when the two disagree (a release cut
 between its delete and its decrement leaves it one high); it corrects only on a second look, at
 least ten minutes after the first (each run rechecks the coupons it saw drift before walking on),
