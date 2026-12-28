@@ -53,6 +53,8 @@ export interface IdentityHarnessOptions {
 	maxCasAttempts?: number;
 	/** Observer for the attempt depth each step spent. */
 	onCasAttempts?: (operation: string, attempts: number) => void;
+	/** Replace the stores' backoff and wait sleeps, so a case need not spend them. */
+	sleep?: (ms: number) => Promise<void>;
 	/** Wrap the storage the STORES write through (fault injection). */
 	storageForStore?: StorageAccess;
 	/** Reuse another harness's clock, so a fault-injected twin shares its time. */
@@ -115,6 +117,7 @@ export function makeIdentityHarness(
 		clock,
 		maxCasAttempts: options.maxCasAttempts,
 		onCasAttempts: options.onCasAttempts,
+		sleep: options.sleep,
 	};
 	const customerStore = new EmdashCustomerStore({
 		...shared,

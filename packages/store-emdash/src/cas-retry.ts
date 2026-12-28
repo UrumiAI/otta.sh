@@ -57,7 +57,8 @@ import { isStorageSerializationError } from "./storage-access.js";
  * waits instead, and nothing about the invariants changes either way — a losing
  * writer never applies its update, and an exhausted budget is still a typed
  * retryable refusal rather than a wrong answer or a hung request. The worst-case
- * wall time is bounded by {@link CAS_MAX_DELAY_MS}, which caps each sleep at 50 ms.
+ * wall time is bounded by {@link CAS_MAX_DELAY_MS}, which caps each sleep at 50 ms
+ * (a step that sets its own `waitsMs` is bounded by their sum instead).
  *
  * A change to this number is a change to the contention budget: measure first (every
  * race suite records the maximum depth observed), then move it. The per-shape
@@ -166,6 +167,14 @@ export const CAS_RETRY: CasStep<never> = { done: false };
 export interface CasRetryOptions {
 	/** Override the ceiling. Defaults to {@link CAS_MAX_ATTEMPTS}. */
 	maxAttempts?: number;
+	/**
+	 * Fixed waits between attempts, in place of the jittered backoff, for a step that
+	 * waits for a peer to FINISH rather than one that lost a race. It sets the ceiling
+	 * too: one more attempt than there are waits, whatever `maxAttempts` says. So the
+	 * step waits at least their sum, however fast its reads are, and reads a bounded
+	 * number of times, however slow they are.
+	 */
+	waitsMs?: readonly number[];
 	/** Observer for the attempt depth actually spent — how contention is measured. */
 	onAttempts?: (operation: string, attempts: number) => void;
 	/** Injectable sleep (tests run without real backoff). */
@@ -192,7 +201,9 @@ export async function withCasRetry<T>(
 	step: (attempt: number) => Promise<CasStep<T>>,
 	options: CasRetryOptions = {},
 ): Promise<T> {
-	const maxAttempts = options.maxAttempts ?? CAS_MAX_ATTEMPTS;
+	const { waitsMs } = options;
+	const maxAttempts =
+		waitsMs === undefined ? (options.maxAttempts ?? CAS_MAX_ATTEMPTS) : waitsMs.length + 1;
 	const sleep = options.sleep ?? defaultSleep;
 	const random = options.random ?? Math.random;
 
@@ -216,7 +227,7 @@ export async function withCasRetry<T>(
 		}
 		if (attempt < maxAttempts) {
 			const ceiling = Math.min(CAS_BASE_DELAY_MS * 2 ** (attempt - 1), CAS_MAX_DELAY_MS);
-			await sleep(random() * ceiling);
+			await sleep(waitsMs?.[attempt - 1] ?? random() * ceiling);
 		}
 	}
 

@@ -366,7 +366,7 @@ export function consumedFor(consumedAt: string | null): ChallengeConsumed {
  */
 export interface ChallengeDoc {
 	readonly challengeId: string;
-	/** The address as branded, for the get-or-create on a successful verify. */
+	/** The address as branded, for the get-or-create on a redeem of a valid link. */
 	readonly email: Email;
 	/** The folded address — the throttle claim document this challenge holds a slot in. */
 	readonly emailLower: string;

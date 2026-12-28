@@ -9,7 +9,9 @@
  *   becomes a compare-and-set on the challenge document guarded on its revision,
  *   with `consumedAt` still absent on the document that revision was read from. A
  *   caller that loses that race re-reads and answers `CONSUMED`, which is exactly
- *   what the SQL's zero-rows-updated meant (ADR-0019 §7.17).
+ *   what the SQL's zero-rows-updated meant (ADR-0019 §7.17). It is the LAST
+ *   decision of a redeem, taken once the account is resolved, so a redeem that
+ *   fails before it has spent nothing (ADR-0049).
  * - **The prune.** `DELETE … WHERE consumed_at IS NOT NULL OR expires_at <= :now`
  *   becomes two bounded paged queries, because the filter algebra has no OR. The
  *   two arms overlap and the deletes deduplicate themselves: a document deleted by
@@ -59,7 +61,7 @@ import {
 	type CasStep,
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
-import { ChallengeIdCollisionError } from "./identity-errors.js";
+import { ChallengeIdCollisionError, isEmailRegistrationInFlightError } from "./identity-errors.js";
 import { ScanPageLimitError } from "./errors.js";
 import {
 	consumedFor,
@@ -82,6 +84,19 @@ export const DEFAULT_CHALLENGE_TTL_MS = 15 * 60 * 1000;
 /** Default per-address cap on live challenges, as the SQL adapter's default is. */
 export const DEFAULT_MAX_ACTIVE_CHALLENGES = 3;
 
+/**
+ * How long a redeem waits for a peer's account write, and how often it looks: three
+ * seconds in all (#647, ADR-0049).
+ *
+ * The wait is for the PEER's write to land, so it is bounded by time, not by how
+ * fast this redeem can re-read. It is also bounded in reads, because Workers Free
+ * allows 50 queries per invocation: one document after each wait, and the whole
+ * address lookup only after the last. Running out costs the shopper a
+ * second click, never the link, so the bound is how long a page may take to answer
+ * and not how slow a write may be.
+ */
+const ACCOUNT_WAITS_MS: readonly number[] = [50, 100, 200, 400, 750, 1500];
+
 /** The host clamps `limit` at 100, so a page larger than that is not askable. */
 const PRUNE_PAGE_SIZE = 100;
 
@@ -96,7 +111,7 @@ const MAX_PRUNE_PAGES = 1000;
 export interface EmdashCredentialVerifierOptions {
 	/** The collections the descriptor declared (`IDENTITY_COLLECTIONS`). */
 	storage: StorageAccess;
-	/** The store a successful verify get-or-creates the customer in. */
+	/** The store a redeem of a valid link get-or-creates the customer in. */
 	customerStore: CustomerStore;
 	/** Mints challenge ids and the emailed token. */
 	idGen: IdGen;
@@ -123,7 +138,11 @@ type ConsumeOutcome =
 	| { readonly kind: "invalid" }
 	| { readonly kind: "consumed" }
 	| { readonly kind: "expired" }
-	| { readonly kind: "admitted"; readonly email: Email; readonly emailLower: string };
+	| {
+			readonly kind: "admitted";
+			readonly customerId: CustomerId;
+			readonly emailLower: string;
+	  };
 
 /** Structural test for the domain's duplicate-email failure — survives a bridge. */
 function isDuplicateEmailError(err: unknown): boolean {
@@ -217,7 +236,18 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 	}
 
 	/**
-	 * Redeem a challenge once, then free its slot, then resolve the customer.
+	 * Prove the link, resolve the customer, consume the link, then free its slot.
+	 *
+	 * The ORDER is the guarantee (ADR-0049). Resolving the customer can fail or run
+	 * out of time — it writes an account, or waits for a peer that is writing it — and
+	 * the consume cannot be undone. So the consume comes last: a redeem that could not
+	 * resolve the account leaves the link as it found it, and "try again" is true.
+	 * What it can leave is an account with no session, which the next redeem of any
+	 * link to that address resolves to.
+	 *
+	 * Single use does not depend on that order. The consume is still the only way to
+	 * `ok: true`, and it is guarded on the revision the token was checked at, so of any
+	 * number of redeems of one link exactly one gets a customer back.
 	 *
 	 * The slot is released only AFTER the consume has committed — the same
 	 * un-embed-then-release ordering every claim in this package uses. Releasing
@@ -225,8 +255,8 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 	 * redeemable challenges.
 	 */
 	async verifyChallenge(challengeId: string, token: string): Promise<VerifyChallengeResult> {
-		const nowIso = this.#clock.now().toISOString();
 		const providedHash = await hashToken(token);
+		let customerId: CustomerId | undefined;
 		const outcome = await this.#cas<ConsumeOutcome>("verifyChallenge", async () => {
 			const current = await this.#challenges.getVersioned(challengeId);
 			if (current === null) return casDone<ConsumeOutcome>({ kind: "invalid" });
@@ -237,11 +267,16 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 				return casDone<ConsumeOutcome>({ kind: "invalid" });
 			}
 			if (doc.consumedAt !== null) return casDone<ConsumeOutcome>({ kind: "consumed" });
-			if (doc.expiresAt <= nowIso) return casDone<ConsumeOutcome>({ kind: "expired" });
+			if (this.#hasExpired(doc)) return casDone<ConsumeOutcome>({ kind: "expired" });
+			customerId ??= await this.#resolveCustomer(doc.email);
+			// Asked again, because the wait may have outlasted the link: a link is never
+			// consumed after its expiry.
+			if (this.#hasExpired(doc)) return casDone<ConsumeOutcome>({ kind: "expired" });
+			const consumedAt = this.#clock.now().toISOString();
 			const written = await this.#challenges.compareAndSet(challengeId, current.revision, {
 				...doc,
-				consumedAt: nowIso,
-				consumed: consumedFor(nowIso),
+				consumedAt,
+				consumed: consumedFor(consumedAt),
 			});
 			// A lost race here is a peer that consumed it: the next attempt reads the
 			// consumed document and answers `CONSUMED`, which is what the SQL's
@@ -249,7 +284,7 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 			return written.applied
 				? casDone<ConsumeOutcome>({
 						kind: "admitted",
-						email: doc.email,
+						customerId,
 						emailLower: doc.emailLower,
 					})
 				: CAS_RETRY;
@@ -259,7 +294,11 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 		if (outcome.kind === "consumed") return { ok: false, reason: "CONSUMED" };
 		if (outcome.kind === "expired") return { ok: false, reason: "EXPIRED" };
 		await this.#releaseSlot(outcome.emailLower, challengeId);
-		return { ok: true, customerId: await this.#resolveCustomer(outcome.email) };
+		return { ok: true, customerId: outcome.customerId };
+	}
+
+	#hasExpired(doc: ChallengeDoc): boolean {
+		return doc.expiresAt <= this.#clock.now().toISOString();
 	}
 
 	/**
@@ -404,32 +443,50 @@ export class EmdashCredentialVerifier implements CustomerCredentialVerifier {
 	}
 
 	/**
-	 * Get-or-create the account behind a redeemed address, resolving the create's own
-	 * duplicate race by re-reading.
+	 * Get-or-create the account behind a proven address, waiting for a peer that is
+	 * already creating it.
 	 *
-	 * The re-read is inside the bounded retry rather than after it, and that is not
-	 * cosmetic. The duplicate a concurrent registration raises can arrive BEFORE the
-	 * winner's account document is readable: the email claim refuses a second
-	 * registration from the moment it is taken, which is a moment before the account
-	 * behind it exists (the claim's abandon window, `emdash-customer-store.ts`). A
-	 * single re-read would then find nothing and surface a duplicate error for an
-	 * address this caller is legitimately logging into. So the step is re-run with the
-	 * package's own jittered backoff until the winner's account is readable, and only
-	 * an exhausted budget is reported — as the typed, retryable contention failure,
-	 * never as a duplicate.
+	 * The duplicate a concurrent registration raises can arrive BEFORE the winner's
+	 * account document is readable: the email claim refuses a second registration from
+	 * the moment it is taken, which is a moment before the account behind it exists
+	 * (the claim's abandon window, `emdash-customer-store.ts`). That refusal names the
+	 * account being written, so the wait looks for that one document, one read at a
+	 * time, on the {@link ACCOUNT_WAITS_MS} schedule.
+	 *
+	 * The last attempt starts over from the address, because the account waited for may
+	 * never come: a peer that failed gave the address back, and one that was overtaken
+	 * left it to another account. Only then is the wait reported as run out — as the
+	 * typed, retryable contention failure, never as a duplicate.
 	 */
 	async #resolveCustomer(email: Email): Promise<CustomerId> {
-		return this.#cas<CustomerId>("verifyChallenge.resolveCustomer", async () => {
-			const existing = await this.#customerStore.getByEmail(email);
-			if (existing !== null) return casDone(existing.id);
-			try {
-				return casDone((await this.#customerStore.create({ email })).id);
-			} catch (err) {
-				if (!isDuplicateEmailError(err)) throw err;
-				const raced = await this.#customerStore.getByEmail(email);
-				return raced === null ? CAS_RETRY : casDone(raced.id);
-			}
-		});
+		let pending: CustomerId | undefined;
+		return withCasRetry<CustomerId>(
+			"verifyChallenge.resolveCustomer",
+			async (attempt) => {
+				if (pending !== undefined && attempt <= ACCOUNT_WAITS_MS.length) {
+					const landed = await this.#customerStore.get(pending);
+					// The address is checked, as the full lookup checks it: this id came from a
+					// claim, and only an account that HOLDS the address may be signed in to.
+					return landed !== null && foldEmail(landed.email) === foldEmail(email)
+						? casDone(landed.id)
+						: CAS_RETRY;
+				}
+				const existing = await this.#customerStore.getByEmail(email);
+				if (existing !== null) return casDone(existing.id);
+				try {
+					return casDone((await this.#customerStore.create({ email })).id);
+				} catch (err) {
+					if (!isDuplicateEmailError(err)) throw err;
+					if (isEmailRegistrationInFlightError(err)) {
+						pending = err.pendingCustomerId;
+						return CAS_RETRY;
+					}
+					const raced = await this.#customerStore.getByEmail(email);
+					return raced === null ? CAS_RETRY : casDone(raced.id);
+				}
+			},
+			{ ...this.#retry, waitsMs: ACCOUNT_WAITS_MS },
+		);
 	}
 
 	#cas<T>(operation: string, step: () => Promise<CasStep<T>>): Promise<T> {

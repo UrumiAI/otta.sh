@@ -62,8 +62,9 @@ export const POST: APIRoute = async (context) => {
 		context.url,
 	);
 	if (result === null) return seeOther(context, LOGIN_PATH, SERVICE_UNAVAILABLE);
-	// Busy: the challenge was NOT consumed (a busy step writes nothing), so the
-	// emailed link still works — the 503 invites another click. The way back is
+	// Busy: another sign-in is still creating this address's account. The challenge
+	// is consumed only once the account is there (ADR-0049), so the emailed link
+	// still works — the 503 invites another click. The way back is
 	// the login page, never this URL: it must not carry the one-time token.
 	if (isBusyResult(result)) return busyResponse(LOGIN_PATH);
 	if (!result.ok) {

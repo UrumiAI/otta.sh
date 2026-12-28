@@ -56,7 +56,7 @@ import {
 } from "./cas-retry.js";
 import { collectionOf } from "./collection-of.js";
 import { ScanPageLimitError } from "./errors.js";
-import { CustomerIdCollisionError } from "./identity-errors.js";
+import { CustomerIdCollisionError, EmailRegistrationInFlightError } from "./identity-errors.js";
 import {
 	CUSTOMER_EMAILS_COLLECTION,
 	CUSTOMERS_COLLECTION,
@@ -389,10 +389,11 @@ export class EmdashCustomerStore implements CustomerStore {
 	 *    step's own retry finding its own write).
 	 * 2. **A claim no account holds, taken recently.** A registration is IN FLIGHT.
 	 *    Refuse as a duplicate — which is what it is about to become — and write
-	 *    nothing. This is the case that must NOT be treated as orphaned: "the holder
-	 *    is a moment from writing its account" and "the holder is gone" are the same
-	 *    document, and taking the claim from the first of those produces two accounts
-	 *    on one address. Re-asserting the revision before the account write closes
+	 *    nothing; the refusal names the id that account will have
+	 *    ({@link EmailRegistrationInFlightError}). This is the case that must NOT be
+	 *    treated as orphaned: "the holder is a moment from writing its account" and
+	 *    "the holder is gone" are the same document, and taking the claim from the
+	 *    first of those produces two accounts on one address. Re-asserting the revision before the account write closes
 	 *    the window down to two adjacent statements, but only the abandon window
 	 *    keeps a live holder from being overtaken at all (ADR-0019's rules (a) and
 	 *    (d): the owner's revision is the owner token, and the lease constant is an
@@ -436,7 +437,7 @@ export class EmdashCustomerStore implements CustomerStore {
 				// An unparseable timestamp counts as abandoned: no path in this store writes
 				// one, and refusing forever would strand the address with no way back.
 				if (!Number.isNaN(claimedAt) && age < this.#abandonAfterMs) {
-					throw new DuplicateCustomerEmailError(email);
+					throw new EmailRegistrationInFlightError(email, current.value.customerId as CustomerId);
 				}
 			}
 			const written = await this.#docs.emails.compareAndSet(
