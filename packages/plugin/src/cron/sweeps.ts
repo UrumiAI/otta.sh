@@ -5570,7 +5570,10 @@ async function releaseOrphanedRedemptions(
 	const walked = await walkWindow(window, budget, "coupon-orphans", async (item) => {
 		if (failure !== undefined) return "stop";
 		// Looked at above; the walk's overlap reads it again.
-		if (aside.has(item.id)) return;
+		if (aside.get(item.id)?.createdAt === item.data.createdAt) return;
+		// Or a later try of the same checkout, which claims under the same id (`sameClaim`):
+		// the one set aside is gone, and this one is judged like any other.
+		aside.delete(item.id);
 		let verdict: RedemptionVerdict;
 		try {
 			verdict = await judge(item.data);
@@ -5732,8 +5735,10 @@ async function recheckSetAside(
 			);
 		} catch (err) {
 			if (isSweepQueryCeilingError(err)) throw err;
+			// Named by its order, never by its own id: that ends in the checkout key, which
+			// holds the cart id (a bearer secret).
 			console.error(
-				`[otta] cron sweep coupon-orphans: redemption ${row.id} (order ${row.orderId}) could not be judged again; it waits an hour:`,
+				`[otta] cron sweep coupon-orphans: the redemption of order ${row.orderId} could not be judged again; it waits an hour:`,
 				err,
 			);
 			wait({ ...row, retryAt });

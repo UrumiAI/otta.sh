@@ -543,6 +543,52 @@ describe.each(DIALECTS.filter((entry) => entry.enabled))("on $dialect", ({ open 
 		expect(await held()).toEqual([]);
 	}, 120_000);
 
+	test("a claim made anew under the id of one waiting out its hour is judged by the walk", async () => {
+		// The storefront's checkout key: the same for every try of one cart, so each claim
+		// has the document id of the one before it.
+		const cart = "cart-5d1c";
+		const key = `checkout:${cart}`;
+		const claim = async (): Promise<CouponRedemptionDoc | null> =>
+			await collectionOf<CouponRedemptionDoc>(storage, COUPON_REDEMPTIONS_COLLECTION).get(
+				`${COUPON}:${key}`,
+			);
+		await redeem(key, "order-first", ago(3 * HOUR_MS));
+		const cursors = bookmarks();
+		const sweep = sweeper({ ...healthy(), reads: new Set(["order-first"]) }, cursors, PAID);
+		// Its order cannot be read, twice: set aside, then left alone for an hour.
+		expect(leg(await sweep(0)).ok).toBe(false);
+		expect(leg(await sweep(CADENCE))).toMatchObject({ ok: true, count: 0 });
+		const refused = errors.filter((line) => line.includes("could not be judged again"));
+		expect(refused).toHaveLength(1);
+		expect(refused[0]).toContain("order-first");
+		// A cart id is a bearer secret: no line names the claim, whose id ends in it.
+		expect(errors.join("\n")).not.toContain(cart);
+
+		// Within that hour the shopper tries again. One try fails to create its order and
+		// gives the use back; the next claims it again and dies before its order is written.
+		const first = await claim();
+		await coupons().release(first!.redemptionId);
+		expect(await usesCount()).toBe(0);
+		const minute = (n: number): Date => new Date(NOW.getTime() + n * MINUTE_MS);
+		await redeem(key, "order-second", minute(CADENCE + 1));
+		expect((await claim())?.createdAt).toBe(minute(CADENCE + 1).toISOString());
+		// A newer one, which takes the cursor past it: the walk sees it only once.
+		await orphan("newer", minute(2 * CADENCE - 1));
+
+		// Not before its grace.
+		expect(leg(await sweep(2 * CADENCE))).toMatchObject({ ok: true, count: 0 });
+		expect(await held()).toEqual([key, "newer"]);
+		// After it, while the first one's hour still runs; then on past that hour.
+		const freed = leg(await sweep(3 * CADENCE)).count;
+		const state = await cursors.read("state");
+		for (let run = 4; run <= 8; run++) await sweep(run * CADENCE);
+		expect(await held()).toEqual([]);
+		expect(await usesCount()).toBe(0);
+		expect(freed, "both in the first run that could").toBe(2);
+		// The first one was gone, so nothing stayed set aside for it.
+		expect(state).not.toContain("couponsSetAside");
+	}, 120_000);
+
 	describe("on Workers Free", () => {
 		/** Twelve paid orders' redemptions, which stay in the leg's query, then an orphan;
 		 *  before them, when `stuck`, an order that never leaves `pending`. How many ticks
