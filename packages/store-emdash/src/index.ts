@@ -364,8 +364,10 @@ export {
 export {
 	ChallengeIdCollisionError,
 	CustomerIdCollisionError,
+	EmailRegistrationInFlightError,
 	isChallengeIdCollisionError,
 	isCustomerIdCollisionError,
+	isEmailRegistrationInFlightError,
 } from "./identity-errors.js";
 export { hashToken, tokenHashEquals } from "./token-hash.js";
 export {

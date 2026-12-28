@@ -286,6 +286,213 @@ describeEachDialect("identity crash seams", (ctx) => {
 		expect((await live.verifier.issueChallenge(email("consume@example.com"))).ok).toBe(true);
 	});
 
+	// -- a redeem that waits for a peer's account (#647, ADR-0049) ---------------
+
+	const WAITING = email("waiting@example.com");
+
+	/** Two links for one never-seen address, and a peer redeeming the first whose
+	 *  account write is held: the address is claimed and no account is readable. */
+	const redeemStalledOnAccountWrite = async (live: IdentityHarness) => {
+		const [one, two] = [
+			await live.verifier.issueChallenge(WAITING),
+			await live.verifier.issueChallenge(WAITING),
+		];
+		if (!one.ok || !two.ok) throw new Error("both requests must be admitted");
+		const customers = collectionOf<CustomerDoc>(bound.storage, CUSTOMERS_COLLECTION);
+		const parked = parkCall(customers, isClaimWrite);
+		const stalled = crashing(
+			withCollection(bound.storage, CUSTOMERS_COLLECTION, parked.collection),
+			live,
+		);
+		const first = stalled.verifier.verifyChallenge(one.challengeId, one.token);
+		await parked.arrived;
+		return { one, two, first, release: () => parked.release() };
+	};
+
+	/** A redeemer over healthy storage whose every wait runs `sleep` instead. */
+	const redeemer = (live: IdentityHarness, sleep: (ms: number) => Promise<void>) =>
+		makeIdentityHarness(bound.storage, {
+			claimAbandonAfterMs: ABANDON_AFTER_MS,
+			clock: live.clock,
+			idPrefix: "peer-",
+			sleep,
+		});
+
+	test("a redeem that gives up waiting for a peer's account leaves its own link unspent", async () => {
+		const live = healthy();
+		const { two, first, release } = await redeemStalledOnAccountWrite(live);
+		const waits: number[] = [];
+		const waiting = redeemer(live, async (ms) => {
+			waits.push(ms);
+		});
+
+		const refused = await settleOne(waiting.verifier.verifyChallenge(two.challengeId, two.token));
+		expect(refused).toMatchObject({ code: "STORAGE_CONTENTION", retryable: true });
+		// The wait is bounded by time: it asked to sleep for seconds in total, in a
+		// handful of steps, whatever the storage calls between them took.
+		expect(waits.reduce((sum, ms) => sum + ms, 0)).toBeGreaterThanOrEqual(3000);
+		expect(waits.length).toBeLessThanOrEqual(6);
+		// "Retryable" is true: nothing was spent, and the slot is still the link's own.
+		expect((await live.challenges.get(two.challengeId))?.consumedAt).toBeNull();
+		expect(await live.slotsOf("waiting@example.com")).toContain(two.challengeId);
+
+		// Once the peer's account lands, the same link signs in, to the same account.
+		release();
+		const winner = await first;
+		if (!winner.ok) throw new Error("the peer's redeem must succeed");
+		expect(await waiting.verifier.verifyChallenge(two.challengeId, two.token)).toEqual({
+			ok: true,
+			customerId: winner.customerId,
+		});
+		expect(await waiting.verifier.verifyChallenge(two.challengeId, two.token)).toEqual({
+			ok: false,
+			reason: "CONSUMED",
+		});
+		expect(await live.customers.count()).toBe(1);
+	});
+
+	test("the account landing during the wait resolves both links to one customer", async () => {
+		const live = healthy();
+		const { two, first, release } = await redeemStalledOnAccountWrite(live);
+		let waits = 0;
+		const waiting = redeemer(live, async () => {
+			// The peer's write lands during the third wait.
+			if (++waits === 3) {
+				release();
+				await first;
+			}
+		});
+
+		const second = await waiting.verifier.verifyChallenge(two.challengeId, two.token);
+		expect(second).toEqual(await first);
+		expect(second.ok).toBe(true);
+		expect(waits).toBe(3);
+		expect(await live.customers.count()).toBe(1);
+	});
+
+	test("one link redeemed twice while its account is slow still signs in once", async () => {
+		const live = healthy();
+		const { one, first, release } = await redeemStalledOnAccountWrite(live);
+		const again = redeemer(live, async () => {
+			release();
+			await first;
+		});
+
+		const second = await again.verifier.verifyChallenge(one.challengeId, one.token);
+		release();
+		expect((await first).ok).toBe(true);
+		expect(second).toEqual({ ok: false, reason: "CONSUMED" });
+	});
+
+	test("a link that expires during the wait answers EXPIRED and is not spent", async () => {
+		const live = healthy();
+		const { two, first, release } = await redeemStalledOnAccountWrite(live);
+		const waiting = redeemer(live, async () => {
+			release();
+			await first;
+			live.advance(CHALLENGE_TTL_MS + 1);
+		});
+
+		expect(await waiting.verifier.verifyChallenge(two.challengeId, two.token)).toEqual({
+			ok: false,
+			reason: "EXPIRED",
+		});
+		expect((await live.challenges.get(two.challengeId))?.consumedAt).toBeNull();
+	});
+
+	test("an account written by a redeem that then died is the one its unspent link signs in to", async () => {
+		const live = healthy();
+		const link = await live.verifier.issueChallenge(WAITING);
+		if (!link.ok) throw new Error("the request must be admitted");
+		const customers = collectionOf<CustomerDoc>(bound.storage, CUSTOMERS_COLLECTION);
+		// "The process died AFTER this write": the account lands, the consume never runs.
+		const broken = failCall(customers, isClaimWrite, { mode: "after" });
+		const crashed = crashing(
+			withCollection(bound.storage, CUSTOMERS_COLLECTION, broken.collection),
+			live,
+		);
+		await expect(crashed.verifier.verifyChallenge(link.challengeId, link.token)).rejects.toThrow(
+			/injected crash/,
+		);
+		// The residue: an account nobody has signed in to, and a link that is unspent.
+		const left = await live.customerStore.getByEmail(WAITING);
+		expect(left?.emailVerifiedAt).toBeNull();
+		expect((await live.challenges.get(link.challengeId))?.consumedAt).toBeNull();
+
+		expect(await live.verifier.verifyChallenge(link.challengeId, link.token)).toEqual({
+			ok: true,
+			customerId: left?.id,
+		});
+		expect(await live.customers.count()).toBe(1);
+	});
+
+	test("a claim that names another address's account never signs its waiter in to it", async () => {
+		const live = healthy();
+		const other = await live.customerStore.create({ email: email("other@example.com") });
+		const link = await live.verifier.issueChallenge(WAITING);
+		if (!link.ok) throw new Error("the request must be admitted");
+		// No store path writes this: it is what a colliding id source, or a corrupt
+		// claim, would leave. The account it names is readable, and is somebody else's.
+		await live.emailClaims.put("waiting@example.com", {
+			emailLower: "waiting@example.com",
+			customerId: other.id,
+			claimedAt: live.now(),
+		});
+
+		const waiting = redeemer(live, async () => undefined);
+		expect(
+			await settleOne(waiting.verifier.verifyChallenge(link.challengeId, link.token)),
+		).toMatchObject({ code: "STORAGE_CONTENTION" });
+		// Once the claim's lease lapses the address registers its own account.
+		const later = makeIdentityHarness(bound.storage, {
+			claimAbandonAfterMs: 0,
+			clock: live.clock,
+			idPrefix: "later-",
+		});
+		const own = await later.verifier.verifyChallenge(link.challengeId, link.token);
+		if (!own.ok) throw new Error("the link is unspent, so it must sign in");
+		expect(own.customerId).not.toBe(other.id);
+	});
+
+	test("a peer that failed gives the address back, and the waiting redeem registers it", async () => {
+		const live = healthy();
+		const [one, two] = [
+			await live.verifier.issueChallenge(WAITING),
+			await live.verifier.issueChallenge(WAITING),
+		];
+		if (!one.ok || !two.ok) throw new Error("both requests must be admitted");
+		// The peer took the address, then failed: its account write never happens, and
+		// its release is held until the other redeem is waiting.
+		const customers = collectionOf<CustomerDoc>(bound.storage, CUSTOMERS_COLLECTION);
+		const claims = collectionOf<CustomerEmailDoc>(bound.storage, CUSTOMER_EMAILS_COLLECTION);
+		const held = parkCall(claims, isRelease);
+		const failing = crashing(
+			withCollection(
+				withCollection(
+					bound.storage,
+					CUSTOMERS_COLLECTION,
+					failCall(customers, isClaimWrite, { mode: "instead" }).collection,
+				),
+				CUSTOMER_EMAILS_COLLECTION,
+				held.collection,
+			),
+			live,
+		);
+		const first = settleOne(failing.verifier.verifyChallenge(one.challengeId, one.token));
+		await held.arrived;
+		const waiting = redeemer(live, async () => {
+			held.release();
+			await first;
+		});
+
+		const second = await waiting.verifier.verifyChallenge(two.challengeId, two.token);
+		expect(String(await first)).toMatch(/injected crash/);
+		expect(second.ok).toBe(true);
+		// The failed peer's link is still good, and leads to the account that exists.
+		expect(await live.verifier.verifyChallenge(one.challengeId, one.token)).toEqual(second);
+		expect(await live.customers.count()).toBe(1);
+	});
+
 	// -- address ownership under contention ------------------------------------
 
 	test("an address update that loses its revision re-checks ownership rather than resurrecting the address", async () => {

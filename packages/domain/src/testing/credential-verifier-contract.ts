@@ -35,7 +35,8 @@ async function issue(
 /**
  * The reusable magic-link `CustomerCredentialVerifier` behavioral spec (§4/5.2):
  * issue → verify round trip (get-or-creates the customer), wrong/expired/
- * consumed token rejection (guards magic-link URL replay), the per-email
+ * consumed token rejection (guards magic-link URL replay), a failed redeem
+ * leaving the link unspent, the per-email
  * rate-limit window, and the consumed/expired-row prune (review round H1).
  */
 export function credentialVerifierContract(
@@ -86,6 +87,42 @@ export function credentialVerifierContract(
 			const { challengeId, token } = await issue(verifier, EMAIL);
 			const first = await verifier.verifyChallenge(challengeId, token);
 			expect(first.ok).toBe(true);
+			expect(await verifier.verifyChallenge(challengeId, token)).toEqual({
+				ok: false,
+				reason: "CONSUMED",
+			});
+		});
+
+		test("two redeems of one link at once: exactly one succeeds, the other is CONSUMED", async () => {
+			const { verifier } = await makeHarness();
+			const { challengeId, token } = await issue(verifier, EMAIL);
+			const results = await Promise.all([
+				verifier.verifyChallenge(challengeId, token),
+				verifier.verifyChallenge(challengeId, token),
+			]);
+			expect(results.filter((r) => r.ok)).toHaveLength(1);
+			expect(results.filter((r) => !r.ok)).toEqual([{ ok: false, reason: "CONSUMED" }]);
+		});
+
+		test("a redeem that could not resolve the account does not spend the link (#647)", async () => {
+			const { verifier, customerStore } = await makeHarness();
+			const { challengeId, token } = await issue(verifier, EMAIL);
+			// The account write fails once, as a storage fault would make it.
+			const create = customerStore.create.bind(customerStore);
+			customerStore.create = async () => {
+				throw new Error("the account write failed");
+			};
+			await expect(verifier.verifyChallenge(challengeId, token)).rejects.toThrow(
+				"the account write failed",
+			);
+			customerStore.create = create;
+
+			// The same link signs the shopper in, once.
+			const retried = await verifier.verifyChallenge(challengeId, token);
+			expect(retried).toEqual({
+				ok: true,
+				customerId: (await customerStore.getByEmail(EMAIL))?.id,
+			});
 			expect(await verifier.verifyChallenge(challengeId, token)).toEqual({
 				ok: false,
 				reason: "CONSUMED",
