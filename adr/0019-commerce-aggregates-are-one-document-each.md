@@ -1848,3 +1848,31 @@ worst case for each is 34 calls, as it was for the Free preset alone.
 there the cadence state is saved every minute, about 950 more rows a day than an idle store. With the
 bookmarks unreadable there is no place to resume from, so holds behind a long run of such adds wait
 for them to come back. No migration: both fields are optional, and an older release ignores them.
+
+## Amendment 2026-12-27 — one order stuck `pending` does not hold up `coupon-orphans`
+
+**An order that never expires no longer blocks the store (#643).** Decision 6 of the 2026-10-03
+amendment has the leg stop at a redemption whose order is `pending` past its hold, until the expiry has
+flipped it. When that flip failed every time, no orphaned redemption after it was ever freed. The leg
+now waits for an hour past the hold, the expiry's longest back-off. After that it sets the redemption
+aside and walks on. A redemption that throws when it is judged is set aside at once: the run still
+fails, but the next one starts after it.
+
+**Setting aside releases nothing.** Every run reads the orders of the redemptions set aside in one
+batch. One still `pending` keeps its use, since it may yet be paid, and is reported as an anomaly. Any
+other is judged as usual. If that throws again, it waits an hour, so it cannot use up every run. When the
+batch cannot be read, they are judged one at a time, and each then waits an hour.
+
+**The leg's stored cursor stays before the oldest one set aside.** The list, and how far the walk really
+is, are in the cadence state (`couponsSetAside`), which every tick reads and writes anyway. If it is
+lost, or an older release drops it, the walk starts again from the stored cursor and finds the same
+redemptions. An older release stops at the first of them, as it always did. No migration.
+
+*Rejected: moving the cursor past the order and trusting the expiry to give the coupon back.* The expiry
+skips a release its tick cannot afford (#621), and this leg is what makes up for that. *Rejected: walking
+on but holding the cursor back*, as for an order inside its hold (#621). That is bounded by the hold. Here
+it is not, and on Free the walk would read the same first rows every run and never reach the rest.
+
+**Accepted costs.** While anything is set aside a run makes one call more, and a second when one of those
+orders has moved on. At most 50 are set aside. Past that the walk stops and says so. Losing the list means
+walking again from the oldest one, two or three redemptions a tick on Free.
