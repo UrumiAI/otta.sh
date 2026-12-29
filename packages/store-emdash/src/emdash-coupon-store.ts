@@ -217,6 +217,15 @@ export const BUMP_WAIT_MAX_DELAY_MS = 1_000;
  */
 export const BUMP_WAIT_MAX_READS = CAS_MAX_ATTEMPTS;
 
+/**
+ * The storage calls a release makes from its guarded delete on, when the redemption had
+ * consumed a use: the delete, the decrement, and room to send the decrement once more,
+ * as Postgres makes the storage guard do when it cannot read the coupon's document
+ * until that is repaired (`well-formed-storage.ts`), or when it aborts the statement.
+ * SQLite and D1 need two.
+ */
+const RELEASE_COMMIT_CALLS = 3;
+
 /** What a same-key wait's attempt count counts, for its contention error. */
 const WAIT_UNIT = "reads waiting on the same key's owner";
 
@@ -247,6 +256,18 @@ export interface EmdashCouponStoreOptions {
 	 * owner's lease lapses. Must be a finite number above zero.
 	 */
 	bumpWaitMs?: number;
+	/**
+	 * Called right before each guarded delete of a redemption whose use a release must
+	 * then give back, with the storage calls to keep for the release from there on (the
+	 * delete included). Throwing stops the release before the delete: the redemption
+	 * still holds its use, `usesCount` still counts it, and a later release finishes the
+	 * job (the customer's own slot is free already, as after any release cut there). For
+	 * a caller that can be cut off between two calls (the cron tick's query budget,
+	 * #642): cut between the delete and the decrement, the use would stay counted with
+	 * nothing left to release. A release that owes no decrement does not call it.
+	 * Default: a release always goes on.
+	 */
+	beforeReleaseDelete?: (calls: number) => void;
 }
 
 /**
@@ -282,6 +303,7 @@ export class EmdashCouponStore implements CouponStore {
 	readonly #maxListPages: number;
 	readonly #bumpLeaseMs: number;
 	readonly #bumpWaitMs: number;
+	readonly #beforeReleaseDelete: ((calls: number) => void) | undefined;
 
 	constructor(options: EmdashCouponStoreOptions) {
 		this.#coupons = collectionOf<CouponDoc>(options.storage, COUPONS_COLLECTION);
@@ -305,6 +327,7 @@ export class EmdashCouponStore implements CouponStore {
 		this.#maxListPages = options.maxListPages ?? MAX_LIST_PAGES;
 		this.#bumpLeaseMs = options.bumpLeaseMs ?? COUPON_BUMP_LEASE_MS;
 		this.#bumpWaitMs = options.bumpWaitMs ?? this.#bumpLeaseMs + BUMP_WAIT_MAX_DELAY_MS;
+		this.#beforeReleaseDelete = options.beforeReleaseDelete;
 		// A NaN or infinite budget would never be reached, and the wait would run until
 		// the read ceiling; a zero or negative one would never wait at all.
 		if (!Number.isFinite(this.#bumpWaitMs) || this.#bumpWaitMs <= 0) {
@@ -1229,6 +1252,12 @@ export class EmdashCouponStore implements CouponStore {
 	 * and it is COMPLETED first rather than guessed at — so a release can never
 	 * delete an applied redemption without giving its use back.
 	 *
+	 * The delete is the point of no return: before it, a release cut short is simply not
+	 * done, and after it the decrement is owed with no record left to say so. So a caller
+	 * that may be cut is asked right there, each time the delete is tried
+	 * (`beforeReleaseDelete`, #642), not before the release: the slot's retries and the
+	 * settling of a `bumping` key come first and have no fixed cost.
+	 *
 	 * Returns whether THIS call was the one that deleted the record.
 	 */
 	async #releaseClaim(docId: string, doc: CouponRedemptionDoc): Promise<boolean> {
@@ -1239,6 +1268,7 @@ export class EmdashCouponStore implements CouponStore {
 		const deleted = await this.#cas<boolean>("releaseCoupon", async () => {
 			const current = await this.#redemptions.getVersioned(docId);
 			if (current === null) return casDone(false);
+			if (consumed) this.#beforeReleaseDelete?.(RELEASE_COMMIT_CALLS);
 			const written = await this.#redemptions.compareAndDelete(docId, current.revision);
 			return written.applied ? casDone(true) : CAS_RETRY;
 		});
