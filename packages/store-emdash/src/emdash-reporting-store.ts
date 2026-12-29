@@ -127,6 +127,7 @@ import {
 	type StorageCollection,
 	type Versioned,
 	type WhereClause,
+	type WhereValue,
 } from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so that is the page every scan here reads. */
@@ -1251,12 +1252,30 @@ export class EmdashReportingStore implements ReportingStore {
 	 * Closed days before `beforeDay` whose product lines need building, NEWEST first —
 	 * so the trailing year a report reads is built before older history: the dirty ones,
 	 * then the never-built ones (the upgrade backfill). At most `limit`, in at most two
-	 * queries, each served by the `(productsDirty, date)` index. An unbuildable day
-	 * (`PRODUCTS_UNBUILDABLE`) is not listed.
+	 * queries, each served by the `(productsDirty, date)` index, so a run reads the stale
+	 * days and not the built ones. An unbuildable day (`PRODUCTS_UNBUILDABLE`) is not
+	 * listed.
 	 *
 	 * `notBefore` (a `YYYY-MM-DD`) leaves out days before it: the history floor past which
 	 * no report reads lines worth building. `unbuilt: false` lists only the dirty days —
 	 * what the sweep asks for once the day's backfill allowance is spent.
+	 *
+	 * Both queries are shaped for that index (issue #668; `reporting-index-plan.test.ts`
+	 * pins the plans, whatever order the store's indexes were created in):
+	 *
+	 * - **The dirty flag is asked for as `{ in: [1, "1"] }`.** The stored flag is the
+	 *   number `1`, but the host compares a number, or a list of only numbers, through a
+	 *   type guard no expression index matches. A list that also holds a string is compared
+	 *   unguarded, which the index serves. SQLite matches the number and Postgres, which
+	 *   compares the extracted text, the string. Nothing stored changes, so older builds
+	 *   and rows are unaffected.
+	 * - **The floor is applied to the page, not in the query.** With a bound on both ends,
+	 *   SQLite (no statistics) estimates the `date` index as good as this one and picks by
+	 *   creation order: on a store that added this index in an upgrade it took `date` and
+	 *   read every day in the range. The page is newest first, so its days from the floor
+	 *   on are exactly what the floor in the query would have returned. The cost is that a
+	 *   stale day before the floor is read and dropped on every run, until the sweep's
+	 *   verifier, whose walk has no floor, comes round to it and builds it.
 	 */
 	async staleProductDays(
 		beforeDay: string,
@@ -1264,19 +1283,17 @@ export class EmdashReportingStore implements ReportingStore {
 		options: { notBefore?: string; unbuilt?: boolean } = {},
 	): Promise<string[]> {
 		const days = new Set<string>();
-		const date =
-			options.notBefore === undefined
-				? { lt: beforeDay }
-				: { gte: options.notBefore, lt: beforeDay };
-		for (const dirty of options.unbuilt === false ? [1] : [1, null]) {
+		const floor = options.notBefore ?? "";
+		const dirty: WhereValue = { in: [1, "1"] };
+		for (const productsDirty of options.unbuilt === false ? [dirty] : [dirty, null]) {
 			if (days.size >= limit) break;
 			const page = await this.#daily.query({
-				where: { productsDirty: dirty, date },
+				where: { productsDirty, date: { lt: beforeDay } },
 				orderBy: { date: "desc" },
 				limit: Math.min(PAGE_SIZE, limit),
 			});
 			for (const { data } of page.items) {
-				if (days.size < limit) days.add(data.date);
+				if (data.date >= floor && days.size < limit) days.add(data.date);
 			}
 		}
 		return [...days].toSorted().toReversed();

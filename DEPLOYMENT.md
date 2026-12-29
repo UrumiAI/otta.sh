@@ -1488,9 +1488,11 @@ read from their orders. On Paid there is no daily cap and no held day; the backf
 ten days a run, most minutes, while it has work. **On Free, deploy right after 00:00 UTC**, and
 never after a sale. A large Postgres store should deploy at a quiet hour.
 
-The dirty-day listing cannot use an index (EmDash compares numbers through a type guard no
-expression index matches). So each refresh run reads the day documents of those 800 days, up to
-800 per currency. That counts against rows read (5 million a day on Free), not rows written. A day
+Each refresh run lists the days still to build in two queries, the dirty days and the never-built
+ones, through the `(productsDirty, date)` index. So it reads those days (any older than 800
+days too, which it then leaves out) and not the built ones. In a store where that index is not built
+yet, each of the two reads every day document the store has, one per currency per day, through the
+`date` index. That counts against rows read (5 million a day on Free), not rows written. A day
 the sweep can never build in one tick is marked unbuildable, logged once as `reporting <day>: too
 many orders to build its top-products lines`, and read from its orders from then on. On Free that
 is a current-shape day of more than 500 orders. A legacy-shape day (stored before the guarded

@@ -52,6 +52,8 @@ const PRODUCTS = [
 /** Far enough ahead that every seeded day is closed, for the refresh's own lists. */
 const FUTURE_DAY = "2100-01-01";
 
+const newestFirst = (days: ReadonlySet<string>): string[] => [...days].toSorted().toReversed();
+
 /** The ranges every case is asked over. */
 const RANGES: readonly { name: string; range: DateRange }[] = [
 	{
@@ -950,6 +952,55 @@ describeEachDialect("EmdashReportingStore month cache: the review's holes (#572)
 			await oneOrder(h, `nf${String(i)}`, "paid", `${day}T10:00:00.000Z`);
 		}
 		expect(await h.store.staleProductDays(FUTURE_DAY, 2)).toEqual(["2026-05-05", "2026-04-04"]);
+	});
+
+	test("the stale-day listing is the dirty days, then the never-built, newest first, from the floor on (#668)", async () => {
+		const h = makeReportingHarness(bound.storage);
+		// Every flag a stored document can hold, a second currency on every third day (with
+		// a flag of its own), and a floor and a limit that cut the list at each place.
+		const flags = [0, 1, undefined, PRODUCTS_UNBUILDABLE, null, 0, 1];
+		const docs = Array.from({ length: 40 }, (_, i) => {
+			const date = new Date(Date.UTC(2026, 3, 1 + i)).toISOString().slice(0, 10);
+			return (i % 3 === 0 ? ["USD", "EUR"] : ["USD"]).map((currency, c) => ({
+				currency,
+				date,
+				flag: flags[(i + c) % flags.length],
+			}));
+		}).flat();
+		for (const { currency, date, flag } of docs) {
+			await dailyRaw().put(`${currency}:${date}`, {
+				currency,
+				date,
+				epoch: 1,
+				seq: 0,
+				...(flag === undefined ? {} : { productsDirty: flag as number }),
+			});
+		}
+		const listed = (matches: (flag: unknown) => boolean, from: string, limit: number): string[] =>
+			docs
+				.filter(({ date, flag }) => matches(flag) && date >= from && date < "2026-05-06")
+				.map(({ date }) => date)
+				.toSorted()
+				.toReversed()
+				.slice(0, limit);
+		for (const from of ["2026-04-01", "2026-04-12", "2026-05-03", "2026-05-06"]) {
+			for (const limit of [1, 4, 10, 100]) {
+				const dirty = new Set(listed((flag) => flag === 1, from, limit));
+				const both = new Set(dirty);
+				if (dirty.size < limit) {
+					for (const day of listed((flag) => flag === undefined || flag === null, from, limit)) {
+						if (both.size < limit) both.add(day);
+					}
+				}
+				const options = { notBefore: from };
+				expect(await h.store.staleProductDays("2026-05-06", limit, options)).toEqual(
+					newestFirst(both),
+				);
+				expect(
+					await h.store.staleProductDays("2026-05-06", limit, { ...options, unbuilt: false }),
+				).toEqual(newestFirst(dirty));
+			}
+		}
 	});
 
 	test("the verifier's walk: months and days in order after a cursor, and none past the end", async () => {

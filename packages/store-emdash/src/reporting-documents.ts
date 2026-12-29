@@ -87,10 +87,10 @@ export const REPORTING_COLLECTIONS: Readonly<Record<string, ReportingCollectionI
 		// would plan `{ productsDirty: null, date < X } ORDER BY date DESC LIMIT 10` on the
 		// date range alone and read every day document in it, built or not; the composite
 		// reads only the unbuilt ones (`reporting-index-plan.test.ts` pins the plans). The
-		// dirty page (`productsDirty: 1`, a number) cannot use it — the host's numeric type
-		// guard matches no expression index — and is bounded by the sweep's history floor.
-		// Its fields are queryable on their own: the host folds a composite into the
-		// allow-list field by field.
+		// declaration is not enough on its own: a filter on the bare number `1`, or one that
+		// bounds `date` at both ends, can miss the index — see `staleProductDays` for the
+		// shape that uses it. Its fields are queryable on their own: the host folds a
+		// composite into the allow-list field by field.
 		[REPORTING_DAILY_COLLECTION]: { indexes: ["currency", "date", ["productsDirty", "date"]] },
 		// `(appliedAt, date)` (issue #572): a month rebuild counts the month's claims still
 		// unstamped (`appliedAt: null` over the month's dates) — events that may not have
