@@ -33,6 +33,17 @@ function spendToCeiling(budget: TickBudget): number {
 	}
 }
 
+/** Whether `requireCalls` promises the next `calls` calls. */
+function admits(budget: TickBudget, calls: number): boolean {
+	try {
+		budget.requireCalls(calls);
+		return true;
+	} catch (err) {
+		expect(err).toBeInstanceOf(SweepQueryCeilingError);
+		return false;
+	}
+}
+
 /** Reach the ceiling, then open the largest window and spend all of it; then finish the
  *  legs and make the state write. Every one of those calls must be admitted. */
 function worstCase(queries: number): number {
@@ -62,6 +73,37 @@ describe("a tick's worst case against its configured budget", () => {
 			expect(COMMIT_WINDOW_EXEMPT_BUDGET).toBe(30);
 			expect(worstCase(queries)).toBe(30 + MAX_COMMIT_WINDOW);
 			expect(30 + MAX_COMMIT_WINDOW).toBeLessThanOrEqual(50 - 16);
+		},
+	);
+});
+
+describe("asking for calls that must not be cut (#642)", () => {
+	test.each([8, 30, 31, 33, 34, 40])(
+		"budget %i: it promises exactly the calls the counter then admits, window open or not",
+		(queries) => {
+			for (const window of [0, 1, MAX_COMMIT_WINDOW]) {
+				for (let spent = 0; spent <= queries + MAX_COMMIT_WINDOW; spent++) {
+					// Spent inside the window too, so a part-used one is asked as well.
+					const spend = (): TickBudget | undefined => {
+						const budget = tickOf(queries);
+						budget.allowCommit(window);
+						try {
+							for (let i = 0; i < spent; i++) budget.countQuery();
+						} catch {
+							return undefined;
+						}
+						return budget;
+					};
+					const asked = spend();
+					const counted = spend();
+					if (asked === undefined || counted === undefined) break;
+					const left = spendToCeiling(counted) - spent;
+					const label = `window ${String(window)}, ${String(spent)} spent`;
+					expect(admits(asked, left), label).toBe(true);
+					expect(admits(asked, left + 1), label).toBe(false);
+					expect(asked.queriesUsed(), "asking makes no call").toBe(spent);
+				}
+			}
 		},
 	);
 });

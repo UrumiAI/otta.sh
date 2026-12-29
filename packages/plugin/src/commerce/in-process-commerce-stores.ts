@@ -79,12 +79,15 @@ import type { StorageAccess as AdapterStorageAccess } from "@urumi.ai/otta-store
 import type { PluginContext, StorageAccess as PluginStorageAccess } from "../types.js";
 import { LOGIN_LINK_TTL_MS } from "../storefront/login-link.js";
 
-/** Test-facing overrides. A deploy passes none of them. */
+/** Overrides. A request passes none of them. */
 export interface InProcessCommerceStoresOptions {
 	/** Deterministic time, for a suite that pins deadlines. Default: real time. */
 	clock?: Clock;
 	/** Deterministic ids, for a suite that pins them. Default: WebCrypto UUIDs. */
 	idGen?: IdGen;
+	/** The cron sweep's: refuse a coupon release its tick cannot finish, right before
+	 *  the release's delete (`EmdashCouponStoreOptions.beforeReleaseDelete`, #642). */
+	beforeCouponReleaseDelete?: (calls: number) => void;
 }
 
 /**
@@ -199,7 +202,12 @@ export function createInProcessCommerceStores(
 			reporting: reportingStore,
 		}),
 		orderNotesStore: new EmdashOrderNotesStore({ storage, idGen, clock }),
-		couponStore: new EmdashCouponStore({ storage, idGen, clock }),
+		couponStore: new EmdashCouponStore({
+			storage,
+			idGen,
+			clock,
+			beforeReleaseDelete: options.beforeCouponReleaseDelete,
+		}),
 		entitlementStore: new EmdashEntitlementStore({ storage, idGen, clock }),
 		paymentEventStore: new EmdashPaymentEventStore({ storage }),
 		customerStore,

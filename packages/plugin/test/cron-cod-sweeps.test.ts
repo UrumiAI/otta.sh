@@ -17,6 +17,7 @@ import {
 	cancelUnpaidOfflineOrders,
 	cents,
 	currency,
+	customerId as toCustomerId,
 	NOOP_LOGGER,
 	idempotencyKey,
 	offlinePaymentRef,
@@ -26,7 +27,13 @@ import {
 	sku as toSku,
 	type OrderState,
 } from "@urumi.ai/otta-domain";
-import { EmdashCouponStore, uuidIdGen, type StorageAccess } from "@urumi.ai/otta-store-emdash";
+import {
+	collectionOf,
+	COUPON_REDEMPTIONS_COLLECTION,
+	EmdashCouponStore,
+	uuidIdGen,
+	type StorageAccess,
+} from "@urumi.ai/otta-store-emdash";
 import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -42,6 +49,7 @@ import {
 	DAY_MS,
 	HOUR_MS,
 	memoryCursors,
+	racingSlots,
 	recordingSender,
 	sweepContext,
 } from "./cron-sweep-fixtures.js";
@@ -78,7 +86,10 @@ async function placeCodOrder(
 	storage: StorageAccess,
 	tag: string,
 	createdAt: Date,
-	options: { coupon?: { id: string; code: string }; state?: OrderState } = {},
+	options: {
+		coupon?: { id: string; code: string; customerId?: string };
+		state?: OrderState;
+	} = {},
 ): Promise<{ id: string; sku: string }> {
 	const s = adapters(storage, createdAt);
 	const sku = `COD-${tag}`;
@@ -101,6 +112,9 @@ async function placeCodOrder(
 		idempotencyKey: idempotencyKey(`create-${tag}`),
 		holdExpiresAt,
 		buyerRef: `buyer-${tag}@example.test`,
+		...(options.coupon?.customerId === undefined
+			? {}
+			: { customerId: toCustomerId(options.coupon.customerId) }),
 		paymentMethod: "cod",
 		offlineClientKey: `client-${tag}`,
 		lines: [
@@ -127,6 +141,9 @@ async function placeCodOrder(
 			couponId: options.coupon.id,
 			orderId: toOrderId(id),
 			idempotencyKey: idempotencyKey(`create-${tag}`),
+			...(options.coupon.customerId === undefined
+				? {}
+				: { customerId: toCustomerId(options.coupon.customerId) }),
 			createdAt: createdAt.toISOString(),
 		});
 		if (!redeemed.ok) throw new Error(`could not redeem: ${redeemed.reason}`);
@@ -156,7 +173,12 @@ function coupons(storage: StorageAccess, at: Date): EmdashCouponStore {
 	return new EmdashCouponStore({ storage, idGen: uuidIdGen, clock: adapters(storage, at).clock });
 }
 
-async function seedCoupon(storage: StorageAccess, id: string, code: string): Promise<void> {
+async function seedCoupon(
+	storage: StorageAccess,
+	id: string,
+	code: string,
+	maxUsesPerCustomer: number | null = null,
+): Promise<void> {
 	await coupons(storage, NOW).create({
 		id,
 		code,
@@ -169,7 +191,7 @@ async function seedCoupon(storage: StorageAccess, id: string, code: string): Pro
 		startsAt: new Date(NOW.getTime() - 60 * DAY_MS).toISOString(),
 		expiresAt: new Date(NOW.getTime() + 60 * DAY_MS).toISOString(),
 		maxUses: 10,
-		maxUsesPerCustomer: null,
+		maxUsesPerCustomer,
 	});
 }
 
@@ -330,6 +352,59 @@ describe("cod-auto-cancel's coupon release is begun only with room for the cance
 		// once the release returns put a coupon order out of a Free tick's reach.
 		expect(freeCancelled).toBe(true);
 	});
+});
+
+describe("cod-auto-cancel's coupon release stopped before its delete (#642)", () => {
+	test("the order is not cancelled while its redemption still holds the use; a later run frees and cancels it", async () => {
+		// The release is begun with room for the whole cancel behind it, so only a long run
+		// of lost slot writes reaches the ceiling inside it. One that stopped must not pass
+		// for one that found nothing: the order would be cancelled still holding its use,
+		// and `coupon-orphans` may have walked past it already.
+		let deferred = 0;
+		for (let budget = 30; budget <= 40; budget++) {
+			const { storage } = await makeSqliteStorage(commerceStorageLayout());
+			await seedCoupon(storage, "coupon-busy", "CODBUSY", 1);
+			const order = await placeCodOrder(storage, "busy", new Date(NOW.getTime() - 20 * DAY_MS), {
+				coupon: { id: "coupon-busy", code: "CODBUSY", customerId: "cust-busy" },
+			});
+			const races = { left: 11, lost: 0 };
+			const raced = racingSlots(storage, races);
+			const cursors = memoryCursors();
+			const read = async () => ({
+				state: (await adapters(storage, NOW).orderStore.getById(toOrderId(order.id)))?.state,
+				uses: (await coupons(storage, NOW).findById("coupon-busy"))?.usesCount,
+				held: (
+					await collectionOf(storage, COUPON_REDEMPTIONS_COLLECTION).query({
+						where: { holdsUse: "yes" },
+					})
+				).items.length,
+			});
+			const run = async (on: StorageAccess, at: number, queryBudget: number) =>
+				await runCommerceSweeps(
+					sweepContext(on, undefined, { [BACKGROUND_WORK_KEY]: queryBudget }),
+					SWEEP_TASK_NAME,
+					{ cursors, emailSender: recordingSender([]), now: new Date(at), queryBudget },
+				);
+			// The first tick that begins the release is the one cut.
+			for (let tick = 0; tick < 8 && races.lost === 0; tick++) {
+				const where = `budget ${String(budget)}, tick ${String(tick)}`;
+				const summary = await run(raced, NOW.getTime() + tick * 60_000, budget);
+				expect(leg(summary, "cod-auto-cancel").ok, where).toBe(true);
+				const now = await read();
+				expect(now.uses, where).toBe(now.held);
+				if (now.held === 1) expect(now.state, where).toBe("awaiting_payment");
+				if (races.lost > 0 && now.held === 1) deferred++;
+			}
+			await run(storage, NOW.getTime() + HOUR_MS, PAID);
+			expect(await read(), `budget ${String(budget)}`).toEqual({
+				state: "cancelled",
+				uses: 0,
+				held: 0,
+			});
+		}
+		// The release was stopped part-way for some budgets: the test is not vacuous.
+		expect(deferred).toBeGreaterThan(0);
+	}, 120_000);
 });
 
 describe("coupon-orphans and an auto-cancelled COD order", () => {

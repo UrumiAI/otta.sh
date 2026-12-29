@@ -50,6 +50,7 @@ import {
 	memoryCursors,
 	MINUTE_MS,
 	placeOrder,
+	racingSlots,
 	recordingSender,
 	sweepContext,
 } from "./cron-sweep-fixtures.js";
@@ -57,7 +58,6 @@ import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 
 const NOW = new Date("2026-09-20T12:00:00.000Z");
 const PAID = 600;
-const CAPS = "coupon_customer_caps";
 
 let warnings: string[];
 
@@ -77,37 +77,6 @@ function leg(summary: CommerceSweepSummary, name: SweepLeg) {
 	const found = summary.legs.find((entry) => entry.leg === name);
 	if (found === undefined) throw new Error(`no ${name} leg`);
 	return found;
-}
-
-/**
- * `storage` with a PEER writing the per-customer slot document just before each of
- * the next `races.left` compare-and-sets on it, so that write loses and the store
- * retries — real contention, on the real document. `races.lost` counts the losses.
- */
-function racingSlots(storage: StorageAccess, races: { left: number; lost: number }): StorageAccess {
-	const caps = storage[CAPS];
-	if (caps === undefined) throw new Error(`no ${CAPS} collection`);
-	const wrapped = new Proxy(caps, {
-		get(target, prop) {
-			const value: unknown = Reflect.get(target, prop, target);
-			if (typeof value !== "function") return value;
-			if (prop !== "compareAndSet") return (value as (...a: unknown[]) => unknown).bind(target);
-			return async (id: string, ...rest: unknown[]) => {
-				if (races.left > 0) {
-					races.left--;
-					const current = await target.getVersioned(id);
-					if (current !== null) await target.compareAndSet(id, current.revision, current.value);
-				}
-				const written = (await (value as (...a: unknown[]) => Promise<unknown>).apply(target, [
-					id,
-					...rest,
-				])) as { applied: boolean };
-				if (!written.applied) races.lost++;
-				return written;
-			};
-		},
-	});
-	return { ...storage, [CAPS]: wrapped };
 }
 
 /** A lapsed one-line order that applied `SAVE10`, its redemption claimed as
@@ -159,9 +128,11 @@ const SHAPES = [
 		customer: "cust-cut",
 		slotRaces: 1,
 	},
-	// Two lost slot writes is the most the commit window absorbs (see
-	// `COUPON_RELEASE_CALLS`): the customer figure (7) plus the window is exactly that
-	// release's cost, so a figure below the real one fails here.
+	// Two lost slot writes is where the commit window runs out: the customer figure (7)
+	// plus the window is exactly what that release costs. Begun with no more than that,
+	// it stops before its delete, one call short of what the store asks for there (see
+	// `COUPON_RELEASE_CALLS`; the shapes that cost more are in
+	// `cron-coupon-release-headroom.test.ts`).
 	{
 		name: "a customer-bound redemption, its slot write lost twice",
 		customer: "cust-cut",
