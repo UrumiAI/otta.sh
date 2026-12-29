@@ -3,21 +3,22 @@
  * SQLite.
  *
  * The refresh lists the days whose product lines need building with
- * `{ productsDirty: 1 | null, date: { gte, lt } } ORDER BY date DESC LIMIT 10`, and a
- * month rebuild and the claim heal read a month's or a day's unstamped claims with
+ * `{ productsDirty: { in: [1, "1"] } | null, date: { lt } } ORDER BY date DESC LIMIT 10`,
+ * and a month rebuild and the claim heal read a month's or a day's unstamped claims with
  * `{ appliedAt: null, date: … }`. The host never runs `ANALYZE`, so SQLite (and D1)
  * plans them without statistics, and with bound parameters. Given lone `productsDirty`
  * and `appliedAt` indexes it takes the `date` range instead and reads every day (every
  * claim) in it, built or not. The declarations are therefore the composites
  * `["productsDirty", "date"]` and `["appliedAt", "date"]`, and this suite pins the plans
- * they buy, and what they cannot: the host's numeric type guard keeps `productsDirty: 1`
- * off every expression index, so that page is the date range the history floor bounds.
- * Every plan sorts in a temporary B-tree: the host orders `NULL`s first with a `CASE`
- * no index carries.
+ * they buy. Every plan sorts in a temporary B-tree: the host orders `NULL`s first with a
+ * `CASE` no index carries.
  *
- * The last case is the control: the earlier single-field declaration must plan the
- * bad way here, or this suite could not tell the two apart. The indexes are built as
- * the host builds them (`coupon-index-plan.ts`).
+ * The stale-day listing is pinned in every order its indexes can have been CREATED in
+ * (issue #668), because the declaration alone does not decide the plan: two estimates
+ * that tie are settled by creation order, and an upgraded store built the composite after
+ * the `date` indexes it already had. The controls plan the bad way — the single-field
+ * declaration, and the listing's earlier filters — or this suite could not tell them
+ * apart. The indexes are built as the host builds them (`coupon-index-plan.ts`).
  */
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import Database from "better-sqlite3";
@@ -46,15 +47,20 @@ import { REPORTING_LAYOUT } from "./reporting-collections.js";
 
 type HostDb = Parameters<typeof runMigrations>[0];
 type Indexes = readonly (string | readonly string[])[];
+/** One physical index: the collection that declares it, and its fields. */
+type IndexOf = readonly [collection: string, index: Indexes[number]];
 
 const DAILY_COMPOSITE = hostIndexName(REPORTING_DAILY_COLLECTION, ["productsDirty", "date"]);
 const APPLIED_COMPOSITE = hostIndexName(REPORTING_APPLIED_COLLECTION, ["appliedAt", "date"]);
 
-/** The plan of every SELECT that filters on `field`, given these physical indexes. */
+/**
+ * The plan of every SELECT the listings send, given these physical indexes, created in
+ * this order. `days` is what the stale-day listing answered; `earlier` the plans of the
+ * filters it used before #668.
+ */
 async function plansFor(
-	daily: Indexes,
-	applied: Indexes,
-): Promise<{ stale: string[]; claims: string[] }> {
+	indexes: readonly IndexOf[],
+): Promise<{ stale: string[]; claims: string[]; days: string[]; earlier: string[] }> {
 	const raw = new Database(":memory:");
 	const recorder = statementRecorder();
 	const db = new Kysely({
@@ -63,12 +69,11 @@ async function plansFor(
 	}) as HostDb;
 	try {
 		await runMigrations(db);
-		await createHostIndexes(db, REPORTING_DAILY_COLLECTION, daily);
-		await createHostIndexes(db, REPORTING_APPLIED_COLLECTION, applied);
+		for (const [collection, index] of indexes) await createHostIndexes(db, collection, [index]);
 		const storage: StorageAccess = {};
 		for (const [name, config] of Object.entries(REPORTING_LAYOUT)) {
-			const indexes = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
-			storage[name] = new PluginStorageRepository(db, PLAN_PLUGIN_ID, name, indexes);
+			const fields = [...(config.indexes ?? []), ...(config.uniqueIndexes ?? [])];
+			storage[name] = new PluginStorageRepository(db, PLAN_PLUGIN_ID, name, fields);
 		}
 		// Sixty days of history: a few dirty, most never built, a few built and clean, and
 		// a claim per day, a few of them unstamped.
@@ -109,8 +114,16 @@ async function plansFor(
 			clock: new FixedClock(new Date("2026-07-02T00:00:00.000Z")),
 		});
 		recorder.take();
-		await store.staleProductDays("2026-06-15", 10, { notBefore: "2026-04-05" });
+		const listed = await store.staleProductDays("2026-06-15", 10, { notBefore: "2026-04-05" });
 		const stale = selectsOn(recorder.take(), "productsDirty");
+		for (const productsDirty of [1, null]) {
+			await days.query({
+				where: { productsDirty, date: { gte: "2026-04-05", lt: "2026-06-15" } },
+				orderBy: { date: "desc" },
+				limit: 10,
+			});
+		}
+		const earlier = selectsOn(recorder.take(), "productsDirty");
 		await store.buildMonth("2026-04");
 		await store.unstampedClaimDays("2026-04", "2026-07-02T00:00:00.000Z", 5);
 		// A limit of none reads nothing (#660 review); one of two reads the day's page.
@@ -123,7 +136,12 @@ async function plansFor(
 				.all(...(s.parameters as unknown[]))
 				.map((row) => (row as { detail: string }).detail)
 				.join(" | ");
-		return { stale: stale.map(explain), claims: claimReads.map(explain) };
+		return {
+			stale: stale.map(explain),
+			claims: claimReads.map(explain),
+			days: listed,
+			earlier: earlier.map(explain),
+		};
 	} finally {
 		await db.destroy();
 	}
@@ -139,41 +157,76 @@ function selectsOn(statements: readonly SentStatement[], field: string): SentSta
 	);
 }
 
-const declared = (collection: string): Indexes => REPORTING_COLLECTIONS[collection]?.indexes ?? [];
+const indexesOf = (collection: string, indexes: Indexes): IndexOf[] =>
+	indexes.map((index) => [collection, index]);
+
+/** The declared indexes of both collections, in the order a fresh install creates them. */
+const DECLARED: readonly IndexOf[] = [
+	REPORTING_DAILY_COLLECTION,
+	REPORTING_APPLIED_COLLECTION,
+].flatMap((name) => indexesOf(name, REPORTING_COLLECTIONS[name]?.indexes ?? []));
+
+const isComposite = ([, index]: IndexOf): boolean => typeof index !== "string";
+const SINGLES = DECLARED.filter((index) => !isComposite(index));
+const COMPOSITES = DECLARED.filter(isComposite);
+
+/**
+ * The orders a store can have created the indexes in. The host creates only the ones a
+ * store is missing, so an upgrade across #572 appended both composites to the `date`
+ * indexes already there.
+ */
+const CREATION_ORDERS: readonly (readonly [name: string, indexes: readonly IndexOf[]])[] = [
+	["a fresh install, as declared", DECLARED],
+	["an upgrade across #572, the composites last", [...SINGLES, ...COMPOSITES]],
+	["the composites first", [...COMPOSITES, ...SINGLES]],
+	["the reverse of the declaration", DECLARED.toReversed()],
+];
 
 /** A SEARCH bound by the date range — never a SCAN, never the host's list index. */
 const DATE_RANGE =
 	/SEARCH _plugin_storage USING (COVERING )?INDEX \S+ \(plugin_id=\? AND collection=\? AND (<expr>=\? AND )?<expr>>\? AND <expr><\?\)/;
 
-test("the never-built listing searches (productsDirty, date) on both terms; the dirty one, the date range", async () => {
-	const { stale } = await plansFor(
-		declared(REPORTING_DAILY_COLLECTION),
-		declared(REPORTING_APPLIED_COLLECTION),
-	);
-	// The dirty page, then the never-built one.
-	expect(stale).toHaveLength(2);
-	const [dirty, unbuilt] = stale;
-	// `productsDirty IS NULL` and the date range, both bound by the composite: the upgrade
-	// backfill reads only the days it has still to build, and fewer every run.
-	expect(unbuilt).toMatch(
-		new RegExp(
-			`USING INDEX ${DAILY_COMPOSITE} \\(plugin_id=\\? AND collection=\\? AND <expr>=\\? AND <expr>>\\? AND <expr><\\?\\)`,
-		),
-	);
+/** A SEARCH of the days' composite on the flag and the upper date bound. */
+const STALE_DAYS = new RegExp(
+	`SEARCH _plugin_storage USING INDEX ${DAILY_COMPOSITE} \\(plugin_id=\\? AND collection=\\? AND <expr>=\\? AND <expr><\\?\\)`,
+);
+
+test.each(CREATION_ORDERS)(
+	"both stale-day listings search (productsDirty, date), whatever order built the indexes: %s (#668)",
+	async (_name, indexes) => {
+		const { stale, days } = await plansFor(indexes);
+		// The dirty page, then the never-built one: each reads only the days it lists.
+		expect(stale).toHaveLength(2);
+		for (const plan of stale) expect(plan).toMatch(STALE_DAYS);
+		// Five dirty days, then the newest five never built. The dirty 2026-04-01 is before
+		// the floor.
+		expect(days).toEqual([
+			"2026-05-30",
+			"2026-05-29",
+			"2026-05-28",
+			"2026-05-26",
+			"2026-05-25",
+			"2026-05-21",
+			"2026-05-11",
+			"2026-05-01",
+			"2026-04-21",
+			"2026-04-11",
+		]);
+	},
+);
+
+test("control: the listing's earlier filters read every day in the range on an upgraded store (#668)", async () => {
+	const { earlier } = await plansFor([...SINGLES, ...COMPOSITES]);
+	expect(earlier).toHaveLength(2);
 	// `productsDirty: 1` is a NUMBER, which the host compares through a type guard
 	// (`CASE WHEN json_type(…) IN ('integer','real') THEN … END = ?`) that no expression
-	// index matches. So the dirty page is served by the date range alone — every day
-	// document between the history floor and today, which the floor is what bounds.
-	expect(dirty).toMatch(DATE_RANGE);
-	for (const plan of stale)
-		expect(plan).not.toMatch(/idx_plugin_storage_list|SCAN _plugin_storage/);
+	// index matches. `productsDirty: null` does match the composite, but with BOTH date
+	// bounds SQLite's estimate for it ties with the date range's, and here loses.
+	for (const plan of earlier) expect(plan).toMatch(DATE_RANGE);
 });
 
 test("the unstamped-claim reads search (appliedAt, date), or the month's date range", async () => {
-	const { claims } = await plansFor(
-		declared(REPORTING_DAILY_COLLECTION),
-		declared(REPORTING_APPLIED_COLLECTION),
-	);
+	const { claims } = await plansFor(DECLARED);
 	// The month rebuild's count, the held month's list, and one day's stamping page; the
 	// limit-0 stamp read nothing.
 	expect(claims).toHaveLength(3);
@@ -192,11 +245,13 @@ test("the unstamped-claim reads search (appliedAt, date), or the month's date ra
 });
 
 test("control: with a lone productsDirty index, the never-built listing reads every day in the range", async () => {
-	const { stale, claims } = await plansFor(
-		["currency", "date", "productsDirty"],
-		["date", "orderId", "appliedAt"],
+	const { stale, claims } = await plansFor([
+		...indexesOf(REPORTING_DAILY_COLLECTION, ["currency", "date", "productsDirty"]),
+		...indexesOf(REPORTING_APPLIED_COLLECTION, ["date", "orderId", "appliedAt"]),
+	]);
+	expect(stale[1]).toMatch(
+		/SEARCH _plugin_storage USING INDEX \S+_date \(plugin_id=\? AND collection=\? AND <expr><\?\)/,
 	);
-	expect(stale[1]).toMatch(DATE_RANGE);
 	expect(stale[1]).not.toMatch(/productsDirty/);
 	// And the month rebuild's count reads the month's claims rather than its unstamped ones.
 	expect(claims[0]).not.toMatch(/appliedAt/);
