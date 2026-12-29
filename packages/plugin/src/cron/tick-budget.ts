@@ -168,15 +168,7 @@ export class TickBudget {
 	 */
 	countQuery(): void {
 		const ceiling = this.ceiling();
-		if (
-			this.#queries >= ceiling &&
-			this.#commitLeft > 0 &&
-			// Within the budget when the whole window is kept back. A budget too small for
-			// that lets the record past it by what it did not keep: a record cut short is
-			// an email sent twice (see commitReserveFor).
-			(this.#commitReserve() < MAX_COMMIT_WINDOW ||
-				this.#queries < this.#limits.queries - CEILING_RESERVE)
-		) {
+		if (this.#queries >= ceiling && this.#windowCalls() > 0) {
 			// The record of an external action already taken (QA3 N2): allowed past the
 			// ceiling, within the window `allowCommit` opened, and counted as overrun.
 			this.#commitLeft--;
@@ -285,6 +277,27 @@ export class TickBudget {
 	/** Calls the ceiling still admits this tick (outside a commit window). */
 	headroom(): number {
 		return Math.max(0, this.ceiling() - this.#queries);
+	}
+
+	/** Calls the open commit window still lets past the ceiling. */
+	#windowCalls(): number {
+		// A budget too small to keep the whole window back lets the record past it by what
+		// it did not keep: a record cut short is an email sent twice (see commitReserveFor).
+		if (this.#commitReserve() < MAX_COMMIT_WINDOW) return this.#commitLeft;
+		// Otherwise the record stays within the budget.
+		const past = Math.max(this.#queries, this.ceiling());
+		return Math.min(this.#commitLeft, Math.max(0, this.#limits.queries - CEILING_RESERVE - past));
+	}
+
+	/**
+	 * Refuse (`SweepQueryCeilingError`, no call made) unless the next `calls` calls would
+	 * all be admitted, the open commit window included. For a step that must not be cut
+	 * part-way, asked right before it: a coupon release's delete and decrement (#642).
+	 */
+	requireCalls(calls: number): void {
+		if (this.headroom() + this.#windowCalls() < calls) {
+			throw new SweepQueryCeilingError(this.ceiling(), this.#currentLeg);
+		}
 	}
 
 	/** Calls made past the ceiling inside commit windows this tick. */

@@ -20,6 +20,7 @@ import {
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import {
 	collectionOf,
+	COUPON_CUSTOMER_CAPS_COLLECTION,
 	EmdashCartStore,
 	EmdashInventoryStore,
 	EmdashOrderStore,
@@ -64,6 +65,40 @@ export function countingStorage(base: StorageAccess, counter: CallCounter): Stor
 		});
 	}
 	return wrapped;
+}
+
+/**
+ * `storage` with a PEER writing the per-customer slot document just before each of
+ * the next `races.left` compare-and-sets on it, so that write loses and the store
+ * retries — real contention, on the real document. `races.lost` counts the losses.
+ */
+export function racingSlots(
+	storage: StorageAccess,
+	races: { left: number; lost: number },
+): StorageAccess {
+	const caps = storage[COUPON_CUSTOMER_CAPS_COLLECTION];
+	if (caps === undefined) throw new Error(`no ${COUPON_CUSTOMER_CAPS_COLLECTION} collection`);
+	const wrapped = new Proxy(caps, {
+		get(target, prop) {
+			const value: unknown = Reflect.get(target, prop, target);
+			if (typeof value !== "function") return value;
+			if (prop !== "compareAndSet") return (value as (...a: unknown[]) => unknown).bind(target);
+			return async (id: string, ...rest: unknown[]) => {
+				if (races.left > 0) {
+					races.left--;
+					const current = await target.getVersioned(id);
+					if (current !== null) await target.compareAndSet(id, current.revision, current.value);
+				}
+				const written = (await (value as (...a: unknown[]) => Promise<unknown>).apply(target, [
+					id,
+					...rest,
+				])) as { applied: boolean };
+				if (!written.applied) races.lost++;
+				return written;
+			};
+		},
+	});
+	return { ...storage, [COUPON_CUSTOMER_CAPS_COLLECTION]: wrapped };
 }
 
 /** The host's kv in memory, with its conditional pair: every write gives the key a new

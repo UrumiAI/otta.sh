@@ -504,20 +504,28 @@ const CANCEL_RECORD_CALLS = 4;
  *    back exactly once either way. The figure is chosen from the ORDER: a guest
  *    order (`customerId` null) needs 5, any other 7. A guest order linked to an
  *    account later is asked for 7 though its redemption costs 5 (the safe way).
- *  - a release that has begun is FINISHED: it runs inside the tick's commit window
+ *  - a release that has begun may run on inside the tick's commit window
  *    (`allowCommit`, `MAX_COMMIT_WINDOW` calls past the ceiling), because once the
  *    delete lands the decrement records an action already taken — the window's
  *    meaning (QA3 N2). That absorbs what contention adds after the check: a
  *    per-customer slot write that loses its compare-and-set retries for two calls
- *    (two retries fit), as does a redemption still `bumping` whose settling is short.
+ *    (one retry always fits), as does a redemption still `bumping` whose settling is
+ *    short.
+ *  - a release that outgrows both STOPS BEFORE ITS DELETE (#642). Slot retries, the
+ *    settling of a `bumping` redemption and a second redemption of the same order (a
+ *    same-key replay that claimed twice) have no fixed cost. So the store asks the
+ *    tick again right before each guarded delete (`beforeCouponReleaseDelete`) for all
+ *    the calls left to make: the delete, the decrement, and the decrement once more
+ *    when Postgres needs the coupon's document repaired first. Refused there, it is a
+ *    release not begun: the redemption keeps its use for a later tick. `coupon-orphans`
+ *    opens no window, and its releases are asked the same.
  *
- * WHAT IS STILL OPEN, said plainly: a release costing more than its figure plus the
- * window can still be cut between the delete and the decrement — three or more slot
- * retries, a `bumping` redemption whose settling (the coupon read, the lease wait or
- * takeover, the re-read) runs long, a legacy document the store heals on read (the
- * Postgres path), or an order holding MORE than one redemption (a same-key replay
- * that claimed twice). Closing those needs the store to tell the sweep when its
- * delete has landed, or a recount (#619).
+ * WHAT IS STILL OPEN, each leaving the count one high until `coupon-recount` (#619)
+ * sets it right: the Worker itself dying between the two calls; a decrement Postgres
+ * makes the store send a third time; and a tick cut while it settles a `bumping`
+ * redemption, after the `+1` and before the answer is recorded, when another shopper
+ * redeems the coupon before the next tick (the store's own takeover seam, see
+ * `EmdashCouponStore`: no delete is involved, so it is not asked about here).
  *
  * Not added to `LEG_QUERY_COSTS["expire-orders"]`: that is the first-unit estimate
  * for the common coupon-less order, and raising it would cost every Free tick room it
@@ -1433,7 +1441,10 @@ export async function runCommerceSweeps(
 	// Every storage, kv and egress call below goes through this context, and so is
 	// counted against the query budget — the stores, the cursors, the sender alike.
 	const ctx = countingContext(baseCtx, budget);
-	const stores = createInProcessCommerceStores(ctx);
+	const stores = createInProcessCommerceStores(ctx, {
+		// Every coupon release of the tick, whichever leg makes it (#642).
+		beforeCouponReleaseDelete: (calls) => budget.requireCalls(calls),
+	});
 	// `createInProcessCommerceStores` already threw if this were undefined.
 	const storage = ctx.storage as AdapterStorageAccess;
 	const cursors = options.cursors ?? kvCursors(ctx.kv);
@@ -2074,8 +2085,9 @@ export async function runCommerceSweeps(
 			async (legBudget) => {
 				const limit = batchLeft("expire-orders", expiryLimit);
 				if (limit === 0) return { count: 0 };
-				// #621: a coupon release is begun only when all of it fits, and once begun
-				// it is finished (see `COUPON_RELEASE_CALLS`). One skipped ends the batch.
+				// #621: a coupon release is begun only when all of it fits, and one that
+				// outgrows that stops before its delete (#642, see `COUPON_RELEASE_CALLS`).
+				// One skipped ends the batch.
 				let releaseSkipped = false;
 				const gate = legBudget.gate(0, LEG_QUERY_COSTS["expire-orders"].unit);
 				const couponStore = wholeReleasesOnly(stores.couponStore, budget, () => {
@@ -2856,8 +2868,10 @@ interface ReleasedOrder {
  * (answering 0, no call made, `onSkip` told) when the tick cannot afford the order's
  * release — and the `thenCalls(order)` the caller makes AFTER it, outside the window
  * (the COD auto-cancel releases first and cancels after) — and otherwise run inside
- * the commit window, closed again when it returns. Every other member is the store's
- * own.
+ * the commit window, closed again when it returns. One the ceiling stops part-way is
+ * skipped too: it stopped before a delete (#642), so what it did not free is still
+ * there for a later release (`COUPON_RELEASE_CALLS` names the one exception, on
+ * Postgres). Every other member is the store's own.
  */
 function wholeReleasesOnly<S extends object>(
 	store: S,
@@ -2884,6 +2898,10 @@ function wholeReleasesOnly<S extends object>(
 							order,
 							...rest,
 						]);
+					} catch (err) {
+						if (!isSweepQueryCeilingError(err)) throw err;
+						onSkip();
+						return 0;
 					} finally {
 						budget.endCommit();
 					}
@@ -5819,8 +5837,8 @@ interface CouponRecountState {
  * redemptions actually hold.
  *
  * Nothing else heals a counter once it has drifted. It goes HIGH when a release is
- * cut between deleting its redemption and decrementing (a crash, or the
- * `expire-orders` budget cut on deploys before #640), and when a release's settling
+ * cut between deleting its redemption and decrementing (a crash, or a tick's budget
+ * on a deploy before #642), and when a release's settling
  * falls back to the witness; a capped coupon then refuses shoppers it has room for.
  * It goes LOW when a `+1` is lost. `coupon-orphans` cannot help with either: by the
  * time the counter is wrong, the redemption it would need to find is gone.

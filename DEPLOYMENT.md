@@ -1762,7 +1762,9 @@ The expiry never flips an order whose payment intent is due and not yet withdraw
 withdrawal comes first, in the same tick or the one before. And a provider call is always
 recorded. An email is sent, or an intent withdrawn, only with room left for its record, and
 the record can finish in a bounded commit window. The same window protects a guarded coupon
-release, and a single call can save the cart-prune or stranded-hold bookmark after a ceiling stop.
+release, which checks its room once more right before it deletes the redemption: without enough left
+to give the use back as well, it stops there and a later tick frees the coupon. And a single call can
+save the cart-prune or stranded-hold bookmark after a ceiling stop.
 That window is four calls. A budget keeps back what it has above 30, up to all four, so from 34 up
 the window fits inside the configured limit. From 30 to 33 a commit may use the rest of it beyond
 the limit when a unit costs more than its estimate. The tick summary reports the actual total. The
