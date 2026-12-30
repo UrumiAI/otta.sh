@@ -84,12 +84,23 @@
  * finds its own key already in the slot set, wins the bump right, and bumps once. A
  * crash between 4 and 5 leaves the key `bumping`, and THAT is the one seam a guarded
  * delta cannot make exact from another document: the taker recognises a surviving
- * `lastRedeemedKey` witness and does not repeat the bump, but a peer's redemption can
+ * `lastRedemptionId` witness and does not repeat the bump, but a peer's redemption can
  * overwrite the witness, and then the taker re-bumps. The counter therefore ends at
  * most ONE HIGH per crash in that seam — never low. High refuses a redemption that
  * might have fit; it never grants one that does not, which is the same direction as
  * the release residual below, and it is asserted rather than argued in
  * `test/coupon-crash-seams.dialects.test.ts`.
+ *
+ * **A key can name more than one redemption, one after another.** A release deletes the
+ * key document, and a checkout tried again under the same key writes a new one with the
+ * same id, a new `redemptionId`, and the same entry in the customer's slot set. So a
+ * caller that was slow while that happened must not act on what it finds under the key:
+ * before it deletes the document, records on it, or gives back a use or a slot, it checks
+ * that the document it read is still that redemption's, and a different one means it was
+ * released. (A `redeem` asked about the KEY, so it still ANSWERS with whichever redemption
+ * the key holds now.)
+ * `test/coupon-key-reuse.dialects.test.ts` stops a slow caller before each of its storage
+ * calls to prove it.
  *
  * ## Reading a coupon by code
  *
@@ -280,6 +291,12 @@ export interface EmdashCouponStoreOptions {
  * separate owner id is needed (or would be as strong).
  */
 interface BumpRight {
+	readonly doc: CouponRedemptionDoc;
+	readonly revision: string;
+}
+
+/** The key document as read, and the revision it was read at. */
+interface VersionedRedemption {
 	readonly doc: CouponRedemptionDoc;
 	readonly revision: string;
 }
@@ -479,19 +496,22 @@ export class EmdashCouponStore implements CouponStore {
 		// and the branch decision needs `maxUses` and `maxUsesPerCustomer`.
 		const coupon = await this.#requireCoupon(input.couponId);
 		const claim = await this.#resolveClaim(input);
-		const answer = await this.#advance(coupon, claim);
+		const compensated = new Set<string>();
+		const answer = await this.#advance(coupon, claim, compensated);
 		// The compensation is a property of the ANSWER, not of one code path. A caller
 		// that lost the bump right can claim its slot AFTER the winner has already
 		// refused and compensated, so re-asserting it here is what makes "a global
 		// refusal never leaves a per-customer count consumed" true for every caller
 		// rather than for the one that ran the refusal. Removing a key that is already
-		// gone is a no-op, which is why this can be unconditional.
+		// gone is a no-op. A key holding a use by now has a newer redemption: its slot.
 		if (
 			!answer.ok &&
 			answer.reason === "COUPON_EXHAUSTED" &&
-			capInForce(coupon, claim.doc) !== null
+			capInForce(coupon, claim.doc) !== null &&
+			claim.doc.customerId !== null &&
+			!compensated.has(claim.doc.customerId)
 		) {
-			await this.#releaseCustomerSlot(claim.doc);
+			await this.#freeRefusedSlot(claim.docId, claim.doc);
 		}
 		return answer;
 	}
@@ -522,8 +542,9 @@ export class EmdashCouponStore implements CouponStore {
 	 *
 	 * The DELETE is the once-only claim of the decrement. Two concurrent releases of
 	 * the same id both remove the same key from the per-customer set (idempotent,
-	 * and only ever this key's slot), but exactly one wins the guarded delete and
-	 * exactly one decrement follows. A crash between the delete and the decrement
+	 * and only ever this redemption's slot), but exactly one wins the guarded delete and
+	 * exactly one decrement follows. A newer redemption of the same key is left alone,
+	 * however late this call gets there. A crash between the delete and the decrement
 	 * leaves `usesCount` one HIGH — a use nobody holds, which refuses a redemption
 	 * that might have fit and never grants one that does not. That is the only
 	 * direction a two-document release can fail in without a transaction, and it is
@@ -836,11 +857,15 @@ export class EmdashCouponStore implements CouponStore {
 	}
 
 	/** Drive a resolved claim to its answer, from whichever state it is in. */
-	async #advance(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #advance(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const { state, outcome } = claim.doc;
 		if (isTerminalRedemption(state) && outcome !== null) return answerOf(claim.doc, outcome, true);
-		if (state === "bumping") return this.#awaitOrTakeOver(coupon, claim);
-		return this.#fromClaimed(coupon, claim);
+		if (state === "bumping") return this.#awaitOrTakeOver(coupon, claim, true, compensated);
+		return this.#fromClaimed(coupon, claim, compensated);
 	}
 
 	/**
@@ -850,7 +875,11 @@ export class EmdashCouponStore implements CouponStore {
 	 * completing the same key owns the counter write, and this caller's job is to read
 	 * that caller's answer.
 	 */
-	async #fromClaimed(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #fromClaimed(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const cap = capInForce(coupon, claim.doc);
 		if (cap !== null && !(await this.#claimCustomerSlot(claim.doc, cap))) {
 			// Step 3 was never reached, so no global headroom was consumed and there is
@@ -858,7 +887,7 @@ export class EmdashCouponStore implements CouponStore {
 			return this.#finish(claim, { ok: false, reason: "COUPON_MAX_PER_CUSTOMER" });
 		}
 		const right = await this.#takeBumpRight(claim, cap !== null, "fresh");
-		if (right === null) return this.#awaitOrTakeOver(coupon, claim);
+		if (right === null) return this.#awaitOrTakeOver(coupon, claim, true, compensated);
 		return this.#runBump(coupon, { ...claim, doc: right.doc }, right, cap !== null);
 	}
 
@@ -891,6 +920,8 @@ export class EmdashCouponStore implements CouponStore {
 		const current = await this.#redemptions.getVersioned(claim.docId);
 		if (current === null) return null;
 		const doc = normalizeRedemptionDoc(current.value);
+		// A newer redemption of the key: the slot this caller took was the old one's.
+		if (doc.redemptionId !== claim.doc.redemptionId) return null;
 		if (isTerminalRedemption(doc.state)) return null;
 		if (from === "fresh" ? doc.state !== "claimed" : !this.#leaseLapsed(doc)) return null;
 		const next: CouponRedemptionDoc = {
@@ -958,14 +989,22 @@ export class EmdashCouponStore implements CouponStore {
 	 * renewing it) is the typed RETRYABLE failure — the caller's own retry will read
 	 * the recorded answer — never a takeover. A document that VANISHES while being
 	 * waited on was released underneath this call, and there is no honest answer to
-	 * return for that either.
+	 * return for that either. One REPLACED by a newer redemption of the key is that
+	 * redemption's answer to a `redeem`, which asked about the key; to a release, which
+	 * asked about the old one (`follow: false`), it is the same as vanished.
 	 */
-	async #awaitOrTakeOver(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #awaitOrTakeOver(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		follow = true,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const budget = this.#bumpWaitMs;
 		let waited = 0;
 		for (let attempt = 1; ; attempt++) {
 			const doc = await this.#redemptions.get(claim.docId);
-			if (doc === null) {
+			const replaced = doc !== null && doc.redemptionId !== claim.doc.redemptionId;
+			if (doc === null || (replaced && !follow)) {
 				throw new StorageContentionError("redeem", attempt, {
 					unit: WAIT_UNIT,
 				});
@@ -977,7 +1016,9 @@ export class EmdashCouponStore implements CouponStore {
 			}
 			if (this.#leaseLapsed(settled)) {
 				this.#retry.onAttempts?.("redeemAwait", attempt);
-				return this.#takeOverBump(coupon, { ...claim, doc: settled });
+				// Not the redemption this caller may have created: it is another caller's.
+				const replayed = claim.replayed || replaced;
+				return this.#takeOverBump(coupon, { ...claim, doc: settled, replayed }, compensated);
 			}
 			if (waited >= budget || attempt >= BUMP_WAIT_MAX_READS) {
 				this.#retry.onAttempts?.("redeemAwait", attempt);
@@ -1040,7 +1081,11 @@ export class EmdashCouponStore implements CouponStore {
 	 * redemption that might have fit; it never grants one that does not, which is the
 	 * same direction (and the same reasoning) as the release residual.
 	 */
-	async #takeOverBump(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #takeOverBump(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const cap = capInForce(coupon, claim.doc);
 		// Idempotent by key: re-claiming a slot this key already holds is a no-op, and
 		// a takeover from `claimed` may be the first to take it at all.
@@ -1048,13 +1093,31 @@ export class EmdashCouponStore implements CouponStore {
 			return this.#finish(claim, { ok: false, reason: "COUPON_MAX_PER_CUSTOMER" });
 		}
 		const right = await this.#takeBumpRight(claim, cap !== null, "lapsed");
+		const answer = await this.#completeTakenBump(coupon, claim, right, cap !== null);
+		// `#awaitOrTakeOver` can follow a newer redemption of the key whose customer
+		// differs from the original claim's (e.g. guest -> signed-in retry): compensate
+		// the slot this takeover claimed, and record the customer so `redeem` does not
+		// pay a second `#freeSlot` call when both redemptions share a customer.
+		if (!answer.ok && answer.reason === "COUPON_EXHAUSTED" && cap !== null) {
+			await this.#freeRefusedSlot(claim.docId, claim.doc);
+			if (claim.doc.customerId !== null) compensated?.add(claim.doc.customerId);
+		}
+		return answer;
+	}
+
+	async #completeTakenBump(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		right: BumpRight | null,
+		capped: boolean,
+	): Promise<RedeemResult> {
 		if (right === null) return this.#answerOrContend(claim);
 		const taken = { ...claim, doc: right.doc };
 		const live = await this.#coupons.get(coupon.couponId);
-		if (live !== null && normalizeCouponDoc(live).lastRedeemedKey === right.doc.idempotencyKey) {
+		if (live?.lastRedemptionId === right.doc.redemptionId) {
 			return this.#finish(taken, { ok: true });
 		}
-		return this.#runBump(coupon, taken, right, cap !== null);
+		return this.#runBump(coupon, taken, right, capped);
 	}
 
 	/** The counter write itself, plus the compensation its refusal owes. */
@@ -1068,10 +1131,19 @@ export class EmdashCouponStore implements CouponStore {
 		// The step was taken away mid-flight: the taker owns the answer, and this caller
 		// reads it rather than adding a second use.
 		if (bumped === null) return this.#answerOrContend(claim);
-		if (bumped) return this.#finish(claim, { ok: true });
+		if (bumped.counted) return this.#finish(claim, { ok: true });
 		// The compensation the transaction used to be. Idempotent, and scoped to this
-		// key's own slot, so a second replayer cannot release it twice.
-		if (capped) await this.#releaseCustomerSlot(claim.doc);
+		// key's own slot, so a second replayer cannot release it twice. Only while the step
+		// is still ours: the use that filled the coupon may be the one a taker counted for
+		// this very redemption while this caller slept.
+		if (capped) {
+			const { revision } = bumped.held;
+			await this.#freeSlot(
+				claim.docId,
+				claim.doc,
+				(now) => now?.doc.redemptionId === claim.doc.redemptionId && now.revision === revision,
+			);
+		}
 		return this.#finish(claim, { ok: false, reason: "COUPON_EXHAUSTED" });
 	}
 
@@ -1125,22 +1197,66 @@ export class EmdashCouponStore implements CouponStore {
 		});
 	}
 
-	/** Give back this key's slot. A key that holds none is already done. */
-	async #releaseCustomerSlot(doc: CouponRedemptionDoc): Promise<void> {
-		const customerId = doc.customerId;
-		if (customerId === null) return;
+	/**
+	 * Take this redemption's key out of its customer's slot set, if `mayFree` says so of the
+	 * key document as it stands. Returns that document when it did; a key that is not in the
+	 * set is already done.
+	 *
+	 * The set records keys, so it cannot say WHICH redemption of the key holds a slot. The
+	 * order of the reads can: the slots, then the key document, then the write at the slots'
+	 * revision. While the old redemption is there no newer one is, so a newer one takes its
+	 * slot after the second read. That adds the key the last release removed, which moves the
+	 * revision and refuses this write.
+	 *
+	 * **What is left** costs one use past the customer's cap, never one past the coupon's.
+	 * Both cases turn on a redemption that found its key in the set and so wrote nothing:
+	 *
+	 * - an owner the full coupon refused sleeps past its lease from there on. Room comes
+	 *   free, a taker counts the same redemption, and the owner has freed its slot;
+	 * - a late `redeem` of the old redemption, or a release settling it, puts the key back
+	 *   (taking a slot does not re-read the key document). The newer one finds it there, and
+	 *   a third caller stopped between its second read and its write frees it.
+	 */
+	async #freeSlot(
+		docId: string,
+		doc: CouponRedemptionDoc,
+		mayFree: (now: VersionedRedemption | null) => boolean,
+	): Promise<VersionedRedemption | null> {
+		const { customerId, idempotencyKey: key } = doc;
+		if (customerId === null) return null;
 		const capId = couponCustomerCapId(doc.couponId, customerId);
-		return this.#cas<void>("releaseCoupon", async () => {
-			const current = await this.#caps.getVersioned(capId);
-			if (current === null) return casDone(undefined);
-			const held = normalizeCustomerCapDoc(current.value);
-			if (!held.keys.includes(doc.idempotencyKey)) return casDone(undefined);
-			const written = await this.#caps.compareAndSet(capId, current.revision, {
+		return this.#cas<VersionedRedemption | null>("releaseCoupon", async () => {
+			const slots = await this.#caps.getVersioned(capId);
+			if (slots === null) return casDone(null);
+			const held = normalizeCustomerCapDoc(slots.value);
+			if (!held.keys.includes(key)) return casDone(null);
+			const now = await this.#readRedemption(docId);
+			if (!mayFree(now)) return casDone(null);
+			const written = await this.#caps.compareAndSet(capId, slots.revision, {
 				...held,
-				keys: held.keys.filter((key) => key !== doc.idempotencyKey),
+				keys: held.keys.filter((other) => other !== key),
 			});
-			return written.applied ? casDone(undefined) : CAS_RETRY;
+			return written.applied ? casDone(now) : CAS_RETRY;
 		});
+	}
+
+	/**
+	 * Release a per-customer slot after a `COUPON_EXHAUSTED` refusal, unless the key
+	 * now belongs to an active redemption of that same customer.
+	 */
+	async #freeRefusedSlot(docId: string, doc: CouponRedemptionDoc): Promise<void> {
+		await this.#freeSlot(
+			docId,
+			doc,
+			(now) => now === null || now.doc.holdsUse === "no" || now.doc.customerId !== doc.customerId,
+		);
+	}
+
+	/** The key document as it stands, and the revision it was read at. */
+	async #readRedemption(docId: string): Promise<VersionedRedemption | null> {
+		const current = await this.#redemptions.getVersioned(docId);
+		if (current === null) return null;
+		return { doc: normalizeRedemptionDoc(current.value), revision: current.revision };
 	}
 
 	/**
@@ -1157,7 +1273,7 @@ export class EmdashCouponStore implements CouponStore {
 	 * revision forward from the heartbeat's own result, so a slow owner cannot add a
 	 * late `+1` behind a taker that has already finished, and a legitimately retrying
 	 * owner renews its lease rather than looking abandoned. `null` means the step is no
-	 * longer ours and NOTHING was written.
+	 * longer ours and NOTHING was written; otherwise the right comes back as last renewed.
 	 *
 	 * The refusal DECISION is taken from the READ (`usesCount >= maxUses`), never from
 	 * `applied: false`, because `updateIf` conflates a failed guard with an absent row.
@@ -1179,9 +1295,9 @@ export class EmdashCouponStore implements CouponStore {
 		couponId: string,
 		claim: ResolvedClaim,
 		right: BumpRight,
-	): Promise<boolean | null> {
+	): Promise<{ counted: boolean; held: BumpRight } | null> {
 		let held = right;
-		return this.#cas<boolean | null>("redeem", async () => {
+		return this.#cas<{ counted: boolean; held: BumpRight } | null>("redeem", async () => {
 			const beat = await this.#heartbeat(claim.docId, held);
 			if (beat === null) return casDone(null);
 			held = beat;
@@ -1189,15 +1305,18 @@ export class EmdashCouponStore implements CouponStore {
 			if (live === null) throw new CouponNotFoundError(couponId);
 			const doc = normalizeCouponDoc(live);
 			const max = doc.maxUses;
-			if (max !== null && doc.usesCount >= max) return casDone(false);
+			if (max !== null && doc.usesCount >= max) return casDone({ counted: false, held });
 			const result = await this.#coupons.updateIf(couponId, {
 				where: max === null ? {} : { usesCount: { lt: max } },
 				// A best-effort witness for the takeover seam, never a guard: see
-				// `#takeOverBump`, and `CouponDoc.lastRedeemedKey`.
-				set: { lastRedeemedKey: claim.doc.idempotencyKey },
+				// `#takeOverBump`, and `CouponDoc.lastRedemptionId`.
+				set: {
+					lastRedeemedKey: claim.doc.idempotencyKey,
+					lastRedemptionId: claim.doc.redemptionId,
+				},
 				delta: { usesCount: { inc: 1 } },
 			});
-			if (result.applied) return casDone(true);
+			if (result.applied) return casDone({ counted: true, held });
 			if (max === null) throw new CouponNotFoundError(couponId);
 			return CAS_RETRY;
 		});
@@ -1219,15 +1338,18 @@ export class EmdashCouponStore implements CouponStore {
 	 *
 	 * Returns the answer that is ACTUALLY recorded, which is not always the one this
 	 * caller computed: a taker and a slow owner can both finish, and the first write
-	 * is the truth for everybody.
+	 * is the truth for everybody. An answer is never recorded on a newer redemption of
+	 * the key: that one's own use was not counted by this caller.
 	 */
 	async #finish(claim: ResolvedClaim, outcome: RedemptionOutcome): Promise<RedeemResult> {
-		const recorded = await this.#cas<RedemptionOutcome>("redeem", async () => {
+		const recorded = await this.#cas<RedemptionOutcome | null>("redeem", async () => {
 			const current = await this.#redemptions.getVersioned(claim.docId);
 			// Released underneath us: there is nothing left to record an answer on, and
-			// the release already undid whatever this key held.
-			if (current === null) return casDone(outcome);
+			// returning `outcome` here would hand back `{ ok: true }` for a deleted,
+			// uncounted redemption. Delegate to `#answerOrContend` like a replacement.
+			if (current === null) return casDone(null);
 			const doc = normalizeRedemptionDoc(current.value);
+			if (doc.redemptionId !== claim.doc.redemptionId) return casDone(null);
 			if (doc.outcome !== null) return casDone(doc.outcome);
 			const state = outcome.ok ? "applied" : "refused";
 			const written = await this.#redemptions.compareAndSet(claim.docId, current.revision, {
@@ -1239,6 +1361,7 @@ export class EmdashCouponStore implements CouponStore {
 			});
 			return written.applied ? casDone(outcome) : CAS_RETRY;
 		});
+		if (recorded === null) return this.#answerOrContend(claim);
 		return answerOf(claim.doc, recorded, claim.replayed);
 	}
 
@@ -1258,21 +1381,38 @@ export class EmdashCouponStore implements CouponStore {
 	 * (`beforeReleaseDelete`, #642), not before the release: the slot's retries and the
 	 * settling of a `bumping` key come first and have no fixed cost.
 	 *
+	 * The delete's revision guard says nobody wrote the document since it was read, not
+	 * that it is the one this release judged. So each read of it is checked: a newer
+	 * redemption of the key ends the release, and one that has moved on (claimed when it
+	 * was listed, counted since) is released again from the state it is in now. States only
+	 * move forward, so that ends.
+	 *
 	 * Returns whether THIS call was the one that deleted the record.
 	 */
 	async #releaseClaim(docId: string, doc: CouponRedemptionDoc): Promise<boolean> {
-		const settled = doc.state === "bumping" ? await this.#settleForRelease(docId, doc) : doc;
+		const settled =
+			doc.state === "bumping"
+				? await this.#settleForRelease(docId, doc)
+				: { doc, consumed: doc.state === "applied" };
 		if (settled === null) return false;
-		await this.#releaseCustomerSlot(settled);
-		const consumed = settled.state === "applied";
-		const deleted = await this.#cas<boolean>("releaseCoupon", async () => {
-			const current = await this.#redemptions.getVersioned(docId);
-			if (current === null) return casDone(false);
-			if (consumed) this.#beforeReleaseDelete?.(RELEASE_COMMIT_CALLS);
+		// The document the slot was checked against serves the first delete too, so the check
+		// costs no call.
+		let seen = await this.#freeSlot(
+			docId,
+			settled.doc,
+			(now) => now?.doc.redemptionId === doc.redemptionId,
+		);
+		const deleted = await this.#cas<boolean | CouponRedemptionDoc>("releaseCoupon", async () => {
+			const current = seen ?? (await this.#readRedemption(docId));
+			seen = null;
+			if (current?.doc.redemptionId !== doc.redemptionId) return casDone(false);
+			if (current.doc.state !== settled.doc.state) return casDone(current.doc);
+			if (settled.consumed) this.#beforeReleaseDelete?.(RELEASE_COMMIT_CALLS);
 			const written = await this.#redemptions.compareAndDelete(docId, current.revision);
 			return written.applied ? casDone(true) : CAS_RETRY;
 		});
-		if (deleted && consumed) await this.#decrementGlobal(settled.couponId);
+		if (typeof deleted !== "boolean") return this.#releaseClaim(docId, deleted);
+		if (deleted && settled.consumed) await this.#decrementGlobal(doc.couponId);
 		return deleted;
 	}
 
@@ -1288,11 +1428,13 @@ export class EmdashCouponStore implements CouponStore {
 	 * else is recording the answer, and the re-read below finds it. A document still
 	 * `bumping` after that is left to the witness as a last resort, in the
 	 * conservative direction: not decrementing leaves the counter HIGH, never low.
+	 *
+	 * Returns the redemption and whether it consumed a use, or `null` when it is gone.
 	 */
 	async #settleForRelease(
 		docId: string,
 		doc: CouponRedemptionDoc,
-	): Promise<CouponRedemptionDoc | null> {
+	): Promise<{ doc: CouponRedemptionDoc; consumed: boolean } | null> {
 		const coupon = await this.#coupons.get(doc.couponId);
 		if (coupon !== null) {
 			try {
@@ -1300,19 +1442,20 @@ export class EmdashCouponStore implements CouponStore {
 				// must not overtake a live completer any more than a redemption may. The
 				// waiter is bounded by the lease (`bumpWaitMs`), so a live owner's answer is
 				// awaited, and a crashed owner's step is taken over once its lease lapses.
-				await this.#awaitOrTakeOver(normalizeCouponDoc(coupon), { docId, doc, replayed: true });
+				const claim = { docId, doc, replayed: true };
+				await this.#awaitOrTakeOver(normalizeCouponDoc(coupon), claim, false);
 			} catch (err) {
 				if (!isStorageContentionError(err)) throw err;
 			}
 		}
 		const reread = await this.#redemptions.get(docId);
-		if (reread === null) return null;
+		if (reread === null || reread.redemptionId !== doc.redemptionId) return null;
 		const settled = normalizeRedemptionDoc(reread);
-		if (settled.state !== "bumping") return settled;
+		if (settled.state !== "bumping") {
+			return { doc: settled, consumed: settled.state === "applied" };
+		}
 		const live = coupon === null ? null : await this.#coupons.get(doc.couponId);
-		const bumped =
-			live !== null && normalizeCouponDoc(live).lastRedeemedKey === settled.idempotencyKey;
-		return bumped ? { ...settled, state: "applied" } : settled;
+		return { doc: settled, consumed: live?.lastRedemptionId === settled.redemptionId };
 	}
 
 	/**

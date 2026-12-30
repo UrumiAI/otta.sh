@@ -1397,7 +1397,7 @@ contending would fail rather than pass quietly.
 
 | Collection | Doc id | Holds | Declared indexes |
 |---|---|---|---|
-| `coupons` | coupon id | the economics, the window, `usesCount`, and a best-effort `lastRedeemedKey` witness | `createdAt` |
+| `coupons` | coupon id | the economics, the window, `usesCount`, and a best-effort witness of the last `+1` (`lastRedemptionId`, `lastRedeemedKey`) | `createdAt` |
 | `coupon_codes` | folded code | `{ code, couponId }` — the code-uniqueness claim, and the only way to reach a coupon by code | — |
 | `coupon_redemptions` | `${couponId}:${idempotencyKey}` | the per-key claim carrying the full intent, the bump-right `state` and its lease, then the RECORDED outcome | `couponId`, `orderId`, `createdAt`, `redemptionId`, `holdsUse` |
 | `coupon_customer_caps` | `${couponId}:${customerId}` | the keys currently holding a per-customer slot | — |
@@ -1489,6 +1489,39 @@ settles that, so the step never retries more than once (plus one per concurrent 
 that hands headroom back mid-flight). Capped redemptions of one coupon are therefore NOT
 serialized against each other: nothing is pinned but the invariant, so nothing contends
 until the invariant actually binds.
+
+**A key names one redemption at a time, not one for good.** A release deletes the key
+document, and a checkout tried again under the same key creates it anew: the same document
+id, a new `redemptionId`, the same entry in the customer's slot set. A caller paused across
+that change must not take the new redemption for the one it was working on, or it deletes a
+use that was just granted, gives back another customer's, or records one that was never
+counted. So:
+
+- before a caller deletes the key document, records on it, or gives back a use or a slot, it
+  checks by `redemptionId` that the document it read is still that redemption's, and a
+  different one means it was released. The delete's
+  revision guard cannot do this: it proves only that nobody wrote the document since it was
+  read. A `redeem` asked about the key, so it still answers with whichever redemption the
+  key holds now;
+- the slot set records keys, so a slot is freed by reading the set, THEN the key document,
+  and writing the set at the revision read. While the old redemption exists there is no
+  newer one, so a newer one's slot is claimed after that second read and refuses the write.
+  A refused `redeem` frees its slot the same way: before the refusal is recorded only while
+  the bump step is still its own, and after it only while the key holds no use;
+- that second read is also the first delete's, so an uncontended `releaseByOrder` costs what
+  it did (seven calls, five for a guest). A slot write lost to a peer is three calls to try
+  again, not two, and a refusal that has a slot to give back is one call more;
+- a release that finds its redemption in another state than it judged starts over from that
+  state, so a use counted after the redemption was listed is given back;
+- the witness is the redemption's id. By key it also matched the released redemption, and a
+  taker recorded the new one as counted when it was not, leaving the count one LOW.
+  `lastRedeemedKey` is still written, for an older release on the same store. That release
+  does not write the id, so a `+1` it made and died before recording is made again: one HIGH,
+  until the recount.
+
+`coupon-key-reuse.dialects.test.ts` stops the slow caller before each of its storage calls,
+and the newer redemption before each of its own. Two slot residuals are left, each one use
+past the customer's cap and never past the coupon's: see `#freeSlot`.
 
 ### Coupon crash seams proven
 

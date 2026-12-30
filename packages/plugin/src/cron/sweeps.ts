@@ -508,12 +508,13 @@ const CANCEL_RECORD_CALLS = 4;
  *    (`allowCommit`, `MAX_COMMIT_WINDOW` calls past the ceiling), because once the
  *    delete lands the decrement records an action already taken — the window's
  *    meaning (QA3 N2). That absorbs what contention adds after the check: a
- *    per-customer slot write that loses its compare-and-set retries for two calls
+ *    per-customer slot write that loses its compare-and-set retries for three calls
  *    (one retry always fits), as does a redemption still `bumping` whose settling is
  *    short.
  *  - a release that outgrows both STOPS BEFORE ITS DELETE (#642). Slot retries, the
- *    settling of a `bumping` redemption and a second redemption of the same order (a
- *    same-key replay that claimed twice) have no fixed cost. So the store asks the
+ *    settling of a `bumping` redemption, starting over on one that moved on since it was
+ *    listed, and a second redemption of the same order (a same-key replay that claimed
+ *    twice) have no fixed cost. So the store asks the
  *    tick again right before each guarded delete (`beforeCouponReleaseDelete`) for all
  *    the calls left to make: the delete, the decrement, and the decrement once more
  *    when Postgres needs the coupon's document repaired first. Refused there, it is a
