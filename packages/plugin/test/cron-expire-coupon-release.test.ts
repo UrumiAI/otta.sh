@@ -128,9 +128,9 @@ const SHAPES = [
 		customer: "cust-cut",
 		slotRaces: 1,
 	},
-	// Two lost slot writes is where the commit window runs out: the customer figure (7)
-	// plus the window is exactly what that release costs. Begun with no more than that,
-	// it stops before its delete, one call short of what the store asks for there (see
+	// Two lost slot writes is where the commit window runs out: that release costs 13
+	// calls (each lost write is three to try again), the customer figure (7) plus the
+	// window is 11. Begun with no more than that, it stops before its delete (see
 	// `COUPON_RELEASE_CALLS`; the shapes that cost more are in
 	// `cron-coupon-release-headroom.test.ts`).
 	{
