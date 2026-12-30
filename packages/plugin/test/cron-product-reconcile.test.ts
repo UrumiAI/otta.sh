@@ -1400,6 +1400,32 @@ describe("a repair that brings back sizes with skus is gated on their claims too
 		expect((await row("p1"))?.variants["old"]?.orphanedAt).not.toBeNull();
 		expect(claims.n).toBe(0);
 	});
+
+	test("a fractional remainingQueries() (Workers Paid 600 share 0.3 * 596 = 178.8) floors skuClaimBudget instead of failing validation", async () => {
+		const cms = new Cms();
+		// Sixteen variant-bearing products exceed the Paid leg's 178.8-query share, so the
+		// tail of the first tick reaches a fractional `remainingQueries()` in (10, 29) and
+		// passes it through to `skuClaimBudget`.
+		const ids = Array.from({ length: 16 }, (_, i) => `pf${String(i).padStart(2, "0")}`);
+		for (const [i, id] of ids.entries()) {
+			cms.put({
+				id,
+				updatedAt: T2,
+				createdAt: new Date(Date.parse(T3) - i * 1000).toISOString(),
+				data: { title: `Product ${id}`, variants: [{ key: "s", name: "Small" }] },
+			});
+		}
+		const cursors = new PersistentKv();
+		for (let t = 0; t < 5; t++) {
+			const summary = await tick(cms, cursors, { budget: PAID, offsetMs: t * MINUTE_MS });
+			expect(leg(summary)).toMatchObject({ ok: true });
+			expect(leg(summary).anomalies).toBeUndefined();
+		}
+		for (const id of ids) {
+			expect((await row(id))?.variants["s"]?.orphanedAt).toBeNull();
+		}
+		expect(errors).toEqual([]);
+	});
 });
 
 describe("a CHECK whose document moved, stopped for room before its repair", () => {

@@ -13,7 +13,10 @@
  * the document's revision. "A release still in flight" fails if the second stops.
  */
 import {
+	cents,
+	currency,
 	idempotencyKey,
+	money,
 	productId,
 	sku,
 	SkuConflictError,
@@ -36,6 +39,7 @@ import {
 	InjectedCrashError,
 	isGuardedUpdate,
 	isUpdateWrite,
+	nthCall,
 	onId,
 	parkCall,
 	withCollection,
@@ -732,6 +736,192 @@ export function variantSyncClaimsCases(bound: { readonly storage: StorageAccess 
 			).toEqual({ deferred: [] });
 			expect(sawRefusal).toBe(true);
 			expect(await liveSizes(h)).toEqual(whole(keys));
+			await expectClaimsTrue(h);
+		});
+
+		it("on CAS retry at budget == N, an evicted first size is retried in declared order rather than deferred behind later held sizes", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			await h.store.applyVariantSync(save(["s00"], 1));
+			const s00Initial = (await h.products.get(pid))?.variants["s00"];
+			expect(
+				await h.store.updateVariantFields(
+					{
+						productId: pid,
+						variantKey: "s00",
+						sku: sku(skuOf("s00")),
+						price: money(cents(1000), currency("USD")),
+					},
+					idempotencyKey("b2-s00"),
+					s00Initial?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			// Drop s00 so s01 can hold EUR on the same unpriced product.
+			await h.store.applyVariantSync(save(["s01", "s02"], 2));
+			const s01Initial = (await h.products.get(pid))?.variants["s01"];
+			expect(
+				await h.store.updateVariantFields(
+					{
+						productId: pid,
+						variantKey: "s01",
+						sku: sku(skuOf("s01")),
+						price: money(cents(2000), currency("EUR")),
+					},
+					idempotencyKey("b2-s01"),
+					s01Initial?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			await assign(h, "s02", skuOf("s02"));
+			await h.store.applyVariantSync(save([], 3));
+
+			// Attempt 1 takes s00, s01, s02 (spending the full budget of 3) and parks before
+			// committing the product write. A peer brings s00 back and drops it again, moving
+			// the product revision and evicting only s00 from `claims.held`.
+			const parked = parkCall(products(), onId(pid, isUpdateWrite));
+			const syncing = later(
+				0,
+				withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, parked.collection),
+			).store.applyVariantSync(save(["s00", "s01", "s02"], 6, { skuClaimBudget: 3 }));
+			await parked.arrived;
+			await h.store.upsertVariant(
+				{ productId: pid, variantKey: "s00", contentUpdatedAt: at(4) },
+				idempotencyKey("b2-peer-back"),
+			);
+			await h.store.deactivateVariant(pid, "s00", idempotencyKey("b2-peer-drop"), at(5));
+			parked.release();
+
+			// Declared order holds: s00 (index 0) is retried and keeps USD; s01 (EUR) does not
+			// leapfrog ahead to lock the product currency to EUR.
+			expect(await syncing).toEqual({ deferred: [] });
+			const doc = await h.products.get(pid);
+			expect(doc?.variants["s00"]).toMatchObject({
+				orphanedAt: null,
+				sku: skuOf("s00"),
+				price: money(cents(1000), currency("USD")),
+			});
+			expect(doc?.variants["s01"]).toMatchObject({
+				orphanedAt: null,
+				sku: skuOf("s01"),
+				price: null,
+			});
+			expect(doc?.variants["s02"]).toMatchObject({
+				orphanedAt: null,
+				sku: skuOf("s02"),
+			});
+			await expectClaimsTrue(h);
+		});
+
+		it("on CAS retry at budget == N, deferring an evicted middle size also defers later already-held sizes in declared order", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			await h.store.applyVariantSync(save(["s00", "s01"], 1));
+			await assign(h, "s00", skuOf("s00"));
+			const s01Initial = (await h.products.get(pid))?.variants["s01"];
+			expect(
+				await h.store.updateVariantFields(
+					{
+						productId: pid,
+						variantKey: "s01",
+						sku: sku(skuOf("s01")),
+						price: money(cents(1000), currency("USD")),
+					},
+					idempotencyKey("b2m-s01"),
+					s01Initial?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			// Drop s01 so s02 can hold EUR while s00 has no price.
+			await h.store.applyVariantSync(save(["s00", "s02"], 2));
+			const s02Initial = (await h.products.get(pid))?.variants["s02"];
+			expect(
+				await h.store.updateVariantFields(
+					{
+						productId: pid,
+						variantKey: "s02",
+						sku: sku(skuOf("s02")),
+						price: money(cents(2000), currency("EUR")),
+					},
+					idempotencyKey("b2m-s02"),
+					s02Initial?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			await h.store.applyVariantSync(save([], 3));
+
+			// Attempt 1 takes s00, s01, s02 (spending budget 3). While parked, a peer evicts
+			// only s01 from `claims.held`; s00 and s02 remain fresh in `claims.held`.
+			const parked = parkCall(products(), onId(pid, isUpdateWrite));
+			const syncing = later(
+				0,
+				withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, parked.collection),
+			).store.applyVariantSync(save(["s00", "s01", "s02"], 6, { skuClaimBudget: 3 }));
+			await parked.arrived;
+			await h.store.upsertVariant(
+				{ productId: pid, variantKey: "s01", contentUpdatedAt: at(4) },
+				idempotencyKey("b2m-peer-back"),
+			);
+			await h.store.deactivateVariant(pid, "s01", idempotencyKey("b2m-peer-drop"), at(5));
+			parked.release();
+
+			// Attempt 2 keeps s00, hits budget at s01, and must defer BOTH s01 and s02 so s02
+			// (EUR) cannot leapfrog s01 (USD) and lock the product currency to EUR.
+			expect(await syncing).toEqual({ deferred: ["s01", "s02"] });
+			const mid = await h.products.get(pid);
+			expect(mid?.variants["s00"]?.orphanedAt).toBeNull();
+			expect(mid?.variants["s01"]?.orphanedAt).not.toBeNull();
+			expect(mid?.variants["s02"]?.orphanedAt).not.toBeNull();
+
+			// The follow-up save finishes in declared order: s01 keeps USD, s02 clears EUR.
+			expect(
+				await h.store.applyVariantSync(save(["s00", "s01", "s02"], 6, { skuClaimBudget: 3 })),
+			).toEqual({ deferred: [] });
+			const after = await h.products.get(pid);
+			expect(after?.variants["s01"]).toMatchObject({
+				orphanedAt: null,
+				sku: skuOf("s01"),
+				price: money(cents(1000), currency("USD")),
+			});
+			expect(after?.variants["s02"]).toMatchObject({
+				orphanedAt: null,
+				sku: skuOf("s02"),
+				price: null,
+			});
+			await expectClaimsTrue(h);
+		});
+
+		it("a same-millisecond heartbeat on restore defeats a skewed-clock guarded claim takeover", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			await h.store.applyVariantSync(save(["s00"], 1));
+			await assign(h, "s00", "BULK-SKEW");
+			await h.store.applyVariantSync(save([], 2));
+			const rival = productId("rival-skew");
+			await h.store.upsert({ productId: rival, sku: sku("BULK-SKEW") }, idempotencyKey("take"));
+			await h.store.softDelete(rival, idempotencyKey("trash"));
+
+			// Worker A (clock T0) restores `rival`: #reclaimSku writes `live: true, claimedAt: T0`
+			// (1st compareAndSet), then parks at #heartbeatClaim (2nd compareAndSet).
+			const parkedHeartbeat = parkCall(owners(), nthCall(2, onId("BULK-SKEW", isUpdateWrite)));
+			const restoring = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedHeartbeat.collection),
+			).store.restore(rival, idempotencyKey("restore-skew"), at(4), { documentConfirmed: true });
+			await parkedHeartbeat.arrived;
+
+			// Worker B (clock T0 + PAST_LEASE_MS) runs applyVariantSync: reads rival's deleted
+			// row + claim at T0, judges it abandoned under its fast clock, and parks at updateIf.
+			const parkedRewrite = parkCall(owners(), onId("BULK-SKEW", isGuardedUpdate));
+			const syncing = later(
+				PAST_LEASE_MS,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedRewrite.collection),
+			).store.applyVariantSync(save(["s00"], 3));
+			await parkedRewrite.arrived;
+
+			// Worker A heartbeats within the exact same millisecond T0 and commits `rival` live.
+			parkedHeartbeat.release();
+			await restoring;
+
+			// Worker B's updateIf must fail because #heartbeatClaim strictly advanced claimedAt;
+			// Worker B retries, sees `rival` live, and resurrects s00 without the sku.
+			parkedRewrite.release();
+			expect(await syncing).toEqual({ deferred: [] });
+			expect(await h.store.getByProductId(rival)).toMatchObject({ sku: "BULK-SKEW" });
+			expect(await liveSizes(h)).toEqual([["s00", null]]);
 			await expectClaimsTrue(h);
 		});
 	});

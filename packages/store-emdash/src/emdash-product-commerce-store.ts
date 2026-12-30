@@ -51,6 +51,7 @@ import {
 	isWellFormedText,
 	MissingProductIdError,
 	MissingVariantKeyError,
+	normalizeSkuClaimBudget,
 	NO_TITLE,
 	resolveTitleWrite,
 	matchesEditWatermark,
@@ -82,7 +83,6 @@ import {
 	type UpsertProductCommerceInput,
 	type UpsertProductVariantInput,
 	type VariantSyncResult,
-	VARIANT_SYNC_SKU_CLAIM_BUDGET,
 } from "@urumi.ai/otta-domain";
 import {
 	CAS_RETRY,
@@ -1531,12 +1531,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 		}
 		const { productId, contentUpdatedAt } = input;
-		const rawBudget = input.skuClaimBudget ?? VARIANT_SYNC_SKU_CLAIM_BUDGET;
 		const claims: SyncClaims = {
 			held: new Map(),
-			budget: Number.isNaN(rawBudget)
-				? VARIANT_SYNC_SKU_CLAIM_BUDGET
-				: Math.max(1, Math.floor(rawBudget)),
+			budget: normalizeSkuClaimBudget(input.skuClaimBudget),
 			spent: 0,
 		};
 		return this.#cas<VariantSyncResult>("applyVariantSync", async () => {
@@ -1791,14 +1788,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * spurious retry, never a sku with two owners.
 	 */
 	async #heartbeatClaim(hold: SkuHold, ledger?: SkuClaimLedger): Promise<SkuHold | null> {
-		const at = validateCommerceClock(this.#clock.now()).toISOString();
+		const at = nextClaimedAtIso(hold.doc.claimedAt, this.#clock.now());
 		const expected = hold.revision;
-		const written = await this.#skuOwners.compareAndSet(hold.sku, expected, {
-			...hold.doc,
-			claimedAt: at,
-		});
+		const nextDoc = { ...hold.doc, claimedAt: at };
+		const written = await this.#skuOwners.compareAndSet(hold.sku, expected, nextDoc);
 		if (written.applied) {
-			const renewed = { ...hold, revision: written.revision };
+			const renewed = { ...hold, revision: written.revision, doc: nextDoc };
 			if (ledger?.claim?.sku === hold.sku && ledger.claim.revision === expected) {
 				ledger.claim = renewed;
 			}
@@ -2159,13 +2154,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		reclaim: ReadonlyMap<string, Sku>,
 		claims: SyncClaims,
 	): Promise<{ held: string[]; lost: string[]; deferred: string[] } | null> {
-		const held: string[] = [];
-		const lost: string[] = [];
-		const deferred: string[] = [];
-		const wanted: [variantKey: string, sku: Sku][] = [];
-		/** Skus a size of THIS save has: two orphans can name one, and one gets it. */
-		const spoken = new Set<string>();
-		for (const [variantKey, sku] of reclaim) {
+		const entries = [...reclaim.entries()];
+		const reusable = entries.map(([variantKey, sku]) => {
 			const orphan = doc.variants[variantKey];
 			const mine = claims.held.get(variantKey);
 			if (
@@ -2175,73 +2165,103 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				mine.updatedAt === orphan.updatedAt &&
 				this.#isFreshSyncClaim(mine)
 			) {
+				return true;
+			}
+			claims.held.delete(variantKey);
+			return false;
+		});
+
+		const held: string[] = [];
+		const lost: string[] = [];
+		const deferred: string[] = [];
+		/** Skus a size of THIS save has: two orphans can name one, and one gets it. */
+		const spoken = new Set<string>();
+		let batchEnd = 0;
+		let found = new Map<string, SkuOwnerDoc>();
+		let owners = new Map<string, ProductCommerceDoc>();
+
+		for (let idx = 0; idx < entries.length; idx++) {
+			const [variantKey, sku] = entries[idx]!;
+			if (reusable[idx]) {
+				if (spoken.has(sku)) {
+					claims.held.delete(variantKey);
+					lost.push(variantKey);
+					continue;
+				}
 				held.push(variantKey);
 				spoken.add(sku);
 				continue;
 			}
-			claims.held.delete(variantKey);
-			wanted.push([variantKey, sku]);
-		}
-		if (wanted.length === 0) return { held, lost, deferred };
-
-		for (let at = 0; at < wanted.length; at += IN_BATCH) {
-			const batch = wanted.slice(at, at + IN_BATCH);
-			const found = await this.#readClaims(batch.map(([, sku]) => sku));
-			const owners = await this.#readClaimOwners(
-				batch.flatMap(([variantKey, sku]) => {
-					const claim = found.get(sku);
-					const ours = claim && isOwnedBy(claim, { kind: "variant", productId, variantKey });
-					return claim?.live && !ours ? [claim.ownerId] : [];
-				}),
-			);
-			for (let i = 0; i < batch.length; i++) {
-				const [variantKey, sku] = batch[i]!;
-				const ref: SkuOwnerRef = { kind: "variant", productId, variantKey };
-				const claim = found.get(sku) ?? null;
-				const ours = claim !== null && isOwnedBy(claim, ref);
-				const theirs = claim !== null && claim.live && !ours;
-				const owner = theirs ? (owners.get(claim.ownerId) ?? null) : null;
-				if (spoken.has(sku) || (theirs && this.#claimStatus(claim, owner) !== "abandoned")) {
-					lost.push(variantKey);
-					continue;
-				}
-				// Its own claim only needs a new stamp. Anyone else's, given back or left
-				// behind, is replaced whole, unless something would be left over from it.
-				const oneWrite =
-					claim !== null &&
-					claim.withdrawing !== true &&
-					((claim.live && ours) ||
-						(claim.allocationId === undefined &&
-							(!claim.live || (owner !== null && this.#namesClaimedSku(owner, claim)))));
-				const cost = oneWrite ? 1 : claim?.live ? DEAD_CLAIM_CALLS : FREE_CLAIM_CALLS;
-				// The first is always taken, whatever it costs, so every call makes progress.
-				// Once the budget cannot fit the next claim, defer it and everything after it
-				// in declared order: no later cheaper claim may leapfrog it (nor steal a sku
-				// both orphans named), and unread batches past it cost no queries.
-				if (held.length + lost.length > 0 && claims.spent + cost > claims.budget) {
-					for (let rest = at + i; rest < wanted.length; rest++) {
-						deferred.push(wanted[rest]![0]);
-					}
-					return { held, lost, deferred };
-				}
-				claims.spent += cost;
-				const claimedAt = oneWrite
-					? await this.#rewriteClaim(claim, ref)
-					: await this.#reclaimSku(sku, ref).then((won) =>
-							won === null ? "lost" : won.createdNow ? won.doc.claimedAt : null,
-						);
-				if (claimedAt === null) return null;
-				if (claimedAt === "lost") {
-					lost.push(variantKey);
-					continue;
-				}
-				const orphan = doc.variants[variantKey];
-				if (orphan === undefined) throw new Error("unreachable: a resurrect has a stored row");
-				const { orphanedAt, updatedAt } = orphan;
-				claims.held.set(variantKey, { sku, claimedAt, orphanedAt, updatedAt });
-				held.push(variantKey);
-				spoken.add(sku);
+			if (spoken.has(sku)) {
+				lost.push(variantKey);
+				continue;
 			}
+			if (idx >= batchEnd) {
+				const batch: [variantKey: string, sku: Sku][] = [];
+				let next = idx;
+				while (next < entries.length && batch.length < IN_BATCH) {
+					const entry = entries[next]!;
+					if (!reusable[next] && !spoken.has(entry[1])) {
+						batch.push(entry);
+					}
+					next++;
+				}
+				batchEnd = next;
+				found = await this.#readClaims(batch.map(([, s]) => s));
+				owners = await this.#readClaimOwners(
+					batch.flatMap(([key, s]) => {
+						const claim = found.get(s);
+						const ours = claim && isOwnedBy(claim, { kind: "variant", productId, variantKey: key });
+						return claim?.live && !ours ? [claim.ownerId] : [];
+					}),
+				);
+			}
+			const ref: SkuOwnerRef = { kind: "variant", productId, variantKey };
+			const claim = found.get(sku) ?? null;
+			const ours = claim !== null && isOwnedBy(claim, ref);
+			const theirs = claim !== null && claim.live && !ours;
+			const owner = theirs ? (owners.get(claim.ownerId) ?? null) : null;
+			if (theirs && this.#claimStatus(claim, owner) !== "abandoned") {
+				lost.push(variantKey);
+				continue;
+			}
+			// Its own claim only needs a new stamp. Anyone else's, given back or left
+			// behind, is replaced whole, unless something would be left over from it.
+			const oneWrite =
+				claim !== null &&
+				claim.withdrawing !== true &&
+				((claim.live && ours) ||
+					(claim.allocationId === undefined &&
+						(!claim.live || (owner !== null && this.#namesClaimedSku(owner, claim)))));
+			const cost = oneWrite ? 1 : claim?.live ? DEAD_CLAIM_CALLS : FREE_CLAIM_CALLS;
+			// The first is always taken, whatever it costs, so every call makes progress.
+			// Once the budget cannot fit the next claim, defer it and everything after it
+			// in declared order (including any later entry already in `claims.held`): no
+			// later claim may leapfrog it (nor steal a sku both orphans named, nor lock
+			// the product currency ahead of it), and unread batches past it cost no queries.
+			if (held.length + lost.length > 0 && claims.spent + cost > claims.budget) {
+				for (let rest = idx; rest < entries.length; rest++) {
+					deferred.push(entries[rest]![0]);
+				}
+				return { held, lost, deferred };
+			}
+			claims.spent += cost;
+			const claimedAt = oneWrite
+				? await this.#rewriteClaim(claim, ref)
+				: await this.#reclaimSku(sku, ref).then((won) =>
+						won === null ? "lost" : won.createdNow ? won.doc.claimedAt : null,
+					);
+			if (claimedAt === null) return null;
+			if (claimedAt === "lost") {
+				lost.push(variantKey);
+				continue;
+			}
+			const orphan = doc.variants[variantKey];
+			if (orphan === undefined) throw new Error("unreachable: a resurrect has a stored row");
+			const { orphanedAt, updatedAt } = orphan;
+			claims.held.set(variantKey, { sku, claimedAt, orphanedAt, updatedAt });
+			held.push(variantKey);
+			spoken.add(sku);
 		}
 		return { held, lost, deferred };
 	}
@@ -2251,13 +2271,12 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * stamp it wrote, or `null` when the claim is no longer what was read.
 	 */
 	async #rewriteClaim(claim: SkuOwnerDoc, ref: SkuOwnerRef): Promise<string | null> {
-		const claimedAt = validateCommerceClock(this.#clock.now()).toISOString();
+		const now = validateCommerceClock(this.#clock.now());
+		const renewingOwn = claim.live && isOwnedBy(claim, ref);
+		const claimedAt = renewingOwn ? nextClaimedAtIso(claim.claimedAt, now) : now.toISOString();
 		const written = await this.#skuOwners.updateIf(claim.sku, {
 			where: sameClaim(claim),
-			set:
-				claim.live && isOwnedBy(claim, ref)
-					? { claimedAt }
-					: newSkuOwnerDoc(claim.sku, ref, claimedAt, false),
+			set: renewingOwn ? { claimedAt } : newSkuOwnerDoc(claim.sku, ref, claimedAt, false),
 		});
 		return written.applied ? claimedAt : null;
 	}
@@ -2483,6 +2502,34 @@ function byNewestFirst(a: ProductCommerceDoc, b: ProductCommerceDoc): number {
 	return a.createdAt === b.createdAt
 		? codeUnitDesc(a.productId, b.productId)
 		: codeUnitDesc(a.createdAt, b.createdAt);
+}
+
+/**
+ * Advance a claim's `claimedAt` lease stamp strictly past `prior` without
+ * inflating the millisecond lease duration when two writes land in the same
+ * millisecond (#637).
+ *
+ * Uses `now.toISOString()` whenever the clock has moved past `prior`. Within
+ * the same millisecond (or on a backward clock step), increments a 3-digit
+ * sub-millisecond fractional suffix (`.sss001Z`..`.sss999Z`), rolling into the
+ * next millisecond via {@link nextWatermarkIso} only after 999 same-ms renewals.
+ * Every value is valid RFC 3339 / ISO-8601 UTC, parses back to the exact
+ * millisecond in `new Date(...)` (preserving exact `CLAIM_ABANDON_AFTER_MS`
+ * expiry), and differs by string equality so {@link sameClaim} never misses a
+ * same-millisecond `#heartbeatClaim` or `#rewriteClaim`.
+ */
+function nextClaimedAtIso(prior: string, now: Date): string {
+	const validNow = validateCommerceClock(now);
+	const nowMs = validNow.getTime();
+	const priorMs = Date.parse(prior);
+	if (Number.isNaN(priorMs) || nowMs > priorMs) return validNow.toISOString();
+	const subMatch = /\.\d{3}(\d{3})Z$/.exec(prior);
+	const sub = subMatch !== null ? Number(subMatch[1]) : 0;
+	if (sub < 999) {
+		const base = new Date(priorMs).toISOString();
+		return `${base.slice(0, -1)}${String(sub + 1).padStart(3, "0")}Z`;
+	}
+	return nextWatermarkIso(new Date(priorMs).toISOString(), validNow);
 }
 
 /**

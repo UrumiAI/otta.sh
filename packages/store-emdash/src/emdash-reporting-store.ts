@@ -1780,7 +1780,13 @@ export class EmdashReportingStore implements ReportingStore {
 			const product = products.get(claim.ownerId);
 			if (product === undefined || !holdsClaimedSku(product, claim)) continue;
 			if (product.deletedAt !== null) retired.add(claim.sku);
-			else if (claim.live) live.set(claim.sku, { claim, product });
+			else if (
+				claim.live &&
+				(claim.ownerKind === "product" ||
+					(claim.variantKey !== null && product.variants?.[claim.variantKey]?.orphanedAt === null))
+			) {
+				live.set(claim.sku, { claim, product });
+			}
 		}
 		return { live, retired };
 	}

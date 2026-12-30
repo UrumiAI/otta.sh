@@ -675,6 +675,7 @@ export type { IdGen } from "./ports/id-gen.js";
 export { commit, release, removeStock, reserve, restock } from "./inventory/use-cases.js";
 export {
 	isProductTaxStatus,
+	normalizeSkuClaimBudget,
 	PRODUCT_TAX_STATUSES,
 	VARIANT_SYNC_SKU_CLAIM_BUDGET,
 } from "./ports/product-commerce-store.js";

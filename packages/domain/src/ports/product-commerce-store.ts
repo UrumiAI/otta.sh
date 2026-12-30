@@ -1383,6 +1383,21 @@ export interface ProductCommerceStore {
  */
 export const VARIANT_SYNC_SKU_CLAIM_BUDGET = 20;
 
+/**
+ * Normalize an `applyVariantSync` claim budget to a positive integer (#637).
+ * Missing, non-number, `NaN`, and `+Infinity` inputs fall back to
+ * {@link VARIANT_SYNC_SKU_CLAIM_BUDGET} so an invalid or unbounded value can never
+ * bypass the cap; `-Infinity` and values below one clamp to `1` so every call
+ * still makes forward progress.
+ */
+export function normalizeSkuClaimBudget(raw: number | undefined): number {
+	if (typeof raw !== "number" || Number.isNaN(raw) || raw === Number.POSITIVE_INFINITY) {
+		return VARIANT_SYNC_SKU_CLAIM_BUDGET;
+	}
+	if (raw < 1) return 1;
+	return Math.floor(raw);
+}
+
 /** One declare of an {@link ApplyVariantSyncInput}: the single-row
  *  `UpsertProductVariantInput` minus the fields the batch carries once. */
 export interface VariantSyncDeclare {

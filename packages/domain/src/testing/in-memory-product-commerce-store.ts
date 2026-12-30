@@ -29,7 +29,7 @@ import type {
 	VariantSyncDeclare,
 	VariantSyncResult,
 } from "../ports/product-commerce-store.js";
-import { VARIANT_SYNC_SKU_CLAIM_BUDGET } from "../ports/product-commerce-store.js";
+import { normalizeSkuClaimBudget } from "../ports/product-commerce-store.js";
 import {
 	InvalidLowStockThresholdError,
 	InvalidProductFieldError,
@@ -994,20 +994,29 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		}
 		const previous = this.#variants;
 		this.#variants = new Map(previous);
-		const rawBudget = input.skuClaimBudget ?? VARIANT_SYNC_SKU_CLAIM_BUDGET;
-		const budget = Number.isNaN(rawBudget)
-			? VARIANT_SYNC_SKU_CLAIM_BUDGET
-			: Math.max(1, Math.floor(rawBudget));
+		const budget = normalizeSkuClaimBudget(input.skuClaimBudget);
 		const deferred = new Set<string>();
 		let claimed = 0;
 		try {
 			for (const declare of input.declares) {
-				if (this.#resurrectsWithSku(input, declare)) {
-					if (claimed >= budget) {
+				const resurrectSku = this.#resurrectingSku(input, declare);
+				if (resurrectSku !== null) {
+					if (deferred.size > 0) {
 						deferred.add(declare.variantKey);
 						continue;
 					}
-					claimed++;
+					const free =
+						!this.#skuTakenByLiveVariant(resurrectSku, {
+							productId: input.productId,
+							variantKey: declare.variantKey,
+						}) && !this.#skuTakenByLiveProduct(resurrectSku);
+					if (free) {
+						if (claimed >= budget) {
+							deferred.add(declare.variantKey);
+							continue;
+						}
+						claimed++;
+					}
 				}
 				this.#upsertVariant(
 					{
@@ -1038,26 +1047,25 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		}
 	}
 
-	/** Would this declare bring an orphan back WITH its sku? `#upsertVariant`'s own
-	 *  resurrect test, asked before it runs. */
-	#resurrectsWithSku(
+	/** The stored sku of an orphan this declare would bring back, or `null` when
+	 *  the declare does not resurrect a sku'd orphan. Mirrors `#upsertVariant`'s
+	 *  resurrect guards without checking live rival ownership so deferral past the
+	 *  budget stays in declared order. */
+	#resurrectingSku(
 		{ productId, contentUpdatedAt }: ApplyVariantSyncInput,
 		{ variantKey, key }: VariantSyncDeclare,
-	): boolean {
+	): Sku | null {
 		const existing = this.#variants.get(
 			InMemoryProductCommerceStore.#variantId(productId, variantKey),
 		);
 		if (existing === undefined || existing.orphanedAt === null || existing.sku === null) {
-			return false;
+			return null;
 		}
-		if (existing.idempotencyKey === key) return false;
+		if (existing.idempotencyKey === key) return null;
 		if (existing.contentUpdatedAt !== null && contentUpdatedAt <= existing.contentUpdatedAt) {
-			return false;
+			return null;
 		}
-		return (
-			!this.#skuTakenByLiveVariant(existing.sku, { productId, variantKey }) &&
-			!this.#skuTakenByLiveProduct(existing.sku)
-		);
+		return existing.sku;
 	}
 
 	/**

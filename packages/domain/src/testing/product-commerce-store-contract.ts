@@ -6451,7 +6451,7 @@ export function productCommerceStoreContract(
 					expect(byKey.get("s02")?.price).toEqual(money(cents(2000), currency("EUR")));
 				});
 
-				test("fractional and NaN skuClaimBudget values stay bounded and consistent (#637)", async () => {
+				test("fractional, NaN, infinite, and non-number skuClaimBudget values stay bounded and consistent (#637)", async () => {
 					const h = await makeStore();
 					const pidFrac = "prod-avs-frac";
 					const fracKeys = await skuSizes(h, pidFrac, 3);
@@ -6466,6 +6466,67 @@ export function productCommerceStoreContract(
 					expect(await batchSave(h, pidNan, readdAll(nanKeys), Number.NaN)).toEqual({
 						deferred: nanKeys.slice(-1),
 					});
+
+					const pidPosInf = "prod-avs-pos-inf";
+					const posInfKeys = await skuSizes(h, pidPosInf, VARIANT_SYNC_SKU_CLAIM_BUDGET + 1);
+					await batchSave(h, pidPosInf, dropAll);
+					expect(
+						await batchSave(h, pidPosInf, readdAll(posInfKeys), Number.POSITIVE_INFINITY),
+					).toEqual({
+						deferred: posInfKeys.slice(-1),
+					});
+
+					const pidNegInf = "prod-avs-neg-inf";
+					const negInfKeys = await skuSizes(h, pidNegInf, 3);
+					await batchSave(h, pidNegInf, dropAll);
+					expect(
+						await batchSave(h, pidNegInf, readdAll(negInfKeys), Number.NEGATIVE_INFINITY),
+					).toEqual({
+						deferred: ["s01", "s02"],
+					});
+
+					const pidBad = "prod-avs-non-number";
+					const badKeys = await skuSizes(h, pidBad, VARIANT_SYNC_SKU_CLAIM_BUDGET + 1);
+					await batchSave(h, pidBad, dropAll);
+					expect(await batchSave(h, pidBad, readdAll(badKeys), "bad" as unknown as number)).toEqual(
+						{
+							deferred: badKeys.slice(-1),
+						},
+					);
+				});
+
+				test("once deferral begins, a later resurrecting orphan whose sku was taken by a rival is also deferred in declared order (#637)", async () => {
+					const h = await makeStore();
+					const pid = "prod-avs-defer-taken";
+					const keys = await skuSizes(h, pid, 3);
+					await batchSave(h, pid, dropAll);
+
+					h.advanceClock(61_000);
+					const takenSku = skuFor(pid, "s02");
+					await h.store.upsert(
+						{ productId: productId("prod-avs-defer-taken-rival"), sku: sku(takenSku) },
+						idempotencyKey("avs-defer-taken-rival"),
+					);
+
+					// s00 spends the single claim slot; s01 defers; s02 also defers without
+					// resurrecting early, even though its sku is held by a live rival.
+					const save = readdAll(keys);
+					expect(await batchSave(h, pid, save, 1)).toEqual({ deferred: ["s01", "s02"] });
+					const mid = await h.store.listVariants(productId(pid));
+					expect(mid.map((v) => [v.variantKey, v.orphanedAt === null, v.sku])).toEqual([
+						["s00", true, skuFor(pid, "s00")],
+						["s01", false, skuFor(pid, "s01")],
+						["s02", false, takenSku],
+					]);
+
+					// Follow-up save brings s01 back with its sku and s02 without it.
+					expect(await batchSave(h, pid, save, 1)).toEqual({ deferred: [] });
+					const after = await h.store.listVariants(productId(pid));
+					expect(after.map((v) => [v.variantKey, v.orphanedAt === null, v.sku])).toEqual([
+						["s00", true, skuFor(pid, "s00")],
+						["s01", true, skuFor(pid, "s01")],
+						["s02", true, null],
+					]);
 				});
 			});
 		});

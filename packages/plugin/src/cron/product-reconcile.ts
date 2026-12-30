@@ -333,7 +333,7 @@ function syncWriteCalls(
 		return (
 			existing !== undefined &&
 			existing.orphanedAt !== null &&
-			existing.sku !== null &&
+			existing.sku != null &&
 			(existing.contentUpdatedAt === null || plan.watermark > existing.contentUpdatedAt)
 		);
 	});
@@ -1126,7 +1126,10 @@ export async function reconcileProductCommerce(
 							rethrow: isSweepQueryCeilingError,
 							skuClaimBudget: Math.min(
 								VARIANT_SYNC_SKU_CLAIM_BUDGET,
-								Math.max(1, budget.remainingQueries() - SYNC_WRITE_CALLS - SYNC_CLAIM_READS),
+								Math.max(
+									1,
+									Math.floor(budget.remainingQueries()) - SYNC_WRITE_CALLS - SYNC_CLAIM_READS,
+								),
 							),
 						});
 						// Part of the way (#637): some sizes are back, the rest are still owed. Not
