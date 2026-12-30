@@ -190,6 +190,29 @@ describeEachDialect("the coupon release's last check", (ctx) => {
 		expect(await h.usesOf("c1")).toBe(1);
 	});
 
+	test("a redemption counted only after it was listed owes one, so it is asked for", async () => {
+		const h = await redeemed("k-1");
+		const docId = couponRedemptionDocId("c1", "k-1");
+		const applied = await redemptions().get(docId);
+		if (applied === null) throw new Error("no redemption");
+		await redemptions().put(docId, { ...applied, state: "claimed", outcome: null });
+		// Its owner finishes in between: the release listed it `claimed`, and deletes it applied.
+		let finished = false;
+		const { store, calls } = watched(undefined, async () => {
+			if (finished) return;
+			finished = true;
+			await redemptions().put(docId, applied);
+		});
+		expect(await store.releaseByOrder(ORDER)).toBe(1);
+		expect(calls.slice(calls.indexOf("hook:3"))).toEqual([
+			"hook:3",
+			"compareAndDelete",
+			"updateIf",
+		]);
+		expect(await held()).toBe(0);
+		expect(await h.usesOf("c1")).toBe(0);
+	});
+
 	test("the figure covers a coupon document Postgres has to have repaired first", async () => {
 		const h = await redeemed("k-1");
 		// As a release before the write guard left it: `jsonb` cannot read a lone

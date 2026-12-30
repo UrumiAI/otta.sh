@@ -3,8 +3,8 @@
  *
  * WHY. The sweep checks the tick's room once, before a release starts (#621,
  * `cron-expire-coupon-release.test.ts`), and lets it run a few calls past the
- * ceiling. A release can cost more than both: a per-customer slot write lost three
- * times or more, a redemption still `bumping` that has to be settled first, an order
+ * ceiling. A release can cost more than both: a per-customer slot write lost twice
+ * or more, a redemption still `bumping` that has to be settled first, an order
  * holding two redemptions, a legacy coupon document Postgres makes the store repair in
  * the middle of the decrement. The ceiling then fell between the redemption's guarded
  * delete and the decrement, and `usesCount` stayed one high with nothing left for a
@@ -195,7 +195,12 @@ async function stage(storage: StorageAccess, shape: Shape) {
 		const docs = collectionOf<CouponDoc>(storage, COUPONS_COLLECTION);
 		const doc = await docs.get(COUPON);
 		if (doc === null) throw new Error("no coupon");
-		await docs.put(COUPON, { ...doc, usesCount: 0, lastRedeemedKey: null });
+		await docs.put(COUPON, {
+			...doc,
+			usesCount: 0,
+			lastRedeemedKey: null,
+			lastRedemptionId: null,
+		});
 	}
 	if (shape.orphaned === true) {
 		const expired = await adapters(storage).orderStore.expire(
@@ -219,7 +224,7 @@ const SHAPES: readonly Shape[] = [
 	{ name: "a bumping redemption, not counted yet", bumping: "uncounted" },
 	{ name: "two redemptions for one order", twice: true },
 	{ name: "two lost slot writes, a decrement resent", slotRaces: 2, repaired: true },
-	// That leg starts with two calls to spare for its reads, so it takes one more.
+	// That leg opens no commit window, but starts with two calls to spare for its reads.
 	{ name: "coupon-orphans, four lost slot writes", slotRaces: 4, orphaned: true },
 ];
 

@@ -171,10 +171,11 @@ export type RedemptionOutcome =
  * NOTHING else, so a redemption never waits on another redemption of the same
  * coupon: the retry depth is bounded by the headroom, not by the crowd.
  *
- * `lastRedeemedKey` is stamped by that same statement, but it is NOT what makes
- * the bump once-only — the redemption document's own state machine is (see
- * `EmdashCouponStore`). It is a best-effort WITNESS for one crash seam, and a
- * peer's bump overwrites it, which is exactly why it may never be load-bearing.
+ * `lastRedemptionId` is stamped by that same statement (and `lastRedeemedKey` beside
+ * it), but it is NOT what makes the bump once-only — the redemption document's own
+ * state machine is (see `EmdashCouponStore`). It is a best-effort WITNESS for one
+ * crash seam, and a peer's bump overwrites it, which is exactly why it may never be
+ * load-bearing.
  */
 export interface CouponDoc {
 	readonly couponId: string;
@@ -193,11 +194,19 @@ export interface CouponDoc {
 	readonly maxUsesPerCustomer: number | null;
 	readonly usesCount: number;
 	/**
-	 * The idempotency key whose `+1` the counter last applied, stamped by the
-	 * guarded increment itself. A replayer that finds its own key here knows the
-	 * bump landed and must not repeat it.
+	 * The idempotency key whose `+1` the counter last applied. No longer read: a released
+	 * key can be redeemed again, so it cannot say which redemption was counted. Still
+	 * written, for an older release running against the same store.
 	 */
 	readonly lastRedeemedKey: string | null;
+	/**
+	 * The redemption whose `+1` the counter last applied, stamped by the guarded
+	 * increment itself. A replayer that finds its own redemption here knows the bump
+	 * landed and must not repeat it. Never filtered on, so it is no index and needs no
+	 * backfill: an older release writes the key alone, and a `+1` it made and died before
+	 * recording is made again, one HIGH until `recountUses` (never low).
+	 */
+	readonly lastRedemptionId?: string | null;
 	readonly createdAt: string;
 }
 
