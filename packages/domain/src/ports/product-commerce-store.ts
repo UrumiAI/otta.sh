@@ -1352,8 +1352,50 @@ export interface ProductCommerceStore {
 	 * unknown product with no declares is a no-op (nothing to declare, nothing
 	 * live to drop); with declares, the product is created as a shell exactly as
 	 * `upsertVariant` creates it.
+	 *
+	 * THE SKU WORK IS BOUNDED (issue #637). Everything else here is one write, but a
+	 * live sku is a claim of its own, and a store may have to take each one
+	 * separately. So one call takes back at most `skuClaimBudget` of them, and the
+	 * outcome above holds with two allowances:
+	 *  - A RESURRECT PAST THE BUDGET IS DEFERRED, in declared order. The row is left
+	 *    exactly as it was — orphaned, its sku and price kept, neither the declare's
+	 *    key nor its watermark stamped — and its key is named in the result. It is
+	 *    put off rather than brought back without its sku, because a cleared sku has
+	 *    to be typed in again by hand. Sending the same save again, or any later one
+	 *    that declares it, resumes there: what already applied is a replay, what was
+	 *    deferred still resurrects. A declare that needs no claim (a new size, a
+	 *    rename, a size with no sku) is never deferred.
+	 *  - THE SKUS OF A DROP MAY BE FREED LATE. `deactivateVariant` frees the sku at
+	 *    once; a save that drops many, or has no budget left to free them, may leave
+	 *    them held by the orphans until another unit asks for one. For up to a minute
+	 *    after that sku was last claimed the asker is then refused
+	 *    (`SkuConflictError`), or comes back without it if it is a dropped variant or
+	 *    a deleted product returning. Never for good, and never to the orphan itself,
+	 *    which comes back with it unless another unit has taken it since.
 	 */
-	applyVariantSync(input: ApplyVariantSyncInput): Promise<void>;
+	applyVariantSync(input: ApplyVariantSyncInput): Promise<VariantSyncResult>;
+}
+
+/**
+ * How many sku claims one `applyVariantSync` call takes unless its input says
+ * otherwise (issue #637). Sized for Workers Free's 50 queries an invocation, which
+ * the CMS's own save shares: a publish that spends all of it makes about 30 calls.
+ */
+export const VARIANT_SYNC_SKU_CLAIM_BUDGET = 20;
+
+/**
+ * Normalize an `applyVariantSync` claim budget to a positive integer (#637).
+ * Missing, non-number, `NaN`, and `+Infinity` inputs fall back to
+ * {@link VARIANT_SYNC_SKU_CLAIM_BUDGET} so an invalid or unbounded value can never
+ * bypass the cap; `-Infinity` and values below one clamp to `1` so every call
+ * still makes forward progress.
+ */
+export function normalizeSkuClaimBudget(raw: number | undefined): number {
+	if (typeof raw !== "number" || Number.isNaN(raw) || raw === Number.POSITIVE_INFINITY) {
+		return VARIANT_SYNC_SKU_CLAIM_BUDGET;
+	}
+	if (raw < 1) return 1;
+	return Math.floor(raw);
 }
 
 /** One declare of an {@link ApplyVariantSyncInput}: the single-row
@@ -1379,6 +1421,18 @@ export interface ApplyVariantSyncInput {
 	/** The replay key for orphaning `variantKey`, or `null` to withhold the drop
 	 *  phase (see `applyVariantSync`). */
 	orphanKey: ((variantKey: string) => IdempotencyKey) | null;
+	/** The most sku claims this call may take one by one; resurrects past it are
+	 *  deferred (see `applyVariantSync`). Default
+	 *  {@link VARIANT_SYNC_SKU_CLAIM_BUDGET}. Below one it counts as one, so every
+	 *  call that defers has also made progress. */
+	skuClaimBudget?: number;
+}
+
+/** What `ProductCommerceStore.applyVariantSync` left for a later call. */
+export interface VariantSyncResult {
+	/** The declared variant keys whose resurrect was put off, in declared order.
+	 *  Empty when the save applied whole, which is nearly always. */
+	readonly deferred: readonly string[];
 }
 
 // -- Variants: one commerce row per sellable unit ----------------------------

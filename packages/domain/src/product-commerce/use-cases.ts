@@ -14,6 +14,7 @@ import type {
 	UpdateProductVariantFieldsInput,
 	UpsertProductCommerceInput,
 	UpsertProductVariantInput,
+	VariantSyncResult,
 } from "../ports/product-commerce-store.js";
 import { isProductTaxStatus } from "../ports/product-commerce-store.js";
 import { validateDownloadAsset } from "./download-asset.js";
@@ -428,6 +429,6 @@ export async function deactivateProductVariant(
 export async function applyProductVariantSync(
 	store: ProductCommerceStore,
 	input: ApplyVariantSyncInput,
-): Promise<void> {
+): Promise<VariantSyncResult> {
 	return store.applyVariantSync(input);
 }

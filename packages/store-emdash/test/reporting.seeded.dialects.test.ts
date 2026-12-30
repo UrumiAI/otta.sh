@@ -547,6 +547,55 @@ describeEachDialect("EmdashReportingStore seeded aggregates", (ctx) => {
 			);
 			expect(await h.store.lowStock(5)).toEqual([{ sku: "SKU-STRAY", onHand: 0, title: null }]);
 		});
+
+		test("an orphaned digital variant whose claim stayed live after a bulk drop still lists untitled (#637)", async () => {
+			const h = makeReportingHarness(bound.storage);
+			const at = "2026-07-10T00:00:00.000Z";
+			const productId = brandProductId("p-ebook-dropped");
+			await collectionOf<ProductCommerceDoc>(bound.storage, PRODUCT_COMMERCE_COLLECTION).put(
+				productId,
+				{
+					...newShellProductDoc(productId, at),
+					lifecycle: "live",
+					sku: brandSku("SKU-EBOOK-DROPPED-PARENT"),
+					title: "Dropped Ebook",
+					productKind: "digital",
+					active: true,
+					publishKey: publishKeyFor(true),
+					variants: {
+						v1: {
+							variantKey: "v1",
+							sku: brandSku("SKU-EBOOK-ORPHAN"),
+							price: null,
+							title: "Dropped Format",
+							orphanedAt: at,
+							idempotencyKey: idempotencyKey("seed-dropped-v1"),
+							contentUpdatedAt: at,
+							createdAt: at,
+							updatedAt: at,
+						},
+					},
+				},
+			);
+			await collectionOf<SkuOwnerDoc>(bound.storage, SKU_OWNERS_COLLECTION).put(
+				"SKU-EBOOK-ORPHAN",
+				{
+					sku: "SKU-EBOOK-ORPHAN",
+					ownerKind: "variant",
+					ownerId: productId,
+					variantKey: "v1",
+					live: true,
+					claimedAt: at,
+				},
+			);
+			await collectionOf<InventoryDoc>(bound.storage, INVENTORY_COLLECTION).put(
+				"SKU-EBOOK-ORPHAN",
+				{ sku: "SKU-EBOOK-ORPHAN", onHand: 0, holds: {} },
+			);
+			expect(await h.store.lowStock(5)).toEqual([
+				{ sku: "SKU-EBOOK-ORPHAN", onHand: 0, title: null },
+			]);
+		});
 	});
 
 	test("a zero-total order in a revenue-counting state is a bucket at revenueCents 0", async () => {

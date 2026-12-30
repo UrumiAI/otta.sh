@@ -174,6 +174,7 @@ import type {
 	UpdateProductVariantFieldsInput,
 	UpsertProductCommerceInput,
 	UpsertProductVariantInput,
+	VariantSyncResult,
 	VariantUpdateResult,
 } from "../product-commerce/commerce-client.js";
 import { CONSOLE_LOGGER } from "../logging/console-logger.js";
@@ -617,18 +618,28 @@ export class InProcessCommerceClient implements CommerceClient {
 	 * exactly as the per-row routes validate each row — the whole batch before
 	 * anything is written — and each orphan key as the store asks for it.
 	 */
-	async applyProductVariantSync(productId: string, input: ApplyVariantSyncInput): Promise<void> {
+	async applyProductVariantSync(
+		productId: string,
+		input: ApplyVariantSyncInput,
+	): Promise<VariantSyncResult> {
 		requireProductId(productId);
 		requireWatermark("contentUpdatedAt", input.contentUpdatedAt);
+		if (
+			input.skuClaimBudget !== undefined &&
+			(typeof input.skuClaimBudget !== "number" || !Number.isSafeInteger(input.skuClaimBudget))
+		) {
+			throw new CommerceInputError("skuClaimBudget", "must be a safe integer");
+		}
 		for (const declare of input.declares) {
 			requireVariantKey(declare.variantKey);
 			requireIdempotencyKey(declare.idempotencyKey);
 			if (declare.title !== undefined) requireTitle(declare.title);
 		}
 		const orphanIdempotencyKey = input.orphanIdempotencyKey;
-		await applyProductVariantSync(this.#stores.productCommerce, {
+		return await applyProductVariantSync(this.#stores.productCommerce, {
 			productId: toProductId(productId),
 			contentUpdatedAt: input.contentUpdatedAt,
+			...(input.skuClaimBudget !== undefined ? { skuClaimBudget: input.skuClaimBudget } : {}),
 			declares: input.declares.map((declare) => ({
 				variantKey: declare.variantKey,
 				...(declare.title !== undefined ? { title: declare.title } : {}),

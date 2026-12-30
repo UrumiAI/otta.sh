@@ -26,7 +26,10 @@ import type {
 	UpdateProductVariantFieldsInput,
 	UpsertProductCommerceInput,
 	UpsertProductVariantInput,
+	VariantSyncDeclare,
+	VariantSyncResult,
 } from "../ports/product-commerce-store.js";
+import { normalizeSkuClaimBudget } from "../ports/product-commerce-store.js";
 import {
 	InvalidLowStockThresholdError,
 	InvalidProductFieldError,
@@ -977,8 +980,10 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 	 *  revision to contend for, so it is LITERALLY the definition the port states:
 	 *  the declares in order through `upsertVariant`, then `deactivateVariant` for
 	 *  every key still live and not declared — after validating the whole batch,
-	 *  so a bad entry writes nothing. */
-	async applyVariantSync(input: ApplyVariantSyncInput): Promise<void> {
+	 *  so a bad entry writes nothing. A map has no claims to pay for, so the claim
+	 *  budget (#637) is counted here only to state what it defers: each resurrect
+	 *  that gets its sku back spends one. */
+	async applyVariantSync(input: ApplyVariantSyncInput): Promise<VariantSyncResult> {
 		if (typeof input.productId !== "string" || input.productId.length === 0) {
 			throw new MissingProductIdError();
 		}
@@ -989,8 +994,30 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 		}
 		const previous = this.#variants;
 		this.#variants = new Map(previous);
+		const budget = normalizeSkuClaimBudget(input.skuClaimBudget);
+		const deferred = new Set<string>();
+		let claimed = 0;
 		try {
 			for (const declare of input.declares) {
+				const resurrectSku = this.#resurrectingSku(input, declare);
+				if (resurrectSku !== null) {
+					if (deferred.size > 0) {
+						deferred.add(declare.variantKey);
+						continue;
+					}
+					const free =
+						!this.#skuTakenByLiveVariant(resurrectSku, {
+							productId: input.productId,
+							variantKey: declare.variantKey,
+						}) && !this.#skuTakenByLiveProduct(resurrectSku);
+					if (free) {
+						if (claimed >= budget) {
+							deferred.add(declare.variantKey);
+							continue;
+						}
+						claimed++;
+					}
+				}
 				this.#upsertVariant(
 					{
 						productId: input.productId,
@@ -1001,7 +1028,7 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 					declare.key,
 				);
 			}
-			if (input.orphanKey === null) return;
+			if (input.orphanKey === null) return { deferred: [...deferred] };
 			const declared = new Set(input.declares.map((declare) => declare.variantKey));
 			for (const variant of this.#variants.values()) {
 				if (variant.productId !== input.productId) continue;
@@ -1013,10 +1040,32 @@ export class InMemoryProductCommerceStore implements ProductCommerceStore {
 					input.contentUpdatedAt,
 				);
 			}
+			return { deferred: [...deferred] };
 		} catch (err) {
 			this.#variants = previous;
 			throw err;
 		}
+	}
+
+	/** The stored sku of an orphan this declare would bring back, or `null` when
+	 *  the declare does not resurrect a sku'd orphan. Mirrors `#upsertVariant`'s
+	 *  resurrect guards without checking live rival ownership so deferral past the
+	 *  budget stays in declared order. */
+	#resurrectingSku(
+		{ productId, contentUpdatedAt }: ApplyVariantSyncInput,
+		{ variantKey, key }: VariantSyncDeclare,
+	): Sku | null {
+		const existing = this.#variants.get(
+			InMemoryProductCommerceStore.#variantId(productId, variantKey),
+		);
+		if (existing === undefined || existing.orphanedAt === null || existing.sku === null) {
+			return null;
+		}
+		if (existing.idempotencyKey === key) return null;
+		if (existing.contentUpdatedAt !== null && contentUpdatedAt <= existing.contentUpdatedAt) {
+			return null;
+		}
+		return existing.sku;
 	}
 
 	/**

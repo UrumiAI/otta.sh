@@ -1901,7 +1901,9 @@ it and the measured costs: Free takes 1 hold, 1 order and 1 email a tick at most
 fits a Free tick); Paid up to 18, 18 and 15, which clears a backlog of the size QA saw (14–18 due
 in one tick) in about one tick.
 The 9.5 s time budget applies on both plans, so on Paid it — not the query count — is usually
-what ends a busy tick. **30 is also the minimum**: below it the costliest critical unit (a hold
+what ends a busy tick. The setting has one use outside the sweep: at more than 50, a product save
+that brings back more than 20 removed variants with SKUs restores all of them at once instead of 20
+a save. **30 is also the minimum**: below it the costliest critical unit (a hold
 expiry with its list, 22 calls, plus the tick's own reads and reserve) could not start
 behind the other legs' due checks, and hold expiry would stall. Any whole number from 30 to 900 is accepted on save
 (anything else is refused with a message, never clamped); a stored value outside those bounds is

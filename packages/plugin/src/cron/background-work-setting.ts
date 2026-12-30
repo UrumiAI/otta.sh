@@ -15,7 +15,9 @@
  * the domain has no notion of a Cloudflare plan — so it sits beside the other
  * plugin-scoped settings (e.g. `settings:storeDisplayName`).
  * The admin form beside the cart hold TTL is its one writer; the sweep reads it
- * once per tick.
+ * once per tick. A content hook reads it too, but only when a save brings back more
+ * sizes than one variant sync may, to learn whether the plan has room for another
+ * (`roomOnPaid` in `sync/hooks.ts`, #637).
  *
  * NEVER TRUSTED ON READ. A stored value outside the bounds — written by anything
  * but the form — is ignored for the Free default, logged, and never used: a

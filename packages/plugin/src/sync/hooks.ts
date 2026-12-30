@@ -1,4 +1,8 @@
 import { makeCommerceClient } from "../commerce/make-commerce-client.js";
+import {
+	readBackgroundWork,
+	WORKERS_FREE_MAX_QUERY_BUDGET,
+} from "../cron/background-work-setting.js";
 import { ALLOWED_HOSTS } from "../manifest.js";
 import type {
 	ContentDeleteEvent,
@@ -121,6 +125,16 @@ import { syncVariants, type VariantSyncClient, type VariantSyncOutcome } from ".
  * that list, or drawing them as ordinary rows, is not a display choice — it
  * removes the enforcement this design substitutes for the refusal.
  */
+
+/**
+ * Whether a content hook may send its variant sync again for the sizes the first
+ * call left (#637): only on Workers Paid, whose invocations have a thousand queries
+ * rather than fifty. The plan is what the operator set as "Background work per
+ * minute", read only when asked. Unset, or unreadable, it is Free.
+ */
+function roomOnPaid(ctx: PluginContext): () => Promise<boolean> {
+	return async () => (await readBackgroundWork(ctx)) > WORKERS_FREE_MAX_QUERY_BUDGET;
+}
 
 /**
  * The content field carrying the product title — the value an ORDER LINE
@@ -440,6 +454,7 @@ export function createAfterSaveHandler(
 				watermark,
 				hook: "content:afterSave",
 				allowedHosts,
+				roomForMore: roomOnPaid(ctx),
 			});
 		} catch (err) {
 			console.error(
@@ -761,6 +776,7 @@ export function createAfterPublishHandler(
 				watermark,
 				hook: "content:afterPublish",
 				allowedHosts,
+				roomForMore: roomOnPaid(ctx),
 			});
 		} catch (err) {
 			console.error(
@@ -793,6 +809,10 @@ export interface LiveSyncInput {
 	/** Errors that must propagate rather than be logged as a lost upsert: the
 	 *  cron tick's query ceiling, which is the tick's budget, not a storage fault. */
 	readonly rethrow?: (err: unknown) => boolean;
+	/** The variant sync's claim budget and its room for another round (#637); see
+	 *  `SyncVariantsInput`. */
+	readonly skuClaimBudget?: number;
+	readonly roomForMore?: () => Promise<boolean>;
 }
 
 /** What a row must hold for {@link titleHeld}: written structurally so a caller
@@ -922,6 +942,8 @@ export async function syncLiveProduct(
 		hook,
 		allowedHosts,
 		...(input.rethrow === undefined ? {} : { rethrow: input.rethrow }),
+		...(input.skuClaimBudget === undefined ? {} : { skuClaimBudget: input.skuClaimBudget }),
+		...(input.roomForMore === undefined ? {} : { roomForMore: input.roomForMore }),
 	});
 	return { kind: "synced", upsert, variants };
 }

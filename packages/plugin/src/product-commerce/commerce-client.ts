@@ -213,6 +213,17 @@ export interface ApplyVariantSyncInput {
 	 *  to withhold the drop phase. A function because the drop set is computed
 	 *  by the store, from the same read its one write commits against. */
 	orphanIdempotencyKey: ((variantKey: string) => string) | null;
+	/** The most sku claims this call may take one by one; sizes past it are left
+	 *  for a later call and named in the result (#637). The store's own bound,
+	 *  sized for Workers Free, when absent. */
+	skuClaimBudget?: number;
+}
+
+/** What one variant sync left undone: the re-added sizes with a sku that did not
+ *  fit its claim budget. They are untouched, and sending the same sync again (or
+ *  any later save) brings them back. Empty when the save applied whole. */
+export interface VariantSyncResult {
+	readonly deferred: readonly string[];
 }
 
 /** The ADMIN edit's body — the commerce-owned fields only. `title` is absent BY
@@ -352,8 +363,12 @@ export interface CommerceClient {
 	/** The CMS sync of ONE save (#602): every declare and the orphan of every
 	 *  live variant the save no longer declares, in one store write. The outcome
 	 *  is exactly `upsertProductVariant` per declare then `deactivateProductVariant`
-	 *  per dropped key — at the cost of one read and one write. */
-	applyProductVariantSync(productId: string, input: ApplyVariantSyncInput): Promise<void>;
+	 *  per dropped key — at the cost of one read and one write, plus at most
+	 *  `skuClaimBudget` sku claims (#637). */
+	applyProductVariantSync(
+		productId: string,
+		input: ApplyVariantSyncInput,
+	): Promise<VariantSyncResult>;
 	/** The guarded ADMIN edit. `expectedUpdatedAt` is the compare-and-set
 	 *  watermark read off the row; every refusal is a typed result, never a
 	 *  thrown transport error. */
