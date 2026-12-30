@@ -673,7 +673,11 @@ export type { Logger } from "./ports/logger.js";
 export { NOOP_LOGGER } from "./ports/logger.js";
 export type { IdGen } from "./ports/id-gen.js";
 export { commit, release, removeStock, reserve, restock } from "./inventory/use-cases.js";
-export { isProductTaxStatus, PRODUCT_TAX_STATUSES } from "./ports/product-commerce-store.js";
+export {
+	isProductTaxStatus,
+	PRODUCT_TAX_STATUSES,
+	VARIANT_SYNC_SKU_CLAIM_BUDGET,
+} from "./ports/product-commerce-store.js";
 export type {
 	DownloadAsset,
 	InventoryPolicy,
@@ -693,6 +697,7 @@ export type {
 	ProductVariantUpdateResult,
 	ApplyVariantSyncInput,
 	VariantSyncDeclare,
+	VariantSyncResult,
 	RestoreProductCommerceOptions,
 	UpdateProductCommerceFieldsInput,
 	UpdateProductVariantFieldsInput,
