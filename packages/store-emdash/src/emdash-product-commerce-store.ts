@@ -1966,7 +1966,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const locking: SkuOwnerDoc = {
 				...claim.doc,
 				withdrawing: true,
-				claimedAt: validateCommerceClock(this.#clock.now()).toISOString(),
+				claimedAt: nextClaimedAtIso(claim.doc.claimedAt, this.#clock.now()),
 			};
 			const locked = await this.#skuOwners.compareAndSet(claim.sku, claim.revision, locking);
 			if (!locked.applied) return;
@@ -2034,14 +2034,20 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const current = await this.#skuOwners.getVersioned(sku);
 			const renaming = fromSku !== null && fromSku !== sku;
 			const occupied = renaming && (await this.#inventory.get(sku)) !== null;
-			const allocation = () =>
-				newSkuOwnerDoc(
+			const allocation = () => {
+				const now = this.#clock.now();
+				const claimedAt =
+					current === null
+						? validateCommerceClock(now).toISOString()
+						: nextClaimedAtIso(current.value.claimedAt, now);
+				return newSkuOwnerDoc(
 					sku,
 					ref,
-					validateCommerceClock(this.#clock.now()).toISOString(),
+					claimedAt,
 					renaming && !occupied,
 					renaming && !occupied ? uuidIdGen.newId() : undefined,
 				);
+			};
 			if (current?.value.live) {
 				const doc = current.value;
 				const hold = { sku, revision: current.revision, doc };
@@ -2273,7 +2279,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	async #rewriteClaim(claim: SkuOwnerDoc, ref: SkuOwnerRef): Promise<string | null> {
 		const now = validateCommerceClock(this.#clock.now());
 		const renewingOwn = claim.live && isOwnedBy(claim, ref);
-		const claimedAt = renewingOwn ? nextClaimedAtIso(claim.claimedAt, now) : now.toISOString();
+		const claimedAt = nextClaimedAtIso(claim.claimedAt, now);
 		const written = await this.#skuOwners.updateIf(claim.sku, {
 			where: sameClaim(claim),
 			set: renewingOwn ? { claimedAt } : newSkuOwnerDoc(claim.sku, ref, claimedAt, false),
@@ -2516,7 +2522,8 @@ function byNewestFirst(a: ProductCommerceDoc, b: ProductCommerceDoc): number {
  * Every value is valid RFC 3339 / ISO-8601 UTC, parses back to the exact
  * millisecond in `new Date(...)` (preserving exact `CLAIM_ABANDON_AFTER_MS`
  * expiry), and differs by string equality so {@link sameClaim} never misses a
- * same-millisecond `#heartbeatClaim` or `#rewriteClaim`.
+ * same-millisecond write (`#heartbeatClaim`, `#rewriteClaim`, `#claimSku`, or
+ * `#retireClaim`).
  */
 function nextClaimedAtIso(prior: string, now: Date): string {
 	const validNow = validateCommerceClock(now);

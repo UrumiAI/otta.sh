@@ -1361,7 +1361,8 @@ exactly as it is for every other document write in this package.
   comes back WITHOUT the sku, as it does for any claim in flight.
 
   *A bulk return takes each claim in one guarded write.* `updateIf` guards on the owner, the
-  lease stamp and `live`, all as read, so it is refused by any write in between. Two
+  lease stamp, `live`, `withdrawing`, and `allocationId`, all as read, and every non-release
+  write advances `claimedAt` strictly, so it is refused by any write in between. Two
   rules stand in for the heartbeat each claim used to get. A claim the size still holds is written too,
   never only read: a release left over from an earlier drop is pinned to the claim's
   revision, and the write is what moves that (`updateIf` does move it, by the host's

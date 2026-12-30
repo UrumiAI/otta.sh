@@ -37,6 +37,7 @@ import {
 	type CountingCollection,
 	failCall,
 	InjectedCrashError,
+	isClaimWrite,
 	isGuardedUpdate,
 	isUpdateWrite,
 	nthCall,
@@ -922,6 +923,211 @@ export function variantSyncClaimsCases(bound: { readonly storage: StorageAccess 
 			expect(await syncing).toEqual({ deferred: [] });
 			expect(await h.store.getByProductId(rival)).toMatchObject({ sku: "BULK-SKEW" });
 			expect(await liveSizes(h)).toEqual([["s00", null]]);
+			await expectClaimsTrue(h);
+		});
+
+		it("a same-millisecond release and guarded reclaim defeats a skewed-clock guarded claim takeover", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const rival = productId("rival-aba-rewrite");
+			const sharedSku = "BULK-ABA-REWRITE";
+
+			// Seed rival.v0 as an orphan holding sharedSku.
+			await h.store.applyVariantSync({
+				productId: rival,
+				contentUpdatedAt: at(1),
+				declares: [{ variantKey: "v0", title: "v0", key: idempotencyKey("aba-rw-r-decl") }],
+				orphanKey: () => idempotencyKey("aba-rw-r-drop"),
+			});
+			const rVar = (await h.products.get(rival))?.variants["v0"];
+			expect(
+				await h.store.updateVariantFields(
+					{ productId: rival, variantKey: "v0", sku: sku(sharedSku) },
+					idempotencyKey("aba-rw-r-sku"),
+					rVar?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			await h.store.deactivateVariant(rival, "v0", idempotencyKey("aba-rw-r-deact"), at(2));
+
+			// Seed pid.s00 on sharedSku, drop it, and resurrect it at T1 so sku_owners[sharedSku]
+			// stands at plain `.000Z` (`live: true`, `createsTarget: false`, no `allocationId`).
+			await h.store.applyVariantSync(save(["s00"], 1));
+			await assign(h, "s00", sharedSku);
+			await h.store.deactivateVariant(pid, "s00", idempotencyKey("aba-rw-p-drop1"), at(2));
+
+			const T1_MS = 1_000;
+			expect(await later(T1_MS).store.applyVariantSync(save(["s00"], 3))).toEqual({
+				deferred: [],
+			});
+			expect(await claimOf(h, sharedSku)).toMatchObject({
+				live: true,
+				ownerId: pid,
+				variantKey: "s00",
+				claimedAt: "2026-07-10T00:00:01.000Z",
+			});
+
+			// Worker D (clock T1) deactivates pid.s00, committing orphanedAt on pid and parking
+			// right before #releaseClaimAt writes `live: false`.
+			const parkedRelease = parkCall(owners(), onId(sharedSku, isUpdateWrite));
+			const deactivating = later(
+				T1_MS,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedRelease.collection),
+			).store.deactivateVariant(pid, "s00", idempotencyKey("aba-rw-p-drop2"), at(4));
+			await parkedRelease.arrived;
+
+			// Worker B (clock T1 + PAST_LEASE_MS) runs applyVariantSync on rival to resurrect v0:
+			// reads rev 1 (live: true, claimedAt: T1) + pid (s00 orphaned), judges it abandoned,
+			// and parks at #rewriteClaim's updateIf({ where: sameClaim(rev 1) }).
+			const parkedTakeover = parkCall(owners(), onId(sharedSku, isGuardedUpdate));
+			const taking = later(
+				T1_MS + PAST_LEASE_MS,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedTakeover.collection),
+			).store.applyVariantSync({
+				productId: rival,
+				contentUpdatedAt: at(5),
+				declares: [{ variantKey: "v0", title: "v0", key: idempotencyKey("aba-rw-r-res") }],
+				orphanKey: () => idempotencyKey("aba-rw-r-drop2"),
+			});
+			await parkedTakeover.arrived;
+
+			// Worker D finishes #releaseClaimAt -> rev 2: live: false, claimedAt: T1.
+			parkedRelease.release();
+			await deactivating;
+
+			// Worker A (clock T1, same ms) resurrects pid.s00 via applyVariantSync:
+			// enters #rewriteClaim with renewingOwn = false (claim.live === false).
+			// Strictly advancing claimedAt prevents rev 3 from matching sameClaim(rev 1).
+			expect(await later(T1_MS).store.applyVariantSync(save(["s00"], 5))).toEqual({
+				deferred: [],
+			});
+
+			// Worker B resumes updateIf({ where: sameClaim(rev 1) }). It must fail; Worker B
+			// retries, sees pid.s00 live, and resurrects rival.v0 without the sku.
+			parkedTakeover.release();
+			expect(await taking).toEqual({ deferred: [] });
+			expect(await liveSizes(h)).toEqual([["s00", sharedSku]]);
+			expect((await h.products.get(rival))?.variants["v0"]).toMatchObject({
+				orphanedAt: null,
+				sku: null,
+			});
+			await expectClaimsTrue(h);
+		});
+
+		it("a same-millisecond failed rename withdrawal and #claimSku reclaim defeats a skewed-clock guarded takeover", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const rival = productId("rival-aba-claim");
+			const renamer = productId("renamer-aba-claim");
+			const sharedSku = "BULK-ABA-CLAIM";
+
+			// Seed rival.v0 as an orphan holding sharedSku.
+			await h.store.applyVariantSync({
+				productId: rival,
+				contentUpdatedAt: at(1),
+				declares: [{ variantKey: "v0", title: "v0", key: idempotencyKey("aba-cl-r-decl") }],
+				orphanKey: () => idempotencyKey("aba-cl-r-drop"),
+			});
+			const rVar = (await h.products.get(rival))?.variants["v0"];
+			expect(
+				await h.store.updateVariantFields(
+					{ productId: rival, variantKey: "v0", sku: sku(sharedSku) },
+					idempotencyKey("aba-cl-r-sku"),
+					rVar?.updatedAt ?? "",
+				),
+			).toMatchObject({ ok: true });
+			await h.store.deactivateVariant(rival, "v0", idempotencyKey("aba-cl-r-deact"), at(2));
+
+			// Seed renamer holding an unrelated stocked sku so it attempts a pristine-target rename.
+			await h.store.upsert(
+				{ productId: renamer, sku: sku("BULK-ABA-OLD") },
+				idempotencyKey("aba-cl-renamer"),
+			);
+			await h.seedStock("BULK-ABA-OLD", 5);
+
+			// Seed pid.s00 on sharedSku, drop it, and resurrect at T1 so rev 1 has plain `.000Z`.
+			await h.store.applyVariantSync(save(["s00"], 1));
+			await assign(h, "s00", sharedSku);
+			await h.store.deactivateVariant(pid, "s00", idempotencyKey("aba-cl-p-drop1"), at(2));
+
+			const T1_MS = 1_000;
+			expect(await later(T1_MS).store.applyVariantSync(save(["s00"], 3))).toEqual({
+				deferred: [],
+			});
+			expect(await claimOf(h, sharedSku)).toMatchObject({
+				live: true,
+				ownerId: pid,
+				variantKey: "s00",
+				claimedAt: "2026-07-10T00:00:01.000Z",
+			});
+
+			// Worker D (clock T1) deactivates pid.s00 and parks before #releaseClaimAt.
+			const parkedRelease = parkCall(owners(), onId(sharedSku, isUpdateWrite));
+			const deactivating = later(
+				T1_MS,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedRelease.collection),
+			).store.deactivateVariant(pid, "s00", idempotencyKey("aba-cl-p-drop2"), at(4));
+			await parkedRelease.arrived;
+
+			// Worker B (clock T1 + PAST_LEASE_MS) reads rev 1 and parks at updateIf(sameClaim(rev 1)).
+			const parkedTakeover = parkCall(owners(), onId(sharedSku, isGuardedUpdate));
+			const taking = later(
+				T1_MS + PAST_LEASE_MS,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedTakeover.collection),
+			).store.applyVariantSync({
+				productId: rival,
+				contentUpdatedAt: at(5),
+				declares: [{ variantKey: "v0", title: "v0", key: idempotencyKey("aba-cl-r-res") }],
+				orphanKey: () => idempotencyKey("aba-cl-r-drop2"),
+			});
+			await parkedTakeover.arrived;
+
+			// Worker D releases rev 1 -> rev 2: live: false, claimedAt: T1.
+			parkedRelease.release();
+			await deactivating;
+
+			// At the exact same millisecond T1, renamer attempts a rename onto sharedSku whose
+			// pristine target inventory allocation fails before #heartbeatClaim, so #undoClaims
+			// runs #retireClaim -> leaves `live: false, withdrawing: true, allocationId`.
+			const failingInventory = failCall(
+				bound.storage[INVENTORY_COLLECTION]!,
+				onId(sharedSku, isClaimWrite),
+			);
+			const renamerDoc = await h.products.get(renamer);
+			await expect(
+				later(
+					T1_MS,
+					withCollection(bound.storage, INVENTORY_COLLECTION, failingInventory.collection),
+				).store.updateCommerceFields(
+					{ productId: renamer, sku: sku(sharedSku) },
+					idempotencyKey("aba-cl-rename-fail"),
+					renamerDoc?.updatedAt ?? "",
+				),
+			).rejects.toBeInstanceOf(InjectedCrashError);
+			const retiredClaim = await claimOf(h, sharedSku);
+			expect(retiredClaim).toMatchObject({
+				live: false,
+				withdrawing: true,
+				allocationId: expect.any(String),
+			});
+			expect(retiredClaim?.claimedAt).not.toBe("2026-07-10T00:00:01.000Z");
+
+			// Worker A (clock T1, same ms) resurrects pid.s00 via applyVariantSync:
+			// `withdrawing: true` forces oneWrite = false, so #takeSyncClaims goes through
+			// #reclaimSku -> #claimSku (current !== null) without calling #heartbeatClaim.
+			expect(await later(T1_MS).store.applyVariantSync(save(["s00"], 5))).toEqual({
+				deferred: [],
+			});
+			const reclaimed = await claimOf(h, sharedSku);
+			expect(reclaimed?.claimedAt).not.toBe(retiredClaim?.claimedAt);
+			expect(reclaimed?.claimedAt).not.toBe("2026-07-10T00:00:01.000Z");
+
+			// Worker B resumes updateIf({ where: sameClaim(rev 1) }). It must fail; Worker B
+			// retries, sees pid.s00 live, and resurrects rival.v0 without the sku.
+			parkedTakeover.release();
+			expect(await taking).toEqual({ deferred: [] });
+			expect(await liveSizes(h)).toEqual([["s00", sharedSku]]);
+			expect((await h.products.get(rival))?.variants["v0"]).toMatchObject({
+				orphanedAt: null,
+				sku: null,
+			});
 			await expectClaimsTrue(h);
 		});
 	});
