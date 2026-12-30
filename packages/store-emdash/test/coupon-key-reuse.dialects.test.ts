@@ -28,10 +28,13 @@ import {
 import { expect, test } from "vitest";
 import {
 	COUPON_BUMP_LEASE_MS,
+	COUPON_CUSTOMER_CAPS_COLLECTION,
 	COUPON_REDEMPTIONS_COLLECTION,
 	COUPONS_COLLECTION,
+	couponCustomerCapId,
 	couponRedemptionDocId,
 	isStorageContentionError,
+	type CouponCustomerCapDoc,
 	type CouponRedemptionDoc,
 	type EmdashCouponStore,
 	type StorageAccess,
@@ -43,9 +46,11 @@ import {
 	failCall,
 	InjectedCrashError,
 	isUpdateWrite,
+	isVersionedRead,
 	nthCall,
 	onId,
 	parkCall,
+	parkRead,
 	pausingStorage,
 	settleOne,
 	withCollection,
@@ -115,6 +120,7 @@ async function withoutRecordedId(h: CouponHarness, id: string): Promise<void> {
 describeEachDialect("a coupon key redeemed again while a caller is slow", (ctx) => {
 	const bound = ctx.useStorage(COUPON_LAYOUT);
 	const redemptions = () => bound.collection<CouponRedemptionDoc>(COUPON_REDEMPTIONS_COLLECTION);
+	const caps = () => bound.collection<CouponCustomerCapDoc>(COUPON_CUSTOMER_CAPS_COLLECTION);
 
 	function redeemInput(couponId: string, key = keyOf(couponId), customer = SHOPPER) {
 		return {
@@ -468,6 +474,8 @@ describeEachDialect("a coupon key redeemed again while a caller is slow", (ctx) 
 						const kept =
 							isOk(answer) &&
 							(isAnswer(late) || isStorageContentionError(late)) &&
+							(!isOk(late) ||
+								late.redemptionId === (slow.done ? twin.redemptionId : now.newer?.id)) &&
 							now.newer?.id === answer.redemptionId &&
 							now.newer.state === "applied" &&
 							owns("o-newer", answer) &&
@@ -517,6 +525,7 @@ describeEachDialect("a coupon key redeemed again while a caller is slow", (ctx) 
 					const kept =
 						isOk(answer) &&
 						(isAnswer(late) || isStorageContentionError(late)) &&
+						(!isOk(late) || late.redemptionId === now.newer?.id) &&
 						now.newer?.id === answer.redemptionId &&
 						now.newer.state === "applied" &&
 						now.applied === 1 &&
@@ -550,5 +559,121 @@ describeEachDialect("a coupon key redeemed again while a caller is slow", (ctx) 
 				slots: [keyOf(id)],
 			});
 		}
+	});
+
+	test.each([
+		{ label: "guest to signed-in", firstCustomer: undefined },
+		{ label: "cross-customer", firstCustomer: "cust-prior" },
+	])(
+		"a slow redeem following a newer redemption ($label) frees the followed customer's slot on COUPON_EXHAUSTED",
+		async ({ firstCustomer }) => {
+			const h = makeCouponHarness(bound.storage);
+			const [other] = await coupon(h, "c1", { maxUses: 1, others: 1 });
+			const docId = couponRedemptionDocId("c1", keyOf("c1"));
+			const firstInput =
+				firstCustomer === undefined
+					? { ...redeemInput("c1"), customerId: undefined }
+					: redeemInput("c1", keyOf("c1"), firstCustomer);
+
+			// R1 is left in `claimed` by a dying first attempt.
+			const dyingFirst = failCall(redemptions(), nthCall(1, onId(docId, isUpdateWrite)));
+			await expect(
+				storeOver(
+					h,
+					withCollection(bound.storage, COUPON_REDEMPTIONS_COLLECTION, dyingFirst.collection),
+				).redeem(firstInput),
+			).rejects.toBeInstanceOf(InjectedCrashError);
+			const r1 = (await redemptions().get(docId))?.redemptionId ?? "";
+			expect(r1).not.toBe("");
+
+			// Slow caller resolves R1 and parks before taking the bump right, then parks
+			// again inside `#takeOverBump` right before claiming SHOPPER's customer slot.
+			const beforeTake = parkRead(redemptions(), onId(docId, isVersionedRead));
+			const beforeSlot = parkRead(
+				caps(),
+				onId(couponCustomerCapId("c1", SHOPPER), isVersionedRead),
+			);
+			let slowStorage = withCollection(
+				bound.storage,
+				COUPON_REDEMPTIONS_COLLECTION,
+				beforeTake.collection,
+			);
+			slowStorage = withCollection(
+				slowStorage,
+				COUPON_CUSTOMER_CAPS_COLLECTION,
+				beforeSlot.collection,
+			);
+			const slow = settleOne(storeOver(h, slowStorage).redeem(firstInput));
+			await beforeTake.arrived;
+
+			// R1 is released, and signed-in SHOPPER starts R2 on the same key (left `claimed`).
+			await h.store.release(r1);
+			const dyingSecond = failCall(redemptions(), nthCall(1, onId(docId, isUpdateWrite)));
+			await expect(
+				storeOver(
+					h,
+					withCollection(bound.storage, COUPON_REDEMPTIONS_COLLECTION, dyingSecond.collection),
+				).redeem(redeemInput("c1")),
+			).rejects.toBeInstanceOf(InjectedCrashError);
+
+			// Slow caller misses R1, follows R2 into `#takeOverBump`, and parks before
+			// `#claimCustomerSlot(R2, 1)`.
+			beforeTake.release();
+			await beforeSlot.arrived;
+
+			// SHOPPER's retry finishes R2 as `COUPON_EXHAUSTED` and frees SHOPPER's slot.
+			expect(await h.store.redeem(redeemInput("c1"))).toEqual({
+				ok: false,
+				reason: "COUPON_EXHAUSTED",
+			});
+			expect(await h.slotsOf("c1", SHOPPER)).toEqual([]);
+
+			// Slow caller resumes, re-adds the key to SHOPPER's slot set, sees R2 refused,
+			// and MUST compensate SHOPPER's slot (not only R1's).
+			beforeSlot.release();
+			expect(await slow).toEqual({ ok: false, reason: "COUPON_EXHAUSTED" });
+			expect(await h.slotsOf("c1", SHOPPER)).toEqual([]);
+			if (firstCustomer !== undefined) {
+				expect(await h.slotsOf("c1", firstCustomer)).toEqual([]);
+			}
+
+			// Once the coupon has room again, SHOPPER can redeem under a new cart key.
+			await h.store.release(other ?? "");
+			expect(await h.store.redeem(redeemInput("c1", "k-next-cart"))).toMatchObject({
+				ok: true,
+				replayed: false,
+			});
+		},
+	);
+
+	test("a slow redeem released before #finish with no replacement rejects with StorageContentionError instead of returning a ghost ok", async () => {
+		const h = makeCouponHarness(bound.storage);
+		await coupon(h, "c1", { maxUses: 1, others: 0 });
+		const docId = couponRedemptionDocId("c1", keyOf("c1"));
+
+		// 1st getVersioned is `#takeBumpRight`; 2nd is `#finish` after the `+1` landed.
+		const beforeFinish = parkRead(redemptions(), nthCall(2, onId(docId, isVersionedRead)));
+		const slow = settleOne(
+			storeOver(
+				h,
+				withCollection(bound.storage, COUPON_REDEMPTIONS_COLLECTION, beforeFinish.collection),
+			).redeem(redeemInput("c1")),
+		);
+		await beforeFinish.arrived;
+
+		const doc = await redemptions().get(docId);
+		expect(doc?.state).toBe("bumping");
+		expect(await h.usesOf("c1")).toBe(1);
+
+		// The lease lapses and R1 is released with no replacement created under the key.
+		h.clock.advance(COUPON_BUMP_LEASE_MS + 1);
+		await storeOver(h, bound.storage).release(doc?.redemptionId ?? "");
+		expect(await stateOf(h, "c1")).toEqual({ uses: 0, applied: 0, newer: null, slots: [] });
+
+		// Resuming `#finish` sees `current === null` and must NOT return `{ ok: true }`.
+		beforeFinish.release();
+		const late = await slow;
+		expect(isStorageContentionError(late), String(late)).toBe(true);
+		expect(await stateOf(h, "c1")).toEqual({ uses: 0, applied: 0, newer: null, slots: [] });
 	});
 });

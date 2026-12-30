@@ -496,7 +496,8 @@ export class EmdashCouponStore implements CouponStore {
 		// and the branch decision needs `maxUses` and `maxUsesPerCustomer`.
 		const coupon = await this.#requireCoupon(input.couponId);
 		const claim = await this.#resolveClaim(input);
-		const answer = await this.#advance(coupon, claim);
+		const compensated = new Set<string>();
+		const answer = await this.#advance(coupon, claim, compensated);
 		// The compensation is a property of the ANSWER, not of one code path. A caller
 		// that lost the bump right can claim its slot AFTER the winner has already
 		// refused and compensated, so re-asserting it here is what makes "a global
@@ -506,13 +507,11 @@ export class EmdashCouponStore implements CouponStore {
 		if (
 			!answer.ok &&
 			answer.reason === "COUPON_EXHAUSTED" &&
-			capInForce(coupon, claim.doc) !== null
+			capInForce(coupon, claim.doc) !== null &&
+			claim.doc.customerId !== null &&
+			!compensated.has(claim.doc.customerId)
 		) {
-			await this.#freeSlot(
-				claim.docId,
-				claim.doc,
-				(now) => now === null || now.doc.holdsUse === "no",
-			);
+			await this.#freeRefusedSlot(claim.docId, claim.doc);
 		}
 		return answer;
 	}
@@ -858,11 +857,15 @@ export class EmdashCouponStore implements CouponStore {
 	}
 
 	/** Drive a resolved claim to its answer, from whichever state it is in. */
-	async #advance(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #advance(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const { state, outcome } = claim.doc;
 		if (isTerminalRedemption(state) && outcome !== null) return answerOf(claim.doc, outcome, true);
-		if (state === "bumping") return this.#awaitOrTakeOver(coupon, claim);
-		return this.#fromClaimed(coupon, claim);
+		if (state === "bumping") return this.#awaitOrTakeOver(coupon, claim, true, compensated);
+		return this.#fromClaimed(coupon, claim, compensated);
 	}
 
 	/**
@@ -872,7 +875,11 @@ export class EmdashCouponStore implements CouponStore {
 	 * completing the same key owns the counter write, and this caller's job is to read
 	 * that caller's answer.
 	 */
-	async #fromClaimed(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #fromClaimed(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const cap = capInForce(coupon, claim.doc);
 		if (cap !== null && !(await this.#claimCustomerSlot(claim.doc, cap))) {
 			// Step 3 was never reached, so no global headroom was consumed and there is
@@ -880,7 +887,7 @@ export class EmdashCouponStore implements CouponStore {
 			return this.#finish(claim, { ok: false, reason: "COUPON_MAX_PER_CUSTOMER" });
 		}
 		const right = await this.#takeBumpRight(claim, cap !== null, "fresh");
-		if (right === null) return this.#awaitOrTakeOver(coupon, claim);
+		if (right === null) return this.#awaitOrTakeOver(coupon, claim, true, compensated);
 		return this.#runBump(coupon, { ...claim, doc: right.doc }, right, cap !== null);
 	}
 
@@ -990,6 +997,7 @@ export class EmdashCouponStore implements CouponStore {
 		coupon: CouponDoc,
 		claim: ResolvedClaim,
 		follow = true,
+		compensated?: Set<string>,
 	): Promise<RedeemResult> {
 		const budget = this.#bumpWaitMs;
 		let waited = 0;
@@ -1010,7 +1018,7 @@ export class EmdashCouponStore implements CouponStore {
 				this.#retry.onAttempts?.("redeemAwait", attempt);
 				// Not the redemption this caller may have created: it is another caller's.
 				const replayed = claim.replayed || replaced;
-				return this.#takeOverBump(coupon, { ...claim, doc: settled, replayed });
+				return this.#takeOverBump(coupon, { ...claim, doc: settled, replayed }, compensated);
 			}
 			if (waited >= budget || attempt >= BUMP_WAIT_MAX_READS) {
 				this.#retry.onAttempts?.("redeemAwait", attempt);
@@ -1073,7 +1081,11 @@ export class EmdashCouponStore implements CouponStore {
 	 * redemption that might have fit; it never grants one that does not, which is the
 	 * same direction (and the same reasoning) as the release residual.
 	 */
-	async #takeOverBump(coupon: CouponDoc, claim: ResolvedClaim): Promise<RedeemResult> {
+	async #takeOverBump(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		compensated?: Set<string>,
+	): Promise<RedeemResult> {
 		const cap = capInForce(coupon, claim.doc);
 		// Idempotent by key: re-claiming a slot this key already holds is a no-op, and
 		// a takeover from `claimed` may be the first to take it at all.
@@ -1081,13 +1093,31 @@ export class EmdashCouponStore implements CouponStore {
 			return this.#finish(claim, { ok: false, reason: "COUPON_MAX_PER_CUSTOMER" });
 		}
 		const right = await this.#takeBumpRight(claim, cap !== null, "lapsed");
+		const answer = await this.#completeTakenBump(coupon, claim, right, cap !== null);
+		// `#awaitOrTakeOver` can follow a newer redemption of the key whose customer
+		// differs from the original claim's (e.g. guest -> signed-in retry): compensate
+		// the slot this takeover claimed, and record the customer so `redeem` does not
+		// pay a second `#freeSlot` call when both redemptions share a customer.
+		if (!answer.ok && answer.reason === "COUPON_EXHAUSTED" && cap !== null) {
+			await this.#freeRefusedSlot(claim.docId, claim.doc);
+			if (claim.doc.customerId !== null) compensated?.add(claim.doc.customerId);
+		}
+		return answer;
+	}
+
+	async #completeTakenBump(
+		coupon: CouponDoc,
+		claim: ResolvedClaim,
+		right: BumpRight | null,
+		capped: boolean,
+	): Promise<RedeemResult> {
 		if (right === null) return this.#answerOrContend(claim);
 		const taken = { ...claim, doc: right.doc };
 		const live = await this.#coupons.get(coupon.couponId);
 		if (live?.lastRedemptionId === right.doc.redemptionId) {
 			return this.#finish(taken, { ok: true });
 		}
-		return this.#runBump(coupon, taken, right, cap !== null);
+		return this.#runBump(coupon, taken, right, capped);
 	}
 
 	/** The counter write itself, plus the compensation its refusal owes. */
@@ -1210,6 +1240,18 @@ export class EmdashCouponStore implements CouponStore {
 		});
 	}
 
+	/**
+	 * Release a per-customer slot after a `COUPON_EXHAUSTED` refusal, unless the key
+	 * now belongs to an active redemption of that same customer.
+	 */
+	async #freeRefusedSlot(docId: string, doc: CouponRedemptionDoc): Promise<void> {
+		await this.#freeSlot(
+			docId,
+			doc,
+			(now) => now === null || now.doc.holdsUse === "no" || now.doc.customerId !== doc.customerId,
+		);
+	}
+
 	/** The key document as it stands, and the revision it was read at. */
 	async #readRedemption(docId: string): Promise<VersionedRedemption | null> {
 		const current = await this.#redemptions.getVersioned(docId);
@@ -1303,8 +1345,9 @@ export class EmdashCouponStore implements CouponStore {
 		const recorded = await this.#cas<RedemptionOutcome | null>("redeem", async () => {
 			const current = await this.#redemptions.getVersioned(claim.docId);
 			// Released underneath us: there is nothing left to record an answer on, and
-			// the release already undid whatever this key held.
-			if (current === null) return casDone(outcome);
+			// returning `outcome` here would hand back `{ ok: true }` for a deleted,
+			// uncounted redemption. Delegate to `#answerOrContend` like a replacement.
+			if (current === null) return casDone(null);
 			const doc = normalizeRedemptionDoc(current.value);
 			if (doc.redemptionId !== claim.doc.redemptionId) return casDone(null);
 			if (doc.outcome !== null) return casDone(doc.outcome);
