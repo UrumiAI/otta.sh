@@ -1108,7 +1108,11 @@ export class EmdashCouponStore implements CouponStore {
 		// this very redemption while this caller slept.
 		if (capped) {
 			const { revision } = bumped.held;
-			await this.#freeSlot(claim.docId, claim.doc, (now) => now?.revision === revision);
+			await this.#freeSlot(
+				claim.docId,
+				claim.doc,
+				(now) => now?.doc.redemptionId === claim.doc.redemptionId && now.revision === revision,
+			);
 		}
 		return this.#finish(claim, { ok: false, reason: "COUPON_EXHAUSTED" });
 	}
