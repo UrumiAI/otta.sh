@@ -1340,6 +1340,45 @@ exactly as it is for every other document write in this package.
   source's claim is released. A process that dies between the two leaves a live claim on
   the old sku that nothing backs and nothing retries. No stock is involved: the units have
   landed. Another product can take the old sku once the lease has passed.
+- **A bulk variant save, and what it leaves to the lease (#637).** One save's sizes are
+  embedded in one product document and cost one write (#602), but each sku'd size stands on
+  a claim document of its own, and the host has no batched conditional write. Two or three
+  calls a size put a save past Workers Free's 50 queries at about twenty sizes. So
+  `applyVariantSync` bounds the claim work:
+
+  | | Before | Now |
+  |---|---|---|
+  | drop N sku'd sizes | 2N | 2N up to four sizes, none past that |
+  | bring back N sku'd sizes | 3N | N writes and two batched reads, for at most 20 sizes a call |
+
+  *A bulk drop releases nothing*, and nor does a smaller one with no budget left. The
+  claims stay live with no row behind them, a state a failed release could always leave. The
+  orphan can come back on its own claim. Any other unit takes it over once it is older than
+  the lease, and the age counts from when the claim was last taken, not from the drop: a sku
+  held for a minute or more is free at once. **What skipping costs** is that a sku claimed
+  within the last minute is refused to another unit until that minute ends. If that unit is
+  another dropped size coming back, or a product restored from the trash, "refused" means it
+  comes back WITHOUT the sku, as it does for any claim in flight.
+
+  *A bulk return takes each claim in one guarded write.* `updateIf` guards on the owner, the
+  lease stamp and `live`, all as read, so it is refused by any write in between. Two
+  rules stand in for the heartbeat each claim used to get. A claim the size still holds is written too,
+  never only read: a release left over from an earlier drop is pinned to the claim's
+  revision, and the write is what moves that (`updateIf` does move it, by the host's
+  trigger; the cases fail on any dialect where it does not). And all the claims are read
+  again, together, right before the product write. Finding this call's own stamp on each
+  proves nobody has taken one since. If the product write is lost, the retry keeps the
+  claims it has, except for a size that came back and was dropped again meanwhile. What
+  remains is the residual described above, somewhat wider: a pause of half a lease between
+  the proof and the product write, or a taker whose clock is ahead by the rest of it.
+
+  *Past the budget a size is DEFERRED*, not brought back without its sku: a cleared sku has
+  to be typed in again by hand, a deferred size only waits. Its row is left exactly as it
+  was, so the same save sent again resumes there. The plugin sends it again at once on
+  Workers Paid. On Free it waits for the next save or publish, or, for a published product,
+  the reconcile sweep, which takes as many as each tick has room for.
+
+  Nothing stored changed shape, so an older version reads and writes these rows as before.
 - **The audit trail of a swept carry.** A carry finished by
   `completeRecordedRenames`/`completePendingSkuTransfer` writes NO `rename_out`/`rename_in`
   pair: the entry ids derive from the write's idempotency key, which a completion does not

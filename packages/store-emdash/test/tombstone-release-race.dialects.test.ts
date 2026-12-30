@@ -210,7 +210,7 @@ describeEachDialect("tombstone → release window", (ctx) => {
 					declares: [{ variantKey: "small", key: idempotencyKey("declare-rs-small") }],
 					orphanKey: (key) => idempotencyKey(`orphan-rs-${key}`),
 				}),
-			).resolves.toBeUndefined();
+			).resolves.toEqual({ deferred: [] });
 			const lines = warn.mock.calls.map((args) => String(args[0]));
 			expect(lines.filter((line) => line.includes("applyVariantSync committed"))).toEqual([
 				expect.stringContaining("1 claim release(s) skipped"),

@@ -104,7 +104,7 @@ The new version finishes these by itself, or they hold no stock.
 | `unarchived_reserve_success`, `unarchived_reserve_failure` | A cart hold was given back, or refused, and the last note about it is missing. | Can stay for good. Harmless. |
 | `pending_movement_witness` | A stock or cart quantity change was applied, and only its answer is missing. | Can stay for good. The count is right. |
 | `pending_movement`, `pending_movement_missing_subject` | A stock or cart quantity change was asked for and not applied. | Can stay for good. If the `id` starts with `stock:`, someone changed stock in the admin and it did not go through: check that SKU's count. |
-| `unbacked_live_owner` | A SKU change or a new product stopped after it reserved a SKU name. | Can stay until another product takes that SKU. No stock is involved. |
+| `unbacked_live_owner` | A SKU change or a new product stopped after it reserved a SKU name, or a save removed variants with SKUs without giving the SKUs back, as it does for more than four at once. | Can stay until that variant returns or another product takes the SKU. No stock is involved. |
 | `transfer_receipt_history_review` | A SKU has received 256 renames. | Stays. It matters only together with `rename_receipt_review`. |
 
 `settlement_marker` and `owner_withdrawal_pending` are ordinary interruptions too, and the new

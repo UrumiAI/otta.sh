@@ -81,6 +81,8 @@ import {
 	type UpdateProductVariantFieldsInput,
 	type UpsertProductCommerceInput,
 	type UpsertProductVariantInput,
+	type VariantSyncResult,
+	VARIANT_SYNC_SKU_CLAIM_BUDGET,
 } from "@urumi.ai/otta-domain";
 import {
 	CAS_RETRY,
@@ -134,7 +136,9 @@ import {
 	type OrderBy,
 	type StorageAccess,
 	type StorageCollection,
+	type UpdateIfArgs,
 	type WhereClause,
+	type WhereValue,
 } from "./storage-access.js";
 
 /** The host clamps `limit` at 100, so a scan pages at the ceiling. */
@@ -164,6 +168,29 @@ const MAX_LIST_PAGES = 1000;
  * owner still OWES a stock carry away from it, are never taken over at any age.
  */
 const CLAIM_ABANDON_AFTER_MS = 60_000;
+
+/**
+ * The most sku'd sizes one variant sync releases claim by claim when it drops them
+ * (#637). A save that drops more releases NONE of them. Each release is two calls,
+ * and it buys little: an orphan's claim is backed by nothing, so the next unit to
+ * ask for the sku takes it over by the lease. What skipping costs is a refusal
+ * while the claim is younger than {@link CLAIM_ABANDON_AFTER_MS}. That age counts
+ * from when the claim was last taken, not from the drop, so a sku a size had held
+ * for a minute or more is free at once.
+ */
+const SYNC_MAX_RELEASES = 4;
+
+/** What one release costs: the pinned read before the drop, the write after it. */
+const RELEASE_CALLS = 2;
+
+/**
+ * What a claim costs a variant sync when it cannot be taken in one guarded write
+ * and goes through `#claimSku` (#637): a read and a write for one nobody holds; for
+ * one a dead writer left, also its owner's row, the give-back and, at worst, the
+ * withdrawal of the inventory row it had created.
+ */
+const FREE_CLAIM_CALLS = 2;
+const DEAD_CLAIM_CALLS = 9;
 
 export interface EmdashProductCommerceStoreOptions {
 	/**
@@ -245,6 +272,30 @@ interface SkuClaimLedger {
  *    lease. The writer that took it is gone; the claim may be taken over.
  */
 type ClaimStatus = "held" | "owed" | "in-flight" | "abandoned";
+
+/**
+ * A claim a variant sync took for one resurrect, kept across the retries of that
+ * one call so a lost product write does not pay for the claims twice (#637).
+ *
+ * It stays good only for the ORPHANING it was taken under, which `orphanedAt` and
+ * `updatedAt` name. If the size came back and was dropped again meanwhile, that
+ * later drop may have a release in flight, pinned to a claim revision newer than
+ * this one, and only a fresh write to the claim defeats it.
+ */
+interface SyncClaim {
+	readonly sku: string;
+	readonly claimedAt: string;
+	readonly orphanedAt: string | null;
+	readonly updatedAt: string;
+}
+
+/** What one `applyVariantSync` call has taken and spent, across its retries. */
+interface SyncClaims {
+	/** By variant key. */
+	readonly held: Map<string, SyncClaim>;
+	readonly budget: number;
+	spent: number;
+}
 
 /** The current claim, and whether this call is responsible for cleanup. */
 interface SkuClaim extends SkuHold {
@@ -1072,8 +1123,9 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 *
 	 * The sku the tombstone released is RE-CLAIMED, the way a resurrecting variant
 	 * reclaims its own: kept when still free, cleared when another live unit took it
-	 * meanwhile, and re-asserted just before the commit so a takeover inside the
-	 * window is seen. The inventory document is never touched. As with the variant
+	 * meanwhile (or claimed it within the lease, which a size a bulk save has just
+	 * dropped may have; #637), and re-asserted just before the commit so a takeover
+	 * inside the window is seen. The inventory document is never touched. As with the variant
 	 * resurrect, a claim written before a compare-and-set that then fails for good
 	 * lingers until its lease (`CLAIM_ABANDON_AFTER_MS`) lets another owner take it.
 	 *
@@ -1458,12 +1510,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * A lost compare-and-set re-reads and re-folds everything: a peer's write
 	 * between the read and the write is retried over, never overwritten.
 	 *
-	 * The sku side effects are the single-row methods' own, in their own order: a
-	 * resurrect re-claims (and heartbeats) its sku before the commit, an orphan
-	 * reads its claim before the commit and releases it at that revision after.
+	 * The sku side effects keep the single-row methods' order and their safety, at a
+	 * bounded cost (#637). A resurrect takes its claim before the commit and an
+	 * orphan's release is pinned before it, but:
+	 *  - the claims are READ in batches, each is TAKEN in one guarded write, and all
+	 *    of them are proven again in one batched read right before the commit; see
+	 *    `#takeSyncClaims` and `#syncClaimsHold`;
+	 *  - a call takes at most `skuClaimBudget` of them and defers the rest;
+	 *  - a drop of more than {@link SYNC_MAX_RELEASES} sku'd sizes, or of more than the
+	 *    budget has room for, leaves their claims to the lease.
 	 * A save that changes nothing — a redelivery — commits nothing.
 	 */
-	async applyVariantSync(input: ApplyVariantSyncInput): Promise<void> {
+	async applyVariantSync(input: ApplyVariantSyncInput): Promise<VariantSyncResult> {
 		if (typeof input.productId !== "string" || input.productId.length === 0) {
 			throw new MissingProductIdError();
 		}
@@ -1473,115 +1531,144 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			}
 		}
 		const { productId, contentUpdatedAt } = input;
-		const refOf = (variantKey: string): SkuOwnerRef => ({ kind: "variant", productId, variantKey });
-		await this.#cas<void>("applyVariantSync", async () => {
+		const rawBudget = input.skuClaimBudget ?? VARIANT_SYNC_SKU_CLAIM_BUDGET;
+		const claims: SyncClaims = {
+			held: new Map(),
+			budget: Number.isNaN(rawBudget)
+				? VARIANT_SYNC_SKU_CLAIM_BUDGET
+				: Math.max(1, Math.floor(rawBudget)),
+			spent: 0,
+		};
+		return this.#cas<VariantSyncResult>("applyVariantSync", async () => {
 			const current = await this.#products.getVersioned(productId);
 			// Nothing to declare and nothing live to drop.
-			if (current === null && input.declares.length === 0) return casDone(undefined);
+			if (current === null && input.declares.length === 0) return casDone({ deferred: [] });
 			const now = validateCommerceClock(this.#clock.now()).toISOString();
 			const doc =
 				current === null ? newShellProductDoc(productId, now) : normalizeProductDoc(current.value);
-			const variants: Record<string, ProductVariantDoc> = { ...doc.variants };
-			let changed = current === null;
-			const reclaim = new Map<string, Sku>();
 
-			// 1. The declares, in order — `upsertVariant`'s guards, row by row.
-			for (const declare of input.declares) {
-				const existing = variants[declare.variantKey];
-				if (existing === undefined) {
-					variants[declare.variantKey] = newVariantDoc(
-						declare.variantKey,
-						declare.title ?? null,
-						declare.key,
-						contentUpdatedAt,
-						now,
-					);
-					changed = true;
-					continue;
-				}
-				if (existing.idempotencyKey === declare.key) continue;
-				if (existing.contentUpdatedAt !== null && contentUpdatedAt < existing.contentUpdatedAt) {
-					continue;
-				}
-				const resurrecting =
-					existing.orphanedAt !== null &&
-					(existing.contentUpdatedAt === null || contentUpdatedAt > existing.contentUpdatedAt);
-				let price = existing.price;
-				if (resurrecting) {
-					if (existing.sku !== null) reclaim.set(declare.variantKey, existing.sku);
-					if (price !== null) {
-						const productCurrency = resolveProductCurrency(
-							{ ...doc, variants },
+			const fold = (skip: ReadonlySet<string>) => {
+				const variants: Record<string, ProductVariantDoc> = { ...doc.variants };
+				let changed = current === null;
+				const reclaim = new Map<string, Sku>();
+
+				// 1. The declares, in order — `upsertVariant`'s guards, row by row.
+				for (const declare of input.declares) {
+					if (skip.has(declare.variantKey)) continue;
+					const existing = variants[declare.variantKey];
+					if (existing === undefined) {
+						variants[declare.variantKey] = newVariantDoc(
 							declare.variantKey,
+							declare.title ?? null,
+							declare.key,
+							contentUpdatedAt,
+							now,
 						);
-						if (productCurrency !== null && productCurrency !== price.currency) price = null;
-					}
-				}
-				const applied: ProductVariantDoc = {
-					...existing,
-					title: declare.title !== undefined ? declare.title : existing.title,
-					price,
-					orphanedAt: resurrecting ? null : existing.orphanedAt,
-					idempotencyKey: declare.key,
-					contentUpdatedAt,
-				};
-				// The watermark moves only on an owned-field change (#581), as in `upsertVariant`.
-				variants[declare.variantKey] = {
-					...applied,
-					updatedAt: upsertVariantChangesOwnedFields(existing, applied)
-						? nextWatermarkIso(existing.updatedAt, new Date(now))
-						: existing.updatedAt,
-				};
-				changed = true;
-			}
-
-			// 2. The drop set, from this same read — `deactivateVariant`'s guards.
-			const releases: SkuHold[] = [];
-			if (input.orphanKey !== null) {
-				const declared = new Set(input.declares.map((declare) => declare.variantKey));
-				for (const existing of Object.values(variants)) {
-					if (declared.has(existing.variantKey) || existing.orphanedAt !== null) continue;
-					const key = input.orphanKey(existing.variantKey);
-					if (existing.idempotencyKey === key) continue;
-					if (existing.contentUpdatedAt !== null && existing.contentUpdatedAt > contentUpdatedAt) {
+						changed = true;
 						continue;
 					}
-					// Read BEFORE the orphaning write, exactly as `deactivateVariant` does.
-					const claim = await this.#releasableClaim(doc, existing.sku, refOf(existing.variantKey));
-					if (claim !== null) releases.push(claim);
-					variants[existing.variantKey] = {
+					if (existing.idempotencyKey === declare.key) continue;
+					if (existing.contentUpdatedAt !== null && contentUpdatedAt < existing.contentUpdatedAt) {
+						continue;
+					}
+					const resurrecting =
+						existing.orphanedAt !== null &&
+						(existing.contentUpdatedAt === null || contentUpdatedAt > existing.contentUpdatedAt);
+					let price = existing.price;
+					if (resurrecting) {
+						if (existing.sku !== null) reclaim.set(declare.variantKey, existing.sku);
+						if (price !== null) {
+							const productCurrency = resolveProductCurrency(
+								{ ...doc, variants },
+								declare.variantKey,
+							);
+							if (productCurrency !== null && productCurrency !== price.currency) price = null;
+						}
+					}
+					const applied: ProductVariantDoc = {
 						...existing,
-						orphanedAt: now,
-						idempotencyKey: key,
+						title: declare.title !== undefined ? declare.title : existing.title,
+						price,
+						orphanedAt: resurrecting ? null : existing.orphanedAt,
+						idempotencyKey: declare.key,
 						contentUpdatedAt,
-						updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
+					};
+					// The watermark moves only on an owned-field change (#581), as in `upsertVariant`.
+					variants[declare.variantKey] = {
+						...applied,
+						updatedAt: upsertVariantChangesOwnedFields(existing, applied)
+							? nextWatermarkIso(existing.updatedAt, new Date(now))
+							: existing.updatedAt,
 					};
 					changed = true;
 				}
-			}
 
-			if (!changed) return casDone(undefined);
+				// 2. The drop set, from this same read — `deactivateVariant`'s guards.
+				const dropped: { readonly variantKey: string; readonly sku: Sku }[] = [];
+				if (input.orphanKey !== null) {
+					const declared = new Set(input.declares.map((declare) => declare.variantKey));
+					for (const existing of Object.values(variants)) {
+						if (declared.has(existing.variantKey) || existing.orphanedAt !== null) continue;
+						const key = input.orphanKey(existing.variantKey);
+						if (existing.idempotencyKey === key) continue;
+						if (
+							existing.contentUpdatedAt !== null &&
+							existing.contentUpdatedAt > contentUpdatedAt
+						) {
+							continue;
+						}
+						if (existing.sku !== null) {
+							dropped.push({ variantKey: existing.variantKey, sku: existing.sku });
+						}
+						variants[existing.variantKey] = {
+							...existing,
+							orphanedAt: now,
+							idempotencyKey: key,
+							contentUpdatedAt,
+							updatedAt: nextWatermarkIso(existing.updatedAt, new Date(now)),
+						};
+						changed = true;
+					}
+				}
+				return { variants, changed, reclaim, dropped };
+			};
+
+			let { variants, changed, reclaim, dropped } = fold(new Set());
+			if (!changed) return casDone({ deferred: [] });
 			// Every edit token is assigned by now, so an exhausted one has already refused
 			// the save. Only then does a resurrect take its sku back.
-			const reclaimed: SkuHold[] = [];
-			for (const [variantKey, sku] of reclaim) {
-				const hold = await this.#reclaimSku(sku, refOf(variantKey));
+			const taken = await this.#takeSyncClaims(productId, doc, reclaim, claims);
+			if (taken === null) return CAS_RETRY;
+			// Re-fold without deferred resurrects so a deferred variant's price never
+			// affects currency validation of a later non-deferred variant.
+			if (taken.deferred.length > 0) {
+				({ variants } = fold(new Set(taken.deferred)));
+			}
+			for (const variantKey of taken.lost) {
 				const resurrected = variants[variantKey];
-				if (hold !== null) reclaimed.push(hold);
 				// Reused while it was gone: the size comes back without it.
-				else if (resurrected !== undefined) variants[variantKey] = { ...resurrected, sku: null };
+				if (resurrected !== undefined) variants[variantKey] = { ...resurrected, sku: null };
 			}
-			// The re-assertion every resurrect owes before it commits (see `upsertVariant`).
-			for (const hold of reclaimed) {
-				let held: SkuHold | null;
-				try {
-					held = await this.#heartbeatClaim(hold);
-				} catch (err) {
-					if (!(err instanceof SkuConflictError)) throw err;
-					return CAS_RETRY;
+			// Read BEFORE the orphaning write, exactly as `deactivateVariant` does, so each
+			// release is pinned to it. Too many to release one by one: the lease has them.
+			const releases: SkuHold[] = [];
+			if (
+				dropped.length <= SYNC_MAX_RELEASES &&
+				claims.spent + RELEASE_CALLS * dropped.length <= claims.budget
+			) {
+				for (const { variantKey, sku } of dropped) {
+					claims.spent += 1;
+					const claim = await this.#releasableClaim(doc, sku, {
+						kind: "variant",
+						productId,
+						variantKey,
+					});
+					if (claim !== null) releases.push(claim);
 				}
-				if (held === null) return CAS_RETRY;
 			}
+			// The re-assertion every resurrect owes before it commits (see `upsertVariant`),
+			// adjacent to the commit like every other.
+			if (!(await this.#syncClaimsHold(productId, taken.held, claims))) return CAS_RETRY;
 			const written = await this.#products.compareAndSet(productId, current?.revision ?? null, {
 				...doc,
 				variants,
@@ -1608,7 +1695,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 						`(${firstError instanceof Error ? firstError.name : "unknown error"}) — the claim lease frees them`,
 				);
 			}
-			return casDone(undefined);
+			return casDone({ deferred: taken.deferred });
 		});
 	}
 
@@ -2028,7 +2115,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 * that takes a sku: a resurrect is slower than most (it resolves the product's
 	 * currency too), so it is no less exposed to being overtaken while it works.
 	 */
-	async #reclaimSku(sku: string, ref: SkuOwnerRef): Promise<SkuHold | null> {
+	async #reclaimSku(sku: string, ref: SkuOwnerRef): Promise<SkuClaim | null> {
 		try {
 			// `null` as the source: a resurrect moves no stock, so there is no stock
 			// question and a refusal here can only be the sku conflict it reports.
@@ -2037,6 +2124,219 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			if (err instanceof SkuConflictError) return null;
 			throw err;
 		}
+	}
+
+	/**
+	 * Take the sku claims one variant sync's resurrects need (#637), within its budget.
+	 *
+	 * One resurrect at a time this was a read, a write and a heartbeat per size. Here
+	 * the claims are read together, as are the rows of any other owners, and each
+	 * claim that can be had is taken by ONE `updateIf` guarded on everything that was
+	 * read of it ({@link sameClaim}). The answers are `#claimSku`'s own:
+	 *  - nobody holds it, or this variant still does: taken;
+	 *  - another owner's row carries it, owes a carry on it, or claimed it within the
+	 *    lease: `lost`, and the size comes back without the sku;
+	 *  - another owner left it behind longer ago than that: taken over. `#claimSku`
+	 *    gives such a claim back and then claims it, in two writes. One write skips the
+	 *    gap between them and is refused by the same thing, any later write to it.
+	 *
+	 * **A claim this variant already holds is WRITTEN too, never just read.** An
+	 * earlier drop may still have a release in flight, pinned to the claim's revision,
+	 * and the write is what moves that revision (the host's trigger does it for an
+	 * `updateIf` as for any update). It also restarts the lease.
+	 *
+	 * What one write cannot express goes through `#claimSku`: a claim that does not
+	 * exist yet, one being withdrawn, one whose document carries a rename's allocation
+	 * id (`updateIf` cannot drop a field), and a dead rename's, whose empty inventory
+	 * row has to go with it.
+	 *
+	 * Returns `null` when a claim moved after it was read: re-run the step. What was
+	 * already taken stays in `claims.held` and is not paid for again.
+	 */
+	async #takeSyncClaims(
+		productId: ProductId,
+		doc: ProductCommerceDoc,
+		reclaim: ReadonlyMap<string, Sku>,
+		claims: SyncClaims,
+	): Promise<{ held: string[]; lost: string[]; deferred: string[] } | null> {
+		const held: string[] = [];
+		const lost: string[] = [];
+		const deferred: string[] = [];
+		const wanted: [variantKey: string, sku: Sku][] = [];
+		/** Skus a size of THIS save has: two orphans can name one, and one gets it. */
+		const spoken = new Set<string>();
+		for (const [variantKey, sku] of reclaim) {
+			const orphan = doc.variants[variantKey];
+			const mine = claims.held.get(variantKey);
+			if (
+				mine !== undefined &&
+				mine.sku === sku &&
+				mine.orphanedAt === orphan?.orphanedAt &&
+				mine.updatedAt === orphan.updatedAt &&
+				this.#isFreshSyncClaim(mine)
+			) {
+				held.push(variantKey);
+				spoken.add(sku);
+				continue;
+			}
+			claims.held.delete(variantKey);
+			wanted.push([variantKey, sku]);
+		}
+		if (wanted.length === 0) return { held, lost, deferred };
+
+		for (let at = 0; at < wanted.length; at += IN_BATCH) {
+			const batch = wanted.slice(at, at + IN_BATCH);
+			const found = await this.#readClaims(batch.map(([, sku]) => sku));
+			const owners = await this.#readClaimOwners(
+				batch.flatMap(([variantKey, sku]) => {
+					const claim = found.get(sku);
+					const ours = claim && isOwnedBy(claim, { kind: "variant", productId, variantKey });
+					return claim?.live && !ours ? [claim.ownerId] : [];
+				}),
+			);
+			for (let i = 0; i < batch.length; i++) {
+				const [variantKey, sku] = batch[i]!;
+				const ref: SkuOwnerRef = { kind: "variant", productId, variantKey };
+				const claim = found.get(sku) ?? null;
+				const ours = claim !== null && isOwnedBy(claim, ref);
+				const theirs = claim !== null && claim.live && !ours;
+				const owner = theirs ? (owners.get(claim.ownerId) ?? null) : null;
+				if (spoken.has(sku) || (theirs && this.#claimStatus(claim, owner) !== "abandoned")) {
+					lost.push(variantKey);
+					continue;
+				}
+				// Its own claim only needs a new stamp. Anyone else's, given back or left
+				// behind, is replaced whole, unless something would be left over from it.
+				const oneWrite =
+					claim !== null &&
+					claim.withdrawing !== true &&
+					((claim.live && ours) ||
+						(claim.allocationId === undefined &&
+							(!claim.live || (owner !== null && this.#namesClaimedSku(owner, claim)))));
+				const cost = oneWrite ? 1 : claim?.live ? DEAD_CLAIM_CALLS : FREE_CLAIM_CALLS;
+				// The first is always taken, whatever it costs, so every call makes progress.
+				// Once the budget cannot fit the next claim, defer it and everything after it
+				// in declared order: no later cheaper claim may leapfrog it (nor steal a sku
+				// both orphans named), and unread batches past it cost no queries.
+				if (held.length + lost.length > 0 && claims.spent + cost > claims.budget) {
+					for (let rest = at + i; rest < wanted.length; rest++) {
+						deferred.push(wanted[rest]![0]);
+					}
+					return { held, lost, deferred };
+				}
+				claims.spent += cost;
+				const claimedAt = oneWrite
+					? await this.#rewriteClaim(claim, ref)
+					: await this.#reclaimSku(sku, ref).then((won) =>
+							won === null ? "lost" : won.createdNow ? won.doc.claimedAt : null,
+						);
+				if (claimedAt === null) return null;
+				if (claimedAt === "lost") {
+					lost.push(variantKey);
+					continue;
+				}
+				const orphan = doc.variants[variantKey];
+				if (orphan === undefined) throw new Error("unreachable: a resurrect has a stored row");
+				const { orphanedAt, updatedAt } = orphan;
+				claims.held.set(variantKey, { sku, claimedAt, orphanedAt, updatedAt });
+				held.push(variantKey);
+				spoken.add(sku);
+			}
+		}
+		return { held, lost, deferred };
+	}
+
+	/**
+	 * Make `claim`, as it was read, `ref`'s own in one guarded write. Returns the lease
+	 * stamp it wrote, or `null` when the claim is no longer what was read.
+	 */
+	async #rewriteClaim(claim: SkuOwnerDoc, ref: SkuOwnerRef): Promise<string | null> {
+		const claimedAt = validateCommerceClock(this.#clock.now()).toISOString();
+		const written = await this.#skuOwners.updateIf(claim.sku, {
+			where: sameClaim(claim),
+			set:
+				claim.live && isOwnedBy(claim, ref)
+					? { claimedAt }
+					: newSkuOwnerDoc(claim.sku, ref, claimedAt, false),
+		});
+		return written.applied ? claimedAt : null;
+	}
+
+	/**
+	 * Are the claims this sync took still its own, now, right before it commits?
+	 *
+	 * The batch's heartbeat (see `#heartbeatClaim` for the hole it closes). A read is
+	 * enough here because the write already happened, moments ago in this same step or
+	 * in an earlier attempt of this call: finding `claimedAt` exactly as this call
+	 * wrote it proves nobody has taken the claim since, and at under half the lease
+	 * nobody may yet. A claim that fails either test is taken again by the retry.
+	 *
+	 * **The residual** is `#heartbeatClaim`'s, a little wider. That one needs a pause of
+	 * the full lease between its write and the commit; this one, of half a lease between
+	 * the proof and the commit, or a taker whose clock runs ahead by what is left of it.
+	 */
+	async #syncClaimsHold(
+		productId: ProductId,
+		variantKeys: readonly string[],
+		claims: SyncClaims,
+	): Promise<boolean> {
+		if (variantKeys.length === 0) return true;
+		const mine: { variantKey: string; claim: SyncClaim }[] = [];
+		for (const variantKey of variantKeys) {
+			const claim = claims.held.get(variantKey);
+			if (claim === undefined) return false;
+			mine.push({ variantKey, claim });
+		}
+		const found = await this.#readClaims(mine.map(({ claim }) => claim.sku));
+		let hold = true;
+		for (const { variantKey, claim } of mine) {
+			const now = found.get(claim.sku);
+			if (
+				now?.live === true &&
+				now.withdrawing !== true &&
+				isOwnedBy(now, { kind: "variant", productId, variantKey }) &&
+				now.claimedAt === claim.claimedAt &&
+				this.#isFreshSyncClaim(claim)
+			) {
+				continue;
+			}
+			claims.held.delete(variantKey);
+			hold = false;
+		}
+		return hold;
+	}
+
+	/** Young enough to commit on: at half the lease nobody can be about to take it. */
+	#isFreshSyncClaim(claim: SyncClaim): boolean {
+		const age = this.#clock.now().getTime() - new Date(claim.claimedAt).getTime();
+		return age * 2 <= this.#claimAbandonAfterMs;
+	}
+
+	/** The claim documents of `skus`, in batches. A sku never claimed has no entry. */
+	async #readClaims(skus: readonly string[]): Promise<Map<string, SkuOwnerDoc>> {
+		const unique = [...new Set(skus)];
+		const claims = new Map<string, SkuOwnerDoc>();
+		for (let at = 0; at < unique.length; at += IN_BATCH) {
+			const docs = await readIdBatch(this.#skuOwners, unique.slice(at, at + IN_BATCH));
+			for (const [sku, claim] of docs) claims.set(sku, claim);
+		}
+		return claims;
+	}
+
+	/** The products behind other owners' claims, by the id each claim names. */
+	async #readClaimOwners(ids: readonly ProductId[]): Promise<Map<string, ProductCommerceDoc>> {
+		const unique = [...new Set(ids)];
+		const owners = new Map<string, ProductCommerceDoc>();
+		const [first] = unique;
+		if (first !== undefined && unique.length === 1) {
+			const doc = await this.#products.get(first);
+			return doc === null ? owners : owners.set(first, normalizeProductDoc(doc));
+		}
+		for (let at = 0; at < unique.length; at += IN_BATCH) {
+			const docs = await readIdBatch(this.#products, unique.slice(at, at + IN_BATCH));
+			for (const [id, doc] of docs) owners.set(id, normalizeProductDoc(doc));
+		}
+		return owners;
 	}
 
 	/** `ref`'s live claim on `sku` as it stands now, or `null` when it holds none. */
@@ -2183,6 +2483,28 @@ function byNewestFirst(a: ProductCommerceDoc, b: ProductCommerceDoc): number {
 	return a.createdAt === b.createdAt
 		? codeUnitDesc(a.productId, b.productId)
 		: codeUnitDesc(a.createdAt, b.createdAt);
+}
+
+/**
+ * The guard that says "this claim is still what was read": its owner, its lease
+ * stamp and whether it is live. A claim, a heartbeat and a take-over all stamp a new
+ * `claimedAt`, and a release clears `live`, so nobody's write slips past it.
+ *
+ * `live` is a JSON boolean, which reads back as 1 or 0 on SQLite and D1 and as the
+ * text `true` or `false` on Postgres, and better-sqlite3 cannot bind a boolean at
+ * all, so it is asked for as either spelling.
+ */
+function sameClaim(claim: SkuOwnerDoc): UpdateIfArgs<SkuOwnerDoc>["where"] {
+	const live: WhereValue = { in: claim.live ? [1, "true"] : [0, "false"] };
+	return {
+		ownerKind: claim.ownerKind,
+		ownerId: claim.ownerId,
+		variantKey: claim.variantKey,
+		claimedAt: claim.claimedAt,
+		live,
+		withdrawing: null,
+		allocationId: claim.allocationId ?? null,
+	};
 }
 
 function skusOf(rows: readonly { sku: string | null }[]): string[] {
