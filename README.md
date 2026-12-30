@@ -355,9 +355,10 @@ closed by a full refund ([`DEPLOYMENT.md`](./DEPLOYMENT.md) §2.1).
 - Payment methods that confirm days later (SEPA Direct Debit, ACH, Bacs, bank transfer) end in an
   expired order and an automatic refund ([#606](https://github.com/UrumiAI/otta.sh/issues/606)).
   Until that is fixed, turn those methods off in the Stripe Dashboard's payment method settings.
-- Dropping or re-adding many sized variants that have SKUs in one save costs two to three database
-  queries per variant, so on Workers Free it fails past about 16 to 20 variants
-  ([#637](https://github.com/UrumiAI/otta.sh/issues/637)).
+- On Workers Free, one save brings back at most 20 variants that were removed earlier and have a
+  SKU. The rest keep their SKU, price and stock, and return when the product is saved or published
+  again. On Workers Paid, set "Background work per minute" to the Paid value and one save brings
+  them all back.
 
 ## License
 

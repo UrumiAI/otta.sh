@@ -46,7 +46,10 @@
  * presence axis applies only on a STRICTLY NEWER watermark.
  */
 import { isWellFormedText, toWellFormedText } from "@urumi.ai/otta-domain";
-import type { ApplyVariantSyncInput } from "../product-commerce/commerce-client.js";
+import type {
+	ApplyVariantSyncInput,
+	VariantSyncResult,
+} from "../product-commerce/commerce-client.js";
 
 /**
  * The content field carrying the variant repeater.
@@ -363,6 +366,7 @@ export function readRepeaterDeclares(content: Record<string, unknown>): Repeater
  *  the sync module does not name the store adapter's document type. */
 export interface StoredVariantView {
 	readonly variantKey: string;
+	readonly sku?: string | null;
 	readonly title: string | null;
 	readonly orphanedAt: string | null;
 	readonly contentUpdatedAt: string | null;
@@ -425,16 +429,21 @@ export function variantsDrift(
  *    no watermark) — logged, nothing sent;
  *  - `applied`: the one store write returned (which may itself have been a
  *    watermark or replay no-op — the caller re-reads to know);
+ *  - `deferred`: it returned, having left some re-added sizes for a later sync
+ *    (#637). Every call that says so also brought some back;
  *  - `failed`: the write threw, and was logged and swallowed.
  */
-export type VariantSyncOutcome = "absent" | "withheld" | "applied" | "failed";
+export type VariantSyncOutcome = "absent" | "withheld" | "applied" | "deferred" | "failed";
 
 /** The narrow slice of `CommerceClient` this sync uses — ONE method, the
  *  batched CMS-sync writer (#602). Deliberately NOT the whole client: the admin
  *  edit (which owns sku and price) and everything else are absent, so this module
  *  structurally cannot become a second writer of a commercial field. */
 export interface VariantSyncClient {
-	applyProductVariantSync(productId: string, input: ApplyVariantSyncInput): Promise<void>;
+	applyProductVariantSync(
+		productId: string,
+		input: ApplyVariantSyncInput,
+	): Promise<VariantSyncResult>;
 }
 
 export interface SyncVariantsInput {
@@ -452,6 +461,15 @@ export interface SyncVariantsInput {
 	/** Errors that must propagate rather than be logged as a lost sync: the cron
 	 *  tick's query ceiling (`syncLiveProduct`'s caller in the reconcile sweep). */
 	rethrow?: (err: unknown) => boolean;
+	/** The most sku claims one store call may take (#637); the store's own bound,
+	 *  sized for Workers Free, when absent. Set by a caller that fits the sync to a
+	 *  budget of its own and comes back for what it left (the reconcile sweep), so
+	 *  sizes left behind are then not logged as waiting for the merchant. */
+	skuClaimBudget?: number;
+	/** Whether this invocation has room to send the sync again until every size is
+	 *  back (#637). Asked once, and only when the first call left some. Absent means
+	 *  no: they wait for the next save, publish or reconcile pass. */
+	roomForMore?: () => Promise<boolean>;
 }
 
 /**
@@ -494,6 +512,8 @@ export async function syncVariants({
 	hook,
 	allowedHosts,
 	rethrow,
+	skuClaimBudget,
+	roomForMore,
 }: SyncVariantsInput): Promise<VariantSyncOutcome> {
 	const read = readRepeaterDeclares(content);
 	// THE LIVE CATALOGUE'S PATH: no repeater, no requests, no behavior change.
@@ -538,6 +558,7 @@ export async function syncVariants({
 
 	const updatedAt = content["updatedAt"];
 	const version = content["version"];
+	let landed = false;
 
 	try {
 		// ONE STORE WRITE FOR THE WHOLE SAVE (#602). Declares first, then the drop
@@ -547,8 +568,9 @@ export async function syncVariants({
 		// now back cannot appear in it. The per-row path this replaces cost a
 		// read-modify-write per size plus a stock-joined list; a 16-size product
 		// overran the Workers Free query budget and the sync was lost.
-		await client.applyProductVariantSync(productId, {
+		const sync: ApplyVariantSyncInput = {
 			contentUpdatedAt: watermark,
+			...(skuClaimBudget !== undefined ? { skuClaimBudget } : {}),
 			// The name cache (or an explicit clear) per row, and NOTHING else. `sku`
 			// and `price` are absent from this input type by design — the sync
 			// cannot write them, so it can never race the admin's edit.
@@ -568,15 +590,40 @@ export async function syncVariants({
 			// order lines. An already-orphaned row is never re-dropped.
 			orphanIdempotencyKey: (variantKey) =>
 				deriveVariantOrphanKey(collection, productId, variantKey, updatedAt, version),
-		});
-		return "applied";
+		};
+		let { deferred } = await client.applyProductVariantSync(productId, sync);
+		// Each re-added size with a sku takes a claim of its own, so one call takes a
+		// bounded number and says which sizes it left (#637). The same sync sent again
+		// carries on from there. Only while it gets somewhere, and only with room.
+		let askedPaid = false;
+		if (deferred.length > 0) {
+			landed = true;
+			if ((await roomForMore?.()) === true) {
+				askedPaid = true;
+				let left: number;
+				do {
+					left = deferred.length;
+					({ deferred } = await client.applyProductVariantSync(productId, sync));
+				} while (deferred.length > 0 && deferred.length < left);
+			}
+		}
+		if (deferred.length === 0) return "applied";
+		if (skuClaimBudget !== undefined) return "deferred";
+		console.warn(
+			askedPaid
+				? `[otta] ${hook}: product_id=${productId} stopped bringing back sizes with a sku with ${String(deferred.length)} still missing. Nothing is lost: they keep their sku, price and stock. Save or publish the product again to bring back the rest. The cron's product-reconcile sweep also does it for a published product.`
+				: `[otta] ${hook}: product_id=${productId} brings back more sizes with a sku than one sync can on Workers Free; ${String(deferred.length)} are still missing. Nothing is lost: they keep their sku, price and stock. Save or publish the product again to bring back the rest. The cron's product-reconcile sweep also does it for a published product. On Workers Paid, set "Background work per minute" to the Paid value and one save brings back all of them.`,
+		);
+		return "deferred";
 	} catch (err) {
 		if (rethrow?.(err) === true) throw err;
 		// Fire-and-forget, one line, same shape as the product sync's — including
-		// the honest caveat. The write is all-or-nothing, and re-running the save
-		// is safe: every row is idempotent under its key and ordered by the watermark.
+		// the honest caveat. Each store call is all-or-nothing, so only a later round of
+		// a bulk re-add (#637) can fail with some sizes already back, and those stay.
+		// Re-running the save is safe either way: every row is idempotent under its key
+		// and ordered by the watermark.
 		console.error(
-			`[otta] ${hook} variant sync failed for product_id=${productId} declares=${String(declared.length)} (host allowlist: ${allowedHosts.join(", ")}). A published product's variants are re-synced by the cron's product-reconcile sweep on its next pass; otherwise this sync is lost until the product is saved/published again:`,
+			`[otta] ${hook} variant sync failed for product_id=${productId} declares=${String(declared.length)}${landed ? " part-way, keeping the sizes already brought back" : ""} (host allowlist: ${allowedHosts.join(", ")}). A published product's variants are re-synced by the cron's product-reconcile sweep on its next pass; otherwise this sync is lost until the product is saved/published again:`,
 			err,
 		);
 		return "failed";

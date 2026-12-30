@@ -900,6 +900,41 @@ export function storefrontCommerceClientContract(tier: CommerceClientTier): void
 			});
 		});
 
+		test("applyProductVariantSync takes back at most `skuClaimBudget` skus, names the sizes it left, and resumes when sent again (#637)", async () => {
+			const pid = "prod-cv7";
+			await parentProduct(pid, "SKU-CV7");
+			const keys = ["a", "b", "c"];
+			const save = (declared: readonly string[], day: number, skuClaimBudget?: number) =>
+				client.applyProductVariantSync(pid, {
+					contentUpdatedAt: `2026-08-1${String(day)}T00:00:00.000Z`,
+					declares: declared.map((variantKey) => ({
+						variantKey,
+						idempotencyKey: `cv7-d-${variantKey}-${String(day)}`,
+					})),
+					orphanIdempotencyKey: (key) => `cv7-o-${key}-${String(day)}`,
+					...(skuClaimBudget !== undefined ? { skuClaimBudget } : {}),
+				});
+			expect(await save(keys, 1)).toEqual({ deferred: [] });
+			for (const row of await client.listProductVariants(pid)) {
+				const edited = await client.updateProductVariantFields(
+					pid,
+					row.variantKey,
+					{ sku: `SKU-CV7-${row.variantKey}` },
+					row.updatedAt,
+					`cv7-sku-${row.variantKey}`,
+				);
+				expect(edited.ok).toBe(true);
+			}
+			await save([], 2);
+
+			expect(await save(keys, 3, 2)).toEqual({ deferred: ["c"] });
+			expect(await save(keys, 3, 2)).toEqual({ deferred: [] });
+			const back = await client.listProductVariants(pid);
+			expect(back.map((row) => [row.variantKey, row.orphanedAt, row.sku])).toEqual(
+				keys.map((key) => [key, null, `SKU-CV7-${key}`]),
+			);
+		});
+
 		test("applyProductVariantSync refuses an invalid row before writing anything", async () => {
 			await expect(
 				client.applyProductVariantSync("prod-cv6", {
@@ -911,6 +946,16 @@ export function storefrontCommerceClientContract(tier: CommerceClientTier): void
 					orphanIdempotencyKey: null,
 				}),
 			).rejects.toThrow();
+			for (const skuClaimBudget of [Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+				await expect(
+					client.applyProductVariantSync("prod-cv6", {
+						contentUpdatedAt: VWM,
+						declares: [{ variantKey: "small", idempotencyKey: "cv6-d-small" }],
+						orphanIdempotencyKey: null,
+						skuClaimBudget,
+					}),
+				).rejects.toMatchObject({ code: "INVALID_INPUT", field: "skuClaimBudget" });
+			}
 			expect(await client.listProductVariants("prod-cv6")).toEqual([]);
 		});
 		// ── end variants ──────────────────────────────────────────────────

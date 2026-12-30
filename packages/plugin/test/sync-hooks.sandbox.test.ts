@@ -1628,13 +1628,12 @@ describe("sync hooks — the variant sync's storage cost and its equivalence to 
 		expect((await requireVariant(id, "new")).orphanedAt).toBeNull();
 	});
 
-	// THE REMAINING LIMIT, PINNED (#637): each sku'd size the save ORPHANS costs a
-	// claim read plus a claim release, and each one it REVIVES costs a claim read,
-	// a takeover and a heartbeat — on `sku_owners`, one document per sku, so not
-	// batched.
-	// About 20 such sizes in one save is what the Free budget still carries.
+	// BULK SAVES (#637). Each sku'd size stands on a claim of its own in `sku_owners`.
+	// Giving back or taking back each one used to cost two or three calls, so 20 sizes
+	// cost 44 to drop and 64 to re-add, past the 50 a Workers Free invocation has. More
+	// than 20, and Workers Paid, are in `variant-sync-budget.test.ts`.
 
-	test("EMPTYING the repeater of 20 SKU'd sizes costs 44 calls — 4, plus a claim read and release per size", async () => {
+	test("EMPTYING the repeater of 20 SKU'd sizes costs the 4 calls of any save: their claims are left to the lease", async () => {
 		const id = pid("prod-cost-empty");
 		await seedSkuSizes(id, SIZES);
 
@@ -1645,15 +1644,12 @@ describe("sync hooks — the variant sync's storage cost and its equivalence to 
 			counter.stop();
 		}
 
-		expect(counter.total()).toBe(44);
-		expect(counter.byCollection).toEqual({
-			[PRODUCT_COMMERCE_COLLECTION]: 4,
-			[SKU_OWNERS_COLLECTION]: 40,
-		});
+		expect(counter.total()).toBe(4);
+		expect(counter.byCollection).toEqual({ [PRODUCT_COMMERCE_COLLECTION]: 4 });
 		for (const key of SIZES) expect((await requireVariant(id, key)).orphanedAt).not.toBeNull();
 	});
 
-	test("RE-ADDING 20 orphaned SKU'd sizes costs 64 calls — 4, plus a claim read, a claim takeover and a heartbeat per size", async () => {
+	test("RE-ADDING 20 orphaned SKU'd sizes costs 26 calls — 4, plus one claim write per size between two batched reads", async () => {
 		const id = pid("prod-cost-readd");
 		await seedSkuSizes(id, SIZES);
 		await afterSave(productContent(id, {}, TITLE, { variants: [] }));
@@ -1669,15 +1665,21 @@ describe("sync hooks — the variant sync's storage cost and its equivalence to 
 			counter.stop();
 		}
 
-		expect(counter.total()).toBe(64);
+		expect(counter.total()).toBe(26);
 		expect(counter.byCollection).toEqual({
 			[PRODUCT_COMMERCE_COLLECTION]: 4,
-			[SKU_OWNERS_COLLECTION]: 60,
+			[SKU_OWNERS_COLLECTION]: 22,
 		});
 		for (const key of SIZES) {
 			const variant = await requireVariant(id, key);
 			expect(variant.orphanedAt).toBeNull();
 			expect(variant.sku).toBe(`${id}-${key}`.toUpperCase());
+			// And each stands on a live claim that names it.
+			expect(await storage[SKU_OWNERS_COLLECTION]?.get(variant.sku ?? "")).toMatchObject({
+				live: true,
+				ownerId: id,
+				variantKey: key,
+			});
 		}
 	});
 

@@ -151,6 +151,7 @@
  * A run the lap's page gate stops, having repaired nothing, is reported `quiet`: the
  * lap paging the catalogue is not logged a line a tick.
  */
+import { VARIANT_SYNC_SKU_CLAIM_BUDGET } from "@urumi.ai/otta-domain";
 import { InProcessCommerceClient } from "../commerce/in-process-commerce-client.js";
 import { ALLOWED_HOSTS } from "../manifest.js";
 import {
@@ -167,7 +168,7 @@ import {
 	type TitleStateView,
 } from "../sync/hooks.js";
 import { normalizeWatermark } from "../sync/normalize-watermark.js";
-import { variantsDrift, type StoredVariantView } from "../sync/variants.js";
+import { readRepeaterDeclares, variantsDrift, type StoredVariantView } from "../sync/variants.js";
 import type { ContentReadAccess, PluginContext } from "../types.js";
 import {
 	CONTENT_LIST_QUERIES,
@@ -315,6 +316,30 @@ export const RECONCILE_DEACTIVATIONS_PER_REPAIR = 3;
  */
 export const RECONCILE_DEACTIVATION_RESERVE_UNITS = 30;
 
+/** What the sync planned for `doc` and `row` needs after the visit's reads: its writes
+ *  and, when any dropped size with a sku will actually be brought back by `doc`, the
+ *  reads around their claims and one claim. Checking `doc`'s declares avoids
+ *  over-charging a product that merely has a retired historical orphan. */
+function syncWriteCalls(
+	plan: ReconcilePlan,
+	doc: Record<string, unknown>,
+	row: ReconcileRowView | undefined,
+): number {
+	if (plan.kind !== "sync" || row === undefined) return SYNC_WRITE_CALLS;
+	const read = readRepeaterDeclares(doc);
+	if (read.kind !== "declares") return SYNC_WRITE_CALLS;
+	const claims = read.declared.some(({ variantKey }) => {
+		const existing = row.variants[variantKey];
+		return (
+			existing !== undefined &&
+			existing.orphanedAt !== null &&
+			existing.sku !== null &&
+			(existing.contentUpdatedAt === null || plan.watermark > existing.contentUpdatedAt)
+		);
+	});
+	return SYNC_WRITE_CALLS + (claims ? SYNC_CLAIM_READS + 1 : 0);
+}
+
 /** What one repair of `kind` spends of the day's cap, in thirds of a repair. */
 export function reconcileCostUnits(kind: "sync" | "deactivate"): number {
 	return kind === "sync" ? RECONCILE_DEACTIVATIONS_PER_REPAIR : 1;
@@ -342,6 +367,11 @@ export const PRODUCT_RECONCILE_ENTRY_QUERIES =
  *  variant write's. */
 export const SYNC_WRITE_CALLS = 6;
 
+/** The batched reads a variant sync adds when it brings back sizes with a sku
+ *  (#637): their claims, the rows of any other owners, and the claims again right
+ *  before the commit. */
+const SYNC_CLAIM_READS = 3;
+
 /** The writes of a deactivation: its versioned read and compare-and-set. */
 export const DEACTIVATE_WRITE_CALLS = 2;
 
@@ -356,9 +386,13 @@ const VISIT_READ_CALLS = 1 + 1 + CONTENT_READ_QUERIES;
  * sync's writes (6). Eleven, and no headroom on top: the leg must START inside an
  * idle Workers Free tick (its entry plus one unit, beside the tick's own reads and the
  * reserve — `cron-leg-costs.test.ts`). A repair that costs more — a compare-and-set
- * retry, a variant write releasing sku claims — is what the tick's ceiling is for:
- * the attempt is recorded before the repair, and one cut short
- * `RECONCILE_MAX_INTERRUPTS` times in a row is stepped past.
+ * retry — is what the tick's ceiling is for: the attempt is recorded before the
+ * repair, and one cut short `RECONCILE_MAX_INTERRUPTS` times in a row is stepped past.
+ *
+ * The sku claims of re-added or dropped sizes are on top of the eleven, and are fitted
+ * to what the tick has left instead (#637): the repair takes that many, and the sizes
+ * past them wait for the product's next visit. One that brings back any needs room for
+ * at least one claim (`syncWriteCalls`), which a visit that resumes a page always has.
  */
 export const PRODUCT_RECONCILE_REPAIR_CALLS = VISIT_READ_CALLS + SYNC_WRITE_CALLS;
 
@@ -1048,7 +1082,8 @@ export async function reconcileProductCommerce(
 					// the product stays pending — nominated now as what the fresh plan needs,
 					// so the next tick gates it on THAT cost — and this visit does not count
 					// against it.
-					const writes = plan.kind === "deactivate" ? DEACTIVATE_WRITE_CALLS : SYNC_WRITE_CALLS;
+					const writes =
+						plan.kind === "deactivate" ? DEACTIVATE_WRITE_CALLS : syncWriteCalls(plan, doc, row);
 					if (budget.remainingQueries() < writes) {
 						renominate(plan.kind);
 						budget.stopped = true;
@@ -1089,7 +1124,19 @@ export async function reconcileProductCommerce(
 							hook: "cron sweep product-reconcile",
 							allowedHosts: ALLOWED_HOSTS,
 							rethrow: isSweepQueryCeilingError,
+							skuClaimBudget: Math.min(
+								VARIANT_SYNC_SKU_CLAIM_BUDGET,
+								Math.max(1, budget.remainingQueries() - SYNC_WRITE_CALLS - SYNC_CLAIM_READS),
+							),
 						});
+						// Part of the way (#637): some sizes are back, the rest are still owed. Not
+						// checked yet: it is visited again as a repair. It got somewhere, so any
+						// earlier visits that were cut short no longer count against it.
+						if (outcome.kind === "synced" && outcome.variants === "deferred") {
+							renominate("sync");
+							delete state.interrupted[id];
+							continue;
+						}
 						toCheck({
 							...recorded,
 							did: row === undefined ? "first-sync" : "sync",

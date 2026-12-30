@@ -20,7 +20,12 @@
  *  - the walk is bounded by the tick's query budget (Workers Free), resumes across
  *    ticks behind its cursor, and covers a catalogue larger than a page.
  */
-import { cents, idempotencyKey, productId as toProductId } from "@urumi.ai/otta-domain";
+import {
+	cents,
+	idempotencyKey,
+	productId as toProductId,
+	sku as toSku,
+} from "@urumi.ai/otta-domain";
 import { FixedClock } from "@urumi.ai/otta-domain/testing";
 import {
 	collectionOf,
@@ -541,6 +546,72 @@ describe("variants", () => {
 		await tick(cms, memoryCursors(), { writes, offsetMs: MAINTENANCE_LEG_INTERVAL_MS });
 		expect(writes.n).toBe(0);
 	});
+
+	// Each size with a sku takes a claim of its own (#637). A Free tick has room for a few
+	// beside the repair, so the repair takes that many and the product stays nominated.
+	test.each([
+		["Free", FREE],
+		["Paid", PAID],
+	])(
+		"on Workers %s a lost save that re-added 30 sizes with skus is finished over visits, each inside its tick's budget",
+		async (_, budget) => {
+			const cms = new Cms();
+			const id = toProductId("p1");
+			const keys = Array.from({ length: 30 }, (_unused, i) => `s${String(i).padStart(2, "0")}`);
+			const sync = (at: string, declared: readonly string[]) =>
+				store(at).applyVariantSync({
+					productId: id,
+					contentUpdatedAt: at,
+					declares: declared.map((variantKey) => ({
+						variantKey,
+						title: variantKey,
+						key: idempotencyKey(`v-${variantKey}-${at}`),
+					})),
+					orphanKey: (variantKey) => idempotencyKey(`o-${variantKey}-${at}`),
+				});
+			await syncedRow("p1", "Shirt", T1);
+			await sync("2026-10-29T08:00:00.000Z", keys);
+			for (const variantKey of keys) {
+				const edited = await store(T1).updateVariantFields(
+					{ productId: id, variantKey, sku: toSku(`P1-${variantKey}`) },
+					idempotencyKey(`sku-${variantKey}`),
+					(await row("p1"))?.variants[variantKey]?.updatedAt ?? "",
+				);
+				expect(edited.ok).toBe(true);
+			}
+			await sync(T1, []);
+			cms.put({
+				id: "p1",
+				updatedAt: T2,
+				data: { title: "Shirt", variants: keys.map((key) => ({ key, name: key })) },
+			});
+
+			const cursors = new PersistentKv();
+			let repaired = 0;
+			let ticks = 0;
+			for (; repaired === 0 && ticks < 30; ticks++) {
+				const summary = await tick(cms, cursors, { budget, offsetMs: ticks * MINUTE_MS });
+				expect(summary.budget.queriesUsed).toBeLessThanOrEqual(budget);
+				expect(leg(summary)).toMatchObject({ ok: true });
+				expect(leg(summary).anomalies).toBeUndefined();
+				repaired += leg(summary).count;
+			}
+
+			expect(repaired).toBe(1);
+			// Every visit was started with room to finish: none was cut off part-way.
+			const said = vi.mocked(console.warn).mock.calls.map((args) => String(args[0]));
+			expect(said.filter((line) => line.includes("query ceiling"))).toEqual([]);
+			// The sweep carries on by itself, so it never asks the merchant to save again.
+			expect(said.filter((line) => line.includes("still missing"))).toEqual([]);
+			// Measured: 19 on Free, three sizes a visit once the other legs' first runs are over.
+			expect(ticks).toBeLessThanOrEqual(budget === PAID ? 1 : 22);
+			const variants = Object.values((await row("p1"))?.variants ?? {});
+			expect(variants.map((v) => [v.variantKey, v.orphanedAt, v.sku])).toEqual(
+				keys.map((key) => [key, null, `P1-${key}`]),
+			);
+			expect(errors).toEqual([]);
+		},
+	);
 });
 
 describe("idempotent, and an in-sync catalogue costs only its pages", () => {
@@ -1139,6 +1210,195 @@ describe("the flip window: a lifecycle event between the repair's document read 
 		budget.stopped = false;
 		await run();
 		expect(rowReads).toBe(1);
+	});
+});
+
+describe("a repair that brings back sizes with skus is gated on their claims too (#637)", () => {
+	// The visit's reads take 5 and the sync's own writes 6. Bringing back one size adds the
+	// two reads around its claim, that of any other owner, and the claim: 10 after the reads.
+	test.each([
+		["one call short", 14, null, 0],
+		["just enough", 15, "SKU-S", 1],
+	])("%s", async (_, room, back, claimed) => {
+		const id = toProductId("p1");
+		await syncedRow("p1", "Shirt", T1);
+		const sync = (declared: string[], at: string) =>
+			store(at).applyVariantSync({
+				productId: id,
+				contentUpdatedAt: at,
+				declares: declared.map((variantKey) => ({
+					variantKey,
+					title: variantKey,
+					key: idempotencyKey(`v-${at}`),
+				})),
+				orphanKey: () => idempotencyKey(`o-${at}`),
+			});
+		await sync(["s"], "2026-10-29T08:00:00.000Z");
+		const edited = await store(T1).updateVariantFields(
+			{ productId: id, variantKey: "s", sku: toSku("SKU-S") },
+			idempotencyKey("sku"),
+			(await row("p1"))?.variants["s"]?.updatedAt ?? "",
+		);
+		expect(edited.ok).toBe(true);
+		await sync([], T1);
+		const doc = {
+			id: "p1",
+			status: "published",
+			updatedAt: T2,
+			version: 1,
+			data: { title: "Shirt", variants: [{ key: "s", name: "s" }] },
+		};
+
+		let remaining = room;
+		const spend = (n: number): void => {
+			remaining -= n;
+		};
+		const budget = {
+			stopped: false,
+			gate: () => () => true,
+			remainingQueries: () => remaining,
+		} as unknown as Parameters<typeof reconcileProductCommerce>[4];
+		const claims = { n: 0 };
+		const counted: StorageAccess = {};
+		for (const [name, collection] of Object.entries(storage)) {
+			counted[name] = new Proxy(collection, {
+				get(target, property) {
+					const value: unknown = Reflect.get(target, property, target);
+					if (typeof value !== "function") return value;
+					return (...args: unknown[]) => {
+						spend(1);
+						if (property === "updateIf") claims.n++;
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				},
+			});
+		}
+		const saved: string[] = [];
+		await reconcileProductCommerce(
+			sweepContext(counted),
+			{
+				many: async () => new Map([["p1", (await row("p1"))!]]),
+				one: async () => {
+					spend(1);
+					return (await row("p1")) ?? undefined;
+				},
+			},
+			{
+				list: async () => ({ items: [doc], hasMore: false }),
+				get: async () => {
+					spend(3);
+					return doc;
+				},
+			},
+			{
+				read: async () => null,
+				write: async (_name, value) => {
+					spend(1);
+					saved.push(value);
+				},
+			},
+			budget,
+			{ now: NOW, passIntervalMs: RECONCILE_PASS_INTERVAL_PAID_MS },
+		);
+
+		const size = (await row("p1"))?.variants["s"];
+		expect(size?.orphanedAt === null ? size.sku : null).toBe(back);
+		expect(claims.n).toBe(claimed);
+		// Either way it is still nominated, for a visit that has room or for its check, and
+		// this visit is not held against it.
+		const last = JSON.parse(saved.at(-1) ?? "{}") as {
+			pending?: { id: string }[];
+			interrupted?: Record<string, number>;
+		};
+		expect(last.pending?.map((entry) => entry.id)).toEqual(["p1"]);
+		expect(last.interrupted).toEqual({});
+	});
+
+	test("a retired historical orphan that doc does not declare does not add claim cost", async () => {
+		const id = toProductId("p1");
+		await syncedRow("p1", "Shirt", T1);
+		const sync = (declared: string[], at: string) =>
+			store(at).applyVariantSync({
+				productId: id,
+				contentUpdatedAt: at,
+				declares: declared.map((variantKey) => ({
+					variantKey,
+					title: variantKey,
+					key: idempotencyKey(`v-${variantKey}-${at}`),
+				})),
+				orphanKey: (variantKey) => idempotencyKey(`o-${variantKey}-${at}`),
+			});
+		await sync(["old"], "2026-10-29T08:00:00.000Z");
+		const edited = await store(T1).updateVariantFields(
+			{ productId: id, variantKey: "old", sku: toSku("SKU-OLD") },
+			idempotencyKey("sku-old"),
+			(await row("p1"))?.variants["old"]?.updatedAt ?? "",
+		);
+		expect(edited.ok).toBe(true);
+		await sync([], T1);
+		// `doc` declares only a new unsku'd size, NOT the retired "old" orphan.
+		const doc = {
+			id: "p1",
+			status: "published",
+			updatedAt: T2,
+			version: 1,
+			data: { title: "Shirt", variants: [{ key: "new", name: "new" }] },
+		};
+
+		// 11 = VISIT_READ_CALLS (5) + SYNC_WRITE_CALLS (6): no claim room, and none needed.
+		let remaining = 11;
+		const spend = (n: number): void => {
+			remaining -= n;
+		};
+		const budget = {
+			stopped: false,
+			gate: () => () => true,
+			remainingQueries: () => remaining,
+		} as unknown as Parameters<typeof reconcileProductCommerce>[4];
+		const claims = { n: 0 };
+		const counted: StorageAccess = {};
+		for (const [name, collection] of Object.entries(storage)) {
+			counted[name] = new Proxy(collection, {
+				get(target, property) {
+					const value: unknown = Reflect.get(target, property, target);
+					if (typeof value !== "function") return value;
+					return (...args: unknown[]) => {
+						spend(1);
+						if (property === "updateIf") claims.n++;
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				},
+			});
+		}
+		await reconcileProductCommerce(
+			sweepContext(counted),
+			{
+				many: async () => new Map([["p1", (await row("p1"))!]]),
+				one: async () => {
+					spend(1);
+					return (await row("p1")) ?? undefined;
+				},
+			},
+			{
+				list: async () => ({ items: [doc], hasMore: false }),
+				get: async () => {
+					spend(3);
+					return doc;
+				},
+			},
+			{
+				read: async () => null,
+				write: async () => {
+					spend(1);
+				},
+			},
+			budget,
+			{ now: NOW, passIntervalMs: RECONCILE_PASS_INTERVAL_PAID_MS },
+		);
+
+		expect((await row("p1"))?.variants["new"]?.orphanedAt).toBeNull();
+		expect((await row("p1"))?.variants["old"]?.orphanedAt).not.toBeNull();
+		expect(claims.n).toBe(0);
 	});
 });
 
