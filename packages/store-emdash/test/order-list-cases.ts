@@ -502,6 +502,126 @@ export function orderListCases(storage: () => StorageAccess): void {
 		).rejects.toThrow(/could not be located/);
 	});
 
+	test("prefix search preserves Unicode (astral, BMP edges), wildcards, case folding, and collation boundaries (#797)", async () => {
+		const h = makeOrderHarness(storage());
+		// Accented, CJK, BMP surrogate-boundary, BMP max, astral (emoji), max scalar,
+		// punctuation-ending prefixes, and near-miss decoys that locale collations
+		// (like en_US.utf8) conflate when rewritten as naive ranges.
+		await seed(h, "ord-cafe", {
+			createdAt: "2026-07-10T00:00:01.000Z",
+			buyerRef: "cafe@example.com",
+		});
+		await seed(h, "ord-cafe-accent", {
+			createdAt: "2026-07-10T00:00:02.000Z",
+			buyerRef: "CafÉ@example.com",
+		});
+		await seed(h, "ord-buy-punct", {
+			createdAt: "2026-07-10T00:00:03.000Z",
+			buyerRef: "bu-y@example.com",
+		});
+		await seed(h, "ord-buzz", {
+			createdAt: "2026-07-10T00:00:04.000Z",
+			buyerRef: "buzz@example.com",
+		});
+		await seed(h, "3f9a2b1c-0001", {
+			createdAt: "2026-07-10T00:00:05.000Z",
+			buyerRef: "hex@example.com",
+		});
+		await seed(h, "ord-emoji-1", {
+			createdAt: "2026-07-10T00:00:06.000Z",
+			buyerRef: "pre😀@example.com",
+		});
+		await seed(h, "ord-emoji-2", {
+			createdAt: "2026-07-10T00:00:07.000Z",
+			buyerRef: "😀user@example.com",
+		});
+		await seed(h, "ord-emoji-next", {
+			createdAt: "2026-07-10T00:00:08.000Z",
+			buyerRef: "😁user@example.com",
+		});
+		await seed(h, "ord-cjk", {
+			createdAt: "2026-07-10T00:00:09.000Z",
+			buyerRef: "日本語@example.com",
+		});
+		await seed(h, "ord-d7ff", {
+			createdAt: "2026-07-10T00:00:10.000Z",
+			buyerRef: "\uD7FFtail@example.com",
+		});
+		await seed(h, "ord-e000", {
+			createdAt: "2026-07-10T00:00:11.000Z",
+			buyerRef: "\uE000tail@example.com",
+		});
+		await seed(h, "ord-ffff", {
+			createdAt: "2026-07-10T00:00:12.000Z",
+			buyerRef: "a\uFFFFtail@example.com",
+		});
+		await seed(h, "ord-max-cp", {
+			createdAt: "2026-07-10T00:00:13.000Z",
+			buyerRef: "\u{10FFFF}tail@example.com",
+		});
+		await seed(h, "ord-carry-cp", {
+			createdAt: "2026-07-10T00:00:14.000Z",
+			buyerRef: "a\u{10FFFF}tail@example.com",
+		});
+		await seed(h, "ord-b-next", {
+			createdAt: "2026-07-10T00:00:15.000Z",
+			buyerRef: "btail@example.com",
+		});
+
+		const check = async (search: string, expectedIds: string[]) => {
+			const page = await h.store.listOrders({ search }, { limit: 25 });
+			expect(
+				page.orders.map((o) => o.id),
+				`listOrders(${search})`,
+			).toEqual(expectedIds);
+			expect(await h.store.countOrders({ search }), `countOrders(${search})`).toBe(
+				expectedIds.length,
+			);
+		};
+
+		// Astral suffix right after an ASCII prefix (`prefix + "\uFFFF"` would drop this!).
+		await check("pre", ["ord-emoji-1"]);
+		// Astral prefix itself (`😀` U+1F600 must NOT match `😁` U+1F601).
+		await check("😀", ["ord-emoji-2"]);
+		// Accented vs plain ASCII (case-folded, no collation conflation).
+		await check("cafe", ["ord-cafe"]);
+		await check("CAFÉ", ["ord-cafe-accent"]);
+		// Punctuation & digit/letter boundary cases (broken by naive ranges on en_US.utf8).
+		await check("buy", []); // must NOT match "bu-y@example.com"
+		await check("buzz", ["ord-buzz"]); // 'z' -> '{'
+		await check("3f9", ["3f9a2b1c-0001"]); // '9' -> ':'
+		await check("ord-e", ["ord-e000", "ord-emoji-next", "ord-emoji-2", "ord-emoji-1"]);
+		await check("日本", ["ord-cjk"]);
+		// Surrogate boundary U+D7FF must not bleed into U+E000.
+		await check("\uD7FF", ["ord-d7ff"]);
+		// BMP max U+FFFF and max Unicode scalar value U+10FFFF (carry and unbounded).
+		await check("a\uFFFF", ["ord-ffff"]);
+		await check("a\u{10FFFF}", ["ord-carry-cp"]); // carries to 'b', must NOT match "btail"
+		await check("\u{10FFFF}", ["ord-max-cp"]); // all U+10FFFF, no upper bound
+
+		// Combined search + customer exact buyerRef still reconciles cleanly.
+		const both = await h.store.listOrders(
+			{ search: "caf", customer: { buyerRef: "CAFÉ@example.com" } },
+			{ limit: 25 },
+		);
+		expect(both.orders.map((o) => o.id)).toEqual(["ord-cafe-accent"]);
+		expect(
+			await h.store.countOrders({ search: "caf", customer: { buyerRef: "CAFÉ@example.com" } }),
+		).toBe(1);
+		// Disjoint search + customer exact buyerRef returns nothing.
+		expect(
+			(
+				await h.store.listOrders(
+					{ search: "buzz", customer: { buyerRef: "cafe@example.com" } },
+					{ limit: 25 },
+				)
+			).orders,
+		).toEqual([]);
+		expect(
+			await h.store.countOrders({ search: "buzz", customer: { buyerRef: "cafe@example.com" } }),
+		).toBe(0);
+	});
+
 	test("a settle whose locator AND whose order are gone raises instead of leaving the lease", async () => {
 		const h = makeOrderHarness(storage(), { countingIds: true });
 		await lined(h.store, { id: "ord-lost", skus: ["SKU-L"] });

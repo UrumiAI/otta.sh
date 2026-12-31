@@ -294,8 +294,8 @@ test("the order search's batch read searches the searchKey index", async () => {
 			lines,
 			totals: { subtotal: cents(500), total: cents(500), currency: currency("USD") },
 		});
-		// The search's own id arm reads `searchKey` too, as a `LIKE` prefix no index
-		// serves; the batch read is the `IN`.
+		// The search's own id arm reads `searchKey` too (as a prefix range on SQLite/D1);
+		// the batch read is the `IN`.
 		const plans = await db.plansOf(
 			"orders",
 			"searchKey",

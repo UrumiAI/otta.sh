@@ -248,6 +248,11 @@ interface HealState {
 	/** Whether writes to this store must be repaired (it is Postgres); unknown until
 	 *  a write first carries ill-formed text (see {@link repairsWrites}). */
 	repairsWrites?: boolean;
+	/** Whether this store's backend compares extracted JSON text in BINARY (UTF-8
+	 *  byte / Unicode code-point) order — true on SQLite/D1, false on Postgres. */
+	binaryStringOrder?: boolean;
+	/** In-flight cold-start dialect probe shared by concurrent callers. */
+	binaryOrderProbe?: Promise<boolean>;
 }
 
 /**
@@ -469,6 +474,76 @@ async function repairsWrites(
 		state.repairsWrites = true;
 	}
 	return state.repairsWrites;
+}
+
+/**
+ * Structural Kysely adapter check: `PostgresAdapter` sets `supportsTransactionalDdl`
+ * to `true`, while `SqliteAdapter` (including D1 and DO SQL) sets it to `false`.
+ * Returns `undefined` when the collection exposes no Kysely handle (production
+ * `ctx.storage` closures / sandbox bridge).
+ */
+function adapterSupportsTransactionalDdl(db: unknown): boolean | undefined {
+	if (typeof db !== "object" || db === null) return undefined;
+	const getExecutor = (db as { getExecutor?: unknown }).getExecutor;
+	if (typeof getExecutor !== "function") return undefined;
+	const executor = (getExecutor as () => unknown).call(db);
+	if (typeof executor !== "object" || executor === null) return undefined;
+	const adapter = (executor as { adapter?: unknown }).adapter;
+	if (typeof adapter !== "object" || adapter === null) return undefined;
+	const flag = (adapter as { supportsTransactionalDdl?: unknown }).supportsTransactionalDdl;
+	return typeof flag === "boolean" ? flag : undefined;
+}
+
+/**
+ * Whether `collection` is backed by SQLite / D1, where `json_extract` compares
+ * TEXT in `BINARY` (UTF-8 byte = Unicode code-point) order so a prefix search
+ * `[prefix, nextCodePointPrefix(prefix))` is semantically identical to
+ * `startsWith(prefix)` and can use the declared expression index (#797).
+ *
+ * On Postgres, the database collation may be locale-aware (such as `en_US.utf8`,
+ * the default of `postgres:16`), where punctuation is primary-ignorable and a
+ * code-point range both drops matches (`ord-`..`ord.`, `3f9`..`3f:`, `buzz`..`buz{`)
+ * and admits false positives (`buy` matching `bu-y`, `cafe` matching `café`).
+ * Callers must pass the UNGUARDED collection from `StorageAccess` so Postgres's
+ * 22021 refusal on U+0000 is not swallowed by `guardWellFormed`'s read wrapper.
+ */
+export async function supportsBinaryPrefixRange(
+	collection: StorageCollection<unknown>,
+	name: string,
+): Promise<boolean> {
+	const target =
+		(collection as { [UNMETERED_COLLECTION]?: StorageCollection<unknown> })[UNMETERED_COLLECTION] ??
+		collection;
+	const state = healStateOf(target, name);
+	if (state.binaryStringOrder !== undefined) return state.binaryStringOrder;
+	if (state.repairsWrites !== undefined) {
+		state.binaryStringOrder = !state.repairsWrites;
+		return state.binaryStringOrder;
+	}
+	const transactionalDdl = adapterSupportsTransactionalDdl((target as { db?: unknown }).db);
+	if (transactionalDdl !== undefined) {
+		state.binaryStringOrder = !transactionalDdl;
+		return state.binaryStringOrder;
+	}
+	if (state.binaryOrderProbe !== undefined) return state.binaryOrderProbe;
+	const probe = (async (): Promise<boolean> => {
+		try {
+			await target.get("\u0000");
+			state.binaryStringOrder = true;
+			return true;
+		} catch (err) {
+			if (isNulParameterError(err)) {
+				state.binaryStringOrder = false;
+				return false;
+			}
+			// Inconclusive (transient error): do not cache; stay on `startsWith`.
+			return false;
+		} finally {
+			state.binaryOrderProbe = undefined;
+		}
+	})();
+	state.binaryOrderProbe = probe;
+	return probe;
 }
 
 /**

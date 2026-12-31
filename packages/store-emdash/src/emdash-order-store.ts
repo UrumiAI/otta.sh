@@ -183,6 +183,7 @@ import {
 	type ResolveReconciliationInput,
 	type ResolveReconciliationStoreResult,
 	roundingEntry,
+	toWellFormedText,
 } from "@urumi.ai/otta-domain";
 import {
 	CAS_RETRY,
@@ -248,6 +249,7 @@ import type {
 	WhereClause,
 	WhereValue,
 } from "./storage-access.js";
+import { supportsBinaryPrefixRange } from "./well-formed-storage.js";
 
 export interface EmdashOrderStoreOptions {
 	/** The collections the plugin descriptor declared; see `ORDER_COLLECTIONS`. */
@@ -426,6 +428,7 @@ const RELEASES_ADOPTED_HOLDS: ReadonlySet<OrderState> = new Set(["expired", "can
 
 export class EmdashOrderStore implements OrderStore {
 	readonly #orders: StorageCollection<OrderDoc>;
+	readonly #rawOrders: StorageCollection<unknown>;
 	readonly #keys: StorageCollection<OrderKeyDoc>;
 	readonly #paymentRefs: StorageCollection<PaymentRefDoc>;
 	readonly #refundKeys: StorageCollection<RefundKeyDoc>;
@@ -442,6 +445,9 @@ export class EmdashOrderStore implements OrderStore {
 
 	constructor(options: EmdashOrderStoreOptions) {
 		this.#orders = collectionOf<OrderDoc>(options.storage, ORDERS_COLLECTION);
+		// `collectionOf` already threw if `orders` was absent; keep the unguarded
+		// handle for the dialect probe so Postgres's 22021 on U+0000 is visible.
+		this.#rawOrders = options.storage[ORDERS_COLLECTION]!;
 		this.#keys = collectionOf<OrderKeyDoc>(options.storage, ORDER_KEYS_COLLECTION);
 		this.#paymentRefs = collectionOf<PaymentRefDoc>(options.storage, PAYMENT_REFS_COLLECTION);
 		this.#refundKeys = collectionOf<RefundKeyDoc>(options.storage, REFUND_KEYS_COLLECTION);
@@ -1639,13 +1645,21 @@ export class EmdashOrderStore implements OrderStore {
 	async listOrders(filter: OrderListFilter, page: OrderListPage): Promise<OrderListResult> {
 		const cursor = page.cursor ?? null;
 		const search = foldSearch(filter.search);
+		const useBinaryRange =
+			search !== undefined && (await supportsBinaryPrefixRange(this.#rawOrders, ORDERS_COLLECTION));
 		// `limit + 1` is the port's own next-page probe: one row past the page decides
 		// whether `nextCursor` is a position or null.
 		const wanted = page.limit + 1;
 		const found = new Map<string, OrderDoc>();
 		const after = (candidate: OrderDoc): boolean => isAfterCursor(candidate, cursor);
 		for (const where of orderListWhereArms(filter, cursor, search)) {
-			const arm = await this.#scanOrders("listOrders", where, { createdAt: "desc" }, wanted, after);
+			const arm = await this.#scanOrders(
+				"listOrders",
+				compilePrefixWhere(where, useBinaryRange),
+				{ createdAt: "desc" },
+				wanted,
+				after,
+			);
 			for (const doc of arm) if (!found.has(doc.orderId)) found.set(doc.orderId, doc);
 		}
 		for (const doc of await this.#ordersMatchingSku(search, filter, cursor, wanted)) {
@@ -1684,10 +1698,13 @@ export class EmdashOrderStore implements OrderStore {
 	 */
 	async countOrders(filter: OrderListFilter): Promise<number> {
 		const search = foldSearch(filter.search);
+		const useBinaryRange =
+			search !== undefined && (await supportsBinaryPrefixRange(this.#rawOrders, ORDERS_COLLECTION));
 		const base = orderListBaseWhere(filter, null, search);
 		let total = 0;
 		for (const term of inclusionExclusionTerms(base, orderListDimensions(filter, search))) {
-			total += term.sign * (await this.#orders.count(term.where));
+			total +=
+				term.sign * (await this.#orders.count(compilePrefixWhere(term.where, useBinaryRange)));
 		}
 		if (search === undefined) return total;
 		const idArm = idArmOf(search);
@@ -3255,6 +3272,66 @@ function prefixOf(value: WhereValue): string | null {
 	return typeof value === "object" && value !== null && "startsWith" in value
 		? value.startsWith
 		: null;
+}
+
+/**
+ * The smallest well-formed Unicode string strictly greater than every well-formed
+ * string starting with `prefix` in Unicode code-point (UTF-8 byte / SQLite BINARY)
+ * order, or `null` when every code point in `prefix` is U+10FFFF (no upper bound).
+ *
+ * `prefix` must already be well-formed Unicode (no lone surrogates); callers run
+ * `toWellFormedText` first.
+ */
+function nextCodePointPrefix(prefix: string): string | null {
+	const codePoints = Array.from(prefix, (ch) => ch.codePointAt(0) as number);
+	for (let i = codePoints.length - 1; i >= 0; i--) {
+		const cp = codePoints[i] as number;
+		if (cp < 0x10ffff) {
+			// Skip UTF-16 surrogates (U+D800..U+DFFF), which are not valid UTF-8.
+			const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+			return String.fromCodePoint(...codePoints.slice(0, i), next);
+		}
+	}
+	return null;
+}
+
+/**
+ * Rewrite a `startsWith` prefix as a half-open UTF-8 code-point range for SQLite/D1
+ * (#797). Unlike `prefix + "\uFFFF"`, incrementing the last Unicode code point covers
+ * supplementary-plane suffixes (U+10000..U+10FFFF, e.g. emoji) and never creates a
+ * lone surrogate. Repairing ill-formed text first matches `well-formed-storage.ts`,
+ * which repairs range and prefix operands before sending them to SQL.
+ */
+function prefixRangeOf(prefix: string): { gte: string; lt?: string } {
+	const repaired = toWellFormedText(prefix);
+	if (repaired === "") return { gte: "" };
+	const upper = nextCodePointPrefix(repaired);
+	return upper === null ? { gte: repaired } : { gte: repaired, lt: upper };
+}
+
+/**
+ * Translate surviving `{ startsWith }` predicates to code-point ranges on SQLite/D1
+ * so the declared `searchKey` and `buyerRefLower` expression indexes serve them
+ * instead of scanning the collection (#797). Leaves `startsWith` intact on Postgres,
+ * where locale collations (such as `en_US.utf8`) are not code-point ordered.
+ *
+ * Applied AFTER `andWhere` / `reconcileClause` so an overlap between a search prefix
+ * and a customer-key exact `buyerRefLower` still collapses to an exact equality.
+ */
+function compilePrefixWhere(where: WhereClause, useBinaryRange: boolean): WhereClause {
+	if (!useBinaryRange) return where;
+	let changed = false;
+	const compiled: WhereClause = {};
+	for (const [field, value] of Object.entries(where)) {
+		const prefix = prefixOf(value);
+		if (prefix !== null) {
+			compiled[field] = prefixRangeOf(prefix);
+			changed = true;
+		} else {
+			compiled[field] = value;
+		}
+	}
+	return changed ? compiled : where;
 }
 
 /** The one overlap {@link andWhere} can meet: an exact fold against a prefix of it. */
