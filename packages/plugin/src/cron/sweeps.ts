@@ -2457,7 +2457,14 @@ export async function runCommerceSweeps(
 							stateChanged = true;
 						},
 					}),
-				{ extraEntry: () => ((state.couponsSetAside?.rows.length ?? 0) > 0 ? 2 : 0) },
+				{
+					extraEntry: () =>
+						state.couponsSetAside?.rows.some(
+							(row) => row.retryAt === undefined || row.retryAt <= nowIso,
+						)
+							? 2
+							: 0,
+				},
 			),
 		"coupon-recount": async () =>
 			await run(
@@ -3221,18 +3228,21 @@ interface SkuIndexPart {
 	readonly from: number;
 }
 
-/** A redemption `coupon-orphans` walked past without settling it (#643). */
+/** A redemption `coupon-orphans` walked past without settling it (#643, #644): an order
+ *  stuck `pending`, a pending order still inside its hold, or a non-durable claimed key
+ *  still inside its hold. */
 interface SetAsideRedemption {
 	/** Its document id. */
 	readonly id: string;
 	/** The order it waits for. */
 	readonly orderId: string;
 	readonly createdAt: string;
-	/** Judging it again threw: left alone until then. */
+	/** Left alone until then (an hour after judging threw, or a non-durable claim's
+	 *  `holdExpiresAt`). */
 	readonly retryAt?: string;
 }
 
-/** Where `coupon-orphans`' walk stands while redemptions are set aside (#643). */
+/** Where `coupon-orphans`' walk stands while redemptions are set aside (#643, #644). */
 interface CouponsSetAside {
 	/** A serialized `ForwardCursor`: every redemption behind it is settled, or in `rows`. */
 	readonly ahead: string;
@@ -3263,7 +3273,8 @@ interface SweepState {
 	/** The order `order-sku-index` last healed in parts, and where among its skus it got
 	 *  to (#798). */
 	skuIndexPart?: SkuIndexPart;
-	/** `coupon-orphans`' walk past orders stuck `pending` (#643). Only a shortcut: its own
+	/** `coupon-orphans`' walk past unsettled redemptions (#643, #644): stuck pending
+	 *  orders, in-hold pending orders, and in-hold claimed keys. Only a shortcut: its own
 	 *  cursor stays before every row here, so losing this costs a re-read. */
 	couponsSetAside?: CouponsSetAside;
 	/** The declared index layout (`declaredIndexLayout`) the last tick saw. */
@@ -5358,12 +5369,13 @@ function addDays(day: string, delta: number): string {
  * sweep calling it would conjure an order for a checkout that crashed mid-create,
  * which `expire-orders` would then mail a "Checkout expired" notice about. The leg
  * reads `peekByIdempotencyKey` instead. A `claimed` key is treated as the pending
- * order it would become: inside its hold the walk stops (as for a pending order
- * waiting on expiry); past it the redemption is released, because no order exists
- * for `expire-orders` to list and free it. The residual — a same-key replay arriving
- * after that release, completing the claim and paying for it — is the one this leg
- * always had for this window (before #598 it judged by `getById` alone, which
- * released it too); it needs a crash mid-create and a replay later than the grace.
+ * order it would become: inside its hold it is set aside until `holdExpiresAt` (#644,
+ * so it neither blocks rows behind it nor re-peeks every tick); past it the redemption
+ * is released, because no order exists for `expire-orders` to list and free it. The
+ * residual — a same-key replay arriving after that release, completing the claim and
+ * paying for it — is the one this leg always had for this window (before #598 it judged
+ * by `getById` alone, which released it too); it needs a crash mid-create and a replay
+ * later than the grace.
  *
  * WHAT THE LOOKUP COSTS: one order read when the redemption's id names its order;
  * otherwise that miss, the key peek (the key, then the order it names) and — when
@@ -5387,7 +5399,10 @@ function addDays(day: string, delta: number): string {
  * and the cursor stays before it until `expire-orders` has flipped it — for an hour,
  * after which it is set aside (#643, below). One whose
  * order is still INSIDE its hold (#621: a same-key replay's order has a hold younger
- * than its redemption) is skipped without the cursor passing it. It used to
+ * than its redemption) — or whose claimed key is still inside its hold (#644) — is
+ * also set aside (#644) so the stored cursor stays before it while the walk resumes
+ * from `couponsSetAside.ahead` instead of re-judging the same rows on every budget-cut
+ * tick, and jumps straight to the forward position once the row resolves. It used to
  * rely instead on `expire-orders` having run to the end in the same tick, and
  * deferred itself otherwise — which under an expiry backlog on the Workers Free
  * preset meant never (QA saw it deferred 180 ticks in a row, QA2 M2). The grace
@@ -5574,16 +5589,23 @@ async function releaseOrphanedRedemptions(
 		budget,
 	);
 	/** Write a redemption down and let the walk pass it. False when there is no room. */
-	const setAside = (item: { id: string; data: CouponRedemptionDoc }, orderId: string): boolean => {
+	const setAside = (
+		item: { id: string; data: CouponRedemptionDoc },
+		orderId: string,
+		retryAt?: string,
+	): boolean => {
 		if (aside.size >= COUPON_SET_ASIDE_MAX) full = true;
-		if (full || !isInstant(item.data.createdAt)) return false;
-		aside.set(item.id, { id: item.id, orderId, createdAt: item.data.createdAt });
+		if (full || orderId === "" || !isInstant(item.data.createdAt)) return false;
+		aside.set(item.id, {
+			id: item.id,
+			orderId,
+			createdAt: item.data.createdAt,
+			...(isInstant(retryAt) ? { retryAt } : {}),
+		});
 		return true;
 	};
 	/** The claims this walk released: out of the `holdsUse` query from now on. */
 	const gone = new Set<string>();
-	/** The oldest redemption skipped for an order still inside its hold. */
-	let heldBack: string | undefined;
 	/** What judging a redemption threw: it is set aside, and the run ends there. */
 	let failure: { readonly err: unknown } | undefined;
 	const walked = await walkWindow(window, budget, "coupon-orphans", async (item) => {
@@ -5604,7 +5626,11 @@ async function releaseOrphanedRedemptions(
 		if (verdict === "released") gone.add(item.id);
 		if (verdict === "released" || verdict === "kept") return;
 		const { order, durable } = verdict;
-		if (!durable) return "stop";
+		if (!durable) {
+			// A claimed key still inside its hold (#644): set aside until `holdExpiresAt`
+			// so it neither stops the walk nor re-peeks every tick while a backlog drains.
+			return setAside(item, order.id, order.holdExpiresAt) ? undefined : "stop";
+		}
 		if (order.holdExpiresAt <= nowIso) {
 			// Its hold lapsed: the expiry is about to reach it. Wait — the walk stops
 			// here, the cursor stays before it. Not for ever (#643): one still pending
@@ -5613,29 +5639,22 @@ async function releaseOrphanedRedemptions(
 			stuck.add(order.id);
 			return setAside(item, order.id) ? undefined : "stop";
 		}
-		// Still inside its hold (#621): a same-key replay (#598) keeps the
+		// Still inside its hold (#621, #644): a same-key replay (#598) keeps the
 		// redemption's first `createdAt` but gives the order a fresh hold, so the
 		// redemption can be old enough to judge while its order is not due. Ruled
 		// live, it fell behind the cursor for good, and an expiry whose release was
-		// then skipped or cut left nothing to free it. It is SKIPPED instead — the
-		// walk goes on to the rows after it, so one live checkout never blocks the
-		// rest — and the cursor is held before it, so a later run sees it again.
-		heldBack ??= item.data.createdAt;
+		// then skipped or cut left nothing to free it. Setting it aside keeps the
+		// stored cursor before it while the walk resumes from `couponsSetAside.ahead`
+		// — never re-judging the rows behind it on every budget-cut tick — and jumps
+		// straight back to the forward position once the order resolves.
+		return setAside(item, order.id) ? undefined : "stop";
 	});
 	// A window cut at the page budget has more behind it, whatever the walk did.
 	const incomplete = walked.incomplete || !window.reachedEnd;
 	// Only past what was JUDGED: a row the budget left unread or unvisited must still
 	// be ahead of the cursor on the next tick. Inside an instant, only at a claim the
 	// query still returns (see `nextCursorAfterWalk`).
-	let next = nextCursorAfterWalk(walked.handled, incomplete, from, (item) => !gone.has(item.id));
-	// Never past a redemption skipped for its order's hold: 1 ms before it (the bound
-	// is `gt`), so the next run reads it again. Bounded by that hold — the checkout
-	// window — after which the order is paid, expired, or the walk stops at it. Until
-	// then each run re-reads from there; a page full of rows behind it waits as long.
-	if (heldBack !== undefined) {
-		const before = justBefore(heldBack);
-		if (next === null || cursorAhead(next, before)) next = before;
-	}
+	const next = nextCursorAfterWalk(walked.handled, incomplete, from, (item) => !gone.has(item.id));
 	const place = next ?? from;
 	// The stored cursor waits before the oldest one set aside (it is never moved back:
 	// what is behind it was settled before that one was reached).
@@ -5747,9 +5766,20 @@ async function recheckSetAside(
 			const verdict = await judge(claim);
 			if (verdict === "released" || verdict === "kept") continue;
 			const { order, durable } = verdict;
+			const deferUntil =
+				orders === undefined
+					? retryAt
+					: !durable && isInstant(order.holdExpiresAt)
+						? order.holdExpiresAt
+						: undefined;
 			wait(
-				// Its order could not be read in the batch: not judged again every run.
-				{ ...row, orderId: order.id, ...(orders === undefined ? { retryAt } : {}) },
+				// Its order could not be read in the batch (waits an hour), or it is a
+				// non-durable claim still inside its hold (waits until `holdExpiresAt`).
+				{
+					...row,
+					orderId: order.id,
+					...(deferUntil !== undefined ? { retryAt: deferUntil } : {}),
+				},
 				durable ? order : undefined,
 			);
 		} catch (err) {
