@@ -17,6 +17,7 @@ import {
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { presetRange } from "../src/admin/reports-period.js";
 import { assertBlockContract } from "./helpers/block-contract.js";
 import {
 	blocksOf,
@@ -140,13 +141,31 @@ function topBars(blocks: readonly LooseBlock[]): Array<[string, string]> {
 	);
 }
 
-/** "10 Jul" — the chart's day label for a `YYYY-MM-DD`. */
-function dayLabel(day: string): string {
+/** "10 Jul" (or "10 Jul 2026" when the chart spans more than one calendar year) —
+ *  the chart's day label for a `YYYY-MM-DD`. */
+function dayLabel(day: string, withYear = false): string {
 	return new Intl.DateTimeFormat("en-GB", {
 		day: "numeric",
 		month: "short",
+		...(withYear ? { year: "numeric" } : {}),
 		timeZone: "UTC",
 	}).format(new Date(`${day}T00:00:00.000Z`));
+}
+
+/** "Jan 2026" — the chart's month label (with year) for a `YYYY-MM-DD`. */
+function monthYearLabel(day: string): string {
+	return new Intl.DateTimeFormat("en-GB", {
+		month: "short",
+		year: "numeric",
+		timeZone: "UTC",
+	}).format(new Date(`${day}T00:00:00.000Z`));
+}
+
+/** Calendar months touched by `[fromDay, toDay]` inclusive. */
+function calendarMonthCount(fromDay: string, toDay: string): number {
+	const [fy, fm] = fromDay.split("-").map(Number) as [number, number];
+	const [ty, tm] = toDay.split("-").map(Number) as [number, number];
+	return (ty - fy) * 12 + (tm - fm) + 1;
 }
 
 /** A table's rows, as plain records. */
@@ -780,8 +799,11 @@ describe("Reports admin page (workerd sandbox)", () => {
 		//    instead — of which there are none, leaving $0.00 in that last row.
 		const points = salesPoints(blocks);
 		expect(points).toHaveLength(30);
-		expect(points[0]).toEqual([dayLabel(first), 1000, "$10.00"]);
-		expect(points[29]).toEqual([dayLabel(TODAY), 3000, "$30.00"]);
+		// The chart carries the year whenever the current 30-day window OR its
+		// previous 30-day comparison spans a calendar year boundary (1 Jan – 28 Feb).
+		const withYear = dayBefore(TODAY, 59).slice(0, 4) !== TODAY.slice(0, 4);
+		expect(points[0]).toEqual([dayLabel(first, withYear), 1000, "$10.00"]);
+		expect(points[29]).toEqual([dayLabel(TODAY, withYear), 3000, "$30.00"]);
 		expect(points.map(([, amount]) => amount)).not.toContain(7777);
 		// The day before the period is the LAST day of the comparison period.
 		const previous = seriesData(blocks, "reports:sales-chart", 1) as Array<
@@ -841,10 +863,16 @@ describe("Reports admin page (workerd sandbox)", () => {
 		});
 		// No custom form for a preset.
 		expect(formFor(blocks, "reports:apply-range")).toBeUndefined();
-		// 365 days → a point per calendar month it touches (13, the first and last
-		// partial: #572); the whole period's sales still add up.
+		// 365 days → one point per calendar month it touches (#572): 12 on a month-end
+		// (or day before month-end across a leap day) and 13 on every interior day;
+		// the whole period's sales still add up and labels always include the year
+		// because the comparison period sits in the prior year.
+		const expectedRange = presetRange("365d", TODAY);
+		const expectedMonths = calendarMonthCount(expectedRange.fromDay, expectedRange.toDay);
 		const points = salesPoints(blocks);
-		expect(points).toHaveLength(13);
+		expect(points).toHaveLength(expectedMonths);
+		expect(points[0]?.[0]).toBe(monthYearLabel(expectedRange.fromDay));
+		expect(points.at(-1)?.[0]).toBe(monthYearLabel(expectedRange.toDay));
 		expect(points.reduce((sum, [, amount]) => sum + amount, 0)).toBe(8500);
 		expect(contextTexts(blocks).some((t) => t.includes("One point per month"))).toBe(true);
 		expect(statItems(blocks)[0]?.description).toMatch(/previous 365 days$/);
@@ -1223,6 +1251,25 @@ describe("Reports admin page (workerd sandbox)", () => {
 		// The comparison period reaches into 2025, so every label carries its year.
 		expect(at187.points.filter(([, amount]) => amount > 0)).toEqual([["Jul 2026", 8500, "$85.00"]]);
 		expect(at187.notes.some((t) => t.includes("One point per month"))).toBe(true);
+
+		// 365 days on an interior day touches 13 calendar months (partial first + last).
+		const yearInterior = await render("2025-10-21", "2026-10-20");
+		expect(yearInterior.points).toHaveLength(13);
+		expect(yearInterior.points[0]?.[0]).toBe("Oct 2025");
+		expect(yearInterior.points.at(-1)?.[0]).toBe("Oct 2026");
+		expect(yearInterior.points.filter(([, amount]) => amount > 0)).toEqual([
+			["Jul 2026", 8500, "$85.00"],
+		]);
+
+		// 365 days aligned to a full calendar year touches 12 calendar months, and
+		// still labels every month with its year because the comparison period is 2025.
+		const yearAligned = await render("2026-01-01", "2026-12-31");
+		expect(yearAligned.points).toHaveLength(12);
+		expect(yearAligned.points[0]?.[0]).toBe("Jan 2026");
+		expect(yearAligned.points.at(-1)?.[0]).toBe("Dec 2026");
+		expect(yearAligned.points.filter(([, amount]) => amount > 0)).toEqual([
+			["Jul 2026", 8500, "$85.00"],
+		]);
 	});
 
 	test("a multi-currency window lists sales per day per currency instead of charting them, and the tiles that do not fit are named", async () => {
