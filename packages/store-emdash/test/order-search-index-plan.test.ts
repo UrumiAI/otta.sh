@@ -28,14 +28,17 @@ import Database from "better-sqlite3";
 import { PluginStorageRepository } from "emdash";
 import { runMigrations } from "emdash/db";
 import { Kysely, SqliteDialect } from "kysely";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import {
 	EmdashOrderStore,
 	ORDERS_COLLECTION,
+	UNMETERED_COLLECTION,
 	uuidIdGen,
 	type StorageAccess,
+	type StorageCollection,
 	type WhereClause,
 } from "../src/index.js";
+import { guardWellFormed } from "../src/well-formed-storage.js";
 import {
 	createHostIndexes,
 	PLAN_PLUGIN_ID,
@@ -139,6 +142,10 @@ function scansWithoutRange(plan: string): void {
 	expect(plan).not.toContain("<expr>>?");
 	expect(plan).not.toContain("<expr><?");
 }
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 test("listOrders prefix arms search the searchKey and buyerRefLower indexes with range bounds (#797)", async () => {
 	await withOrderPlanDb(async (db) => {
@@ -357,8 +364,17 @@ test("host-shaped storage (no .db, as in production Workers) probes once, caches
 
 		// A fresh store instance over a fresh host-shaped wrapper (next request in same isolate)
 		// reuses the cached dialect result with zero extra probes.
+		const nextWrapped = hostShapedCollection(rawOrders);
+		let nextProbes = 0;
+		const nextCounted = {
+			...nextWrapped,
+			get(id: string) {
+				if (id === "\u0000") nextProbes++;
+				return nextWrapped.get(id);
+			},
+		};
 		const nextStore = new EmdashOrderStore({
-			storage: hostStorage,
+			storage: { ...db.storage, [ORDERS_COLLECTION]: nextCounted },
 			inventory: h.inventory,
 			idGen: uuidIdGen,
 			clock: h.clock,
@@ -368,13 +384,249 @@ test("host-shaped storage (no .db, as in production Workers) probes once, caches
 			expect(page.orders.map((o) => o.id)).toEqual(["ord-host-1"]);
 		});
 		expect(nulProbes).toBe(1);
+		expect(nextProbes).toBe(0);
 		expect(second).toHaveLength(1);
 		searchesRangeOn(second[0]?.plan ?? "", "buyerRefLower");
 	});
 });
 
+test("a cancelled cold-start probe on one host-shaped collection never deadlocks subsequent requests (#797)", async () => {
+	await withOrderPlanDb(async (db) => {
+		const rawOrders = db.storage[ORDERS_COLLECTION];
+		if (rawOrders === undefined) throw new Error("arrange");
+
+		// Request A: simulates a Cloudflare Workers (workerd) request cancelled mid-probe,
+		// where the runtime abandons the pending I/O promise without settling it.
+		let requestAProbes = 0;
+		const wrappedA = hostShapedCollection(rawOrders);
+		const cancelledOrders: StorageCollection<unknown> = {
+			...wrappedA,
+			get(id: string) {
+				if (id === "\u0000") {
+					requestAProbes++;
+					return new Promise(() => {});
+				}
+				return wrappedA.get(id);
+			},
+		};
+		const h = makeOrderHarness(db.storage, {
+			storageForOrders: { ...db.storage, [ORDERS_COLLECTION]: cancelledOrders },
+		});
+		await h.seedOrder({
+			id: "ord-cancel-1",
+			state: "paid",
+			currency: "USD",
+			buyerRef: "cancel@example.com",
+			createdAt: "2026-07-10T00:00:00.000Z",
+			totalCents: 1000,
+		});
+
+		// Start Request A and let its probe enter flight; never settles.
+		void h.store.listOrders({ search: "ord-cancel" }, { limit: 25 });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(requestAProbes).toBe(1);
+
+		// Request B arrives on a fresh host-shaped collection handle (its own IoContext).
+		let requestBProbes = 0;
+		const wrappedB = hostShapedCollection(rawOrders);
+		const ordersB: StorageCollection<unknown> = {
+			...wrappedB,
+			get(id: string) {
+				if (id === "\u0000") requestBProbes++;
+				return wrappedB.get(id);
+			},
+		};
+		const storeB = new EmdashOrderStore({
+			storage: { ...db.storage, [ORDERS_COLLECTION]: ordersB },
+			inventory: h.inventory,
+			idGen: uuidIdGen,
+			clock: h.clock,
+		});
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const plansB = await Promise.race([
+			db.selectsOn("searchKey", async () => {
+				const [page, total] = await Promise.all([
+					storeB.listOrders({ search: "ord-cancel" }, { limit: 25 }),
+					storeB.countOrders({ search: "ord-cancel" }),
+				]);
+				expect(page.orders.map((o) => o.id)).toEqual(["ord-cancel-1"]);
+				expect(total).toBe(1);
+			}),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("Request B deadlocked waiting on cancelled Request A probe")),
+					2_000,
+				);
+			}),
+		]).finally(() => {
+			if (timer !== undefined) clearTimeout(timer);
+		});
+
+		// Concurrent listOrders + countOrders on Request B coalesce to 1 probe on B's own handle.
+		expect(requestBProbes).toBe(1);
+		expect(plansB.length).toBeGreaterThanOrEqual(3);
+		for (const { plan } of plansB) searchesRangeOn(plan, "searchKey");
+
+		// Request C (warm isolate, fresh handle) reuses the cached boolean with zero extra probes.
+		let requestCProbes = 0;
+		const wrappedC = hostShapedCollection(rawOrders);
+		const ordersC: StorageCollection<unknown> = {
+			...wrappedC,
+			get(id: string) {
+				if (id === "\u0000") requestCProbes++;
+				return wrappedC.get(id);
+			},
+		};
+		const storeC = new EmdashOrderStore({
+			storage: { ...db.storage, [ORDERS_COLLECTION]: ordersC },
+			inventory: h.inventory,
+			idGen: uuidIdGen,
+			clock: h.clock,
+		});
+		const plansC = await db.selectsOn("buyerRefLower", async () => {
+			const page = await storeC.listOrders({ search: "cancel@" }, { limit: 25 });
+			expect(page.orders.map((o) => o.id)).toEqual(["ord-cancel-1"]);
+		});
+		expect(requestCProbes).toBe(0);
+		expect(plansC).toHaveLength(1);
+		searchesRangeOn(plansC[0]?.plan ?? "", "buyerRefLower");
+	});
+});
+
+test("host-shaped storage refusing NUL (Postgres 22021) caches false and stays on LIKE, even if pre-guarded (#797)", async () => {
+	await withOrderPlanDb(async (db) => {
+		const rawOrders = db.storage[ORDERS_COLLECTION];
+		if (rawOrders === undefined) throw new Error("arrange");
+		let nulProbes = 0;
+		const makePgShaped = (): StorageCollection<unknown> => {
+			const wrapped = hostShapedCollection(rawOrders);
+			return {
+				...wrapped,
+				get(id: string) {
+					if (id === "\u0000") {
+						nulProbes++;
+						const err = Object.assign(
+							new Error('invalid byte sequence for encoding "UTF8": 0x00'),
+							{ code: "22021" },
+						);
+						return Promise.reject(err);
+					}
+					return wrapped.get(id);
+				},
+			};
+		};
+		// Even if a caller passes an already-guardWellFormed collection, unwrapping
+		// structurally exposes the underlying 22021 refusal instead of swallowing it.
+		const preGuarded = guardWellFormed(makePgShaped(), ORDERS_COLLECTION);
+		const h = makeOrderHarness(db.storage, {
+			storageForOrders: { ...db.storage, [ORDERS_COLLECTION]: preGuarded },
+		});
+		await h.seedOrder({
+			id: "ord-pgsim-1",
+			state: "paid",
+			currency: "USD",
+			buyerRef: "pgsim@example.com",
+			createdAt: "2026-07-10T00:00:00.000Z",
+			totalCents: 1000,
+		});
+
+		const first = await db.selectsOn("searchKey", async () => {
+			const [page, total] = await Promise.all([
+				h.store.listOrders({ search: "ord-pgsim" }, { limit: 25 }),
+				h.store.countOrders({ search: "ord-pgsim" }),
+			]);
+			expect(page.orders.map((o) => o.id)).toEqual(["ord-pgsim-1"]);
+			expect(total).toBe(1);
+		});
+		expect(nulProbes).toBe(1);
+		expect(first.length).toBeGreaterThanOrEqual(3);
+		for (const { statement } of first) expect(statement.sql).toMatch(/\blike\b/i);
+
+		// Subsequent request on a fresh host-shaped wrapper reuses cached `false` (0 extra probes).
+		const nextStore = new EmdashOrderStore({
+			storage: { ...db.storage, [ORDERS_COLLECTION]: makePgShaped() },
+			inventory: h.inventory,
+			idGen: uuidIdGen,
+			clock: h.clock,
+		});
+		const second = await db.selectsOn("buyerRefLower", async () => {
+			const page = await nextStore.listOrders({ search: "pgsim@" }, { limit: 25 });
+			expect(page.orders.map((o) => o.id)).toEqual(["ord-pgsim-1"]);
+		});
+		expect(nulProbes).toBe(1);
+		expect(second).toHaveLength(1);
+		expect(second[0]?.statement.sql).toMatch(/\blike\b/i);
+	});
+});
+
+test("host dialect probe meters on a metered proxy and syncs repairsWrites so ill-formed writes do not re-probe (#797)", async () => {
+	await withOrderPlanDb(async (db) => {
+		const rawOrders = db.storage[ORDERS_COLLECTION];
+		if (rawOrders === undefined) throw new Error("arrange");
+		const wrapped = hostShapedCollection(rawOrders);
+		let meteredNulGets = 0;
+		let totalNulGets = 0;
+		const countedInner: StorageCollection<unknown> = {
+			...wrapped,
+			get(id: string) {
+				if (id === "\u0000") totalNulGets++;
+				return wrapped.get(id);
+			},
+		};
+		const metered = new Proxy(countedInner, {
+			get(inner, prop, receiver) {
+				if (prop === UNMETERED_COLLECTION) return inner;
+				const value: unknown = Reflect.get(inner, prop, receiver);
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) => {
+					if (prop === "get" && args[0] === "\u0000") meteredNulGets++;
+					return (value as (...a: unknown[]) => unknown).apply(inner, args);
+				};
+			},
+		});
+		const h = makeOrderHarness(db.storage, {
+			storageForOrders: { ...db.storage, [ORDERS_COLLECTION]: metered },
+		});
+		await h.seedOrder({
+			id: "ord-meter-1",
+			state: "paid",
+			currency: "USD",
+			buyerRef: "meter@example.com",
+			createdAt: "2026-07-10T00:00:00.000Z",
+			totalCents: 1000,
+		});
+
+		const page = await h.store.listOrders({ search: "ord-meter" }, { limit: 25 });
+		expect(page.orders.map((o) => o.id)).toEqual(["ord-meter-1"]);
+		expect(totalNulGets).toBe(1);
+		expect(meteredNulGets).toBe(1);
+
+		// A subsequent ill-formed write on the same collection reuses the synced
+		// `repairsWrites` flag without sending a redundant second `get("\u0000")`.
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const guarded = guardWellFormed(countedInner, ORDERS_COLLECTION);
+		await guarded.put("ord-ill-probe-reuse", { note: "a\uD800b" });
+		expect(totalNulGets).toBe(1);
+	});
+});
+
+test("very long search prefixes compute code-point bounds without call-stack overflow (#797)", async () => {
+	await withOrderPlanDb(async (db) => {
+		const h = makeOrderHarness(db.storage);
+		const longPrefix = "a".repeat(150_000);
+		const plans = await db.selectsOn("buyerRefLower", async () => {
+			const page = await h.store.listOrders({ search: longPrefix }, { limit: 25 });
+			expect(page.orders).toEqual([]);
+		});
+		expect(plans).toHaveLength(1);
+		searchesRangeOn(plans[0]?.plan ?? "", "buyerRefLower");
+	});
+});
+
 test("an inconclusive host dialect probe falls back to startsWith without caching or failing (#797)", async () => {
 	await withOrderPlanDb(async (db) => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 		const rawOrders = db.storage[ORDERS_COLLECTION];
 		if (rawOrders === undefined) throw new Error("arrange");
 		let failProbe = true;
@@ -412,13 +664,22 @@ test("an inconclusive host dialect probe falls back to startsWith without cachin
 		expect(fallback).toHaveLength(1);
 		expect(fallback[0]?.statement.sql).toMatch(/\blike\b/i);
 
+		// A second inconclusive failure does not duplicate the one-time warning.
+		await h.store.countOrders({ search: "ord-flaky" });
+		expect(nulProbes).toBe(2);
+		const warnings = warn.mock.calls
+			.map((c) => String(c[0]))
+			.filter((l) => l.includes("could not tell"));
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).not.toContain("transient network glitch");
+
 		// Once the transient error clears, the next call probes again and upgrades to range.
 		failProbe = false;
 		const upgraded = await db.selectsOn("searchKey", async () => {
 			const page = await h.store.listOrders({ search: "ord-flaky" }, { limit: 25 });
 			expect(page.orders.map((o) => o.id)).toEqual(["ord-flaky-1"]);
 		});
-		expect(nulProbes).toBe(2);
+		expect(nulProbes).toBe(3);
 		expect(upgraded).toHaveLength(1);
 		searchesRangeOn(upgraded[0]?.plan ?? "", "searchKey");
 	});

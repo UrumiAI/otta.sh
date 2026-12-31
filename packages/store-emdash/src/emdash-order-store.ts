@@ -428,7 +428,6 @@ const RELEASES_ADOPTED_HOLDS: ReadonlySet<OrderState> = new Set(["expired", "can
 
 export class EmdashOrderStore implements OrderStore {
 	readonly #orders: StorageCollection<OrderDoc>;
-	readonly #rawOrders: StorageCollection<unknown>;
 	readonly #keys: StorageCollection<OrderKeyDoc>;
 	readonly #paymentRefs: StorageCollection<PaymentRefDoc>;
 	readonly #refundKeys: StorageCollection<RefundKeyDoc>;
@@ -445,9 +444,6 @@ export class EmdashOrderStore implements OrderStore {
 
 	constructor(options: EmdashOrderStoreOptions) {
 		this.#orders = collectionOf<OrderDoc>(options.storage, ORDERS_COLLECTION);
-		// `collectionOf` already threw if `orders` was absent; keep the unguarded
-		// handle for the dialect probe so Postgres's 22021 on U+0000 is visible.
-		this.#rawOrders = options.storage[ORDERS_COLLECTION]!;
 		this.#keys = collectionOf<OrderKeyDoc>(options.storage, ORDER_KEYS_COLLECTION);
 		this.#paymentRefs = collectionOf<PaymentRefDoc>(options.storage, PAYMENT_REFS_COLLECTION);
 		this.#refundKeys = collectionOf<RefundKeyDoc>(options.storage, REFUND_KEYS_COLLECTION);
@@ -1646,7 +1642,7 @@ export class EmdashOrderStore implements OrderStore {
 		const cursor = page.cursor ?? null;
 		const search = foldSearch(filter.search);
 		const useBinaryRange =
-			search !== undefined && (await supportsBinaryPrefixRange(this.#rawOrders, ORDERS_COLLECTION));
+			search !== undefined && (await supportsBinaryPrefixRange(this.#orders, ORDERS_COLLECTION));
 		// `limit + 1` is the port's own next-page probe: one row past the page decides
 		// whether `nextCursor` is a position or null.
 		const wanted = page.limit + 1;
@@ -1699,7 +1695,7 @@ export class EmdashOrderStore implements OrderStore {
 	async countOrders(filter: OrderListFilter): Promise<number> {
 		const search = foldSearch(filter.search);
 		const useBinaryRange =
-			search !== undefined && (await supportsBinaryPrefixRange(this.#rawOrders, ORDERS_COLLECTION));
+			search !== undefined && (await supportsBinaryPrefixRange(this.#orders, ORDERS_COLLECTION));
 		const base = orderListBaseWhere(filter, null, search);
 		let total = 0;
 		for (const term of inclusionExclusionTerms(base, orderListDimensions(filter, search))) {
@@ -3281,15 +3277,28 @@ function prefixOf(value: WhereValue): string | null {
  *
  * `prefix` must already be well-formed Unicode (no lone surrogates); callers run
  * `toWellFormedText` first.
+ *
+ * Note: skipping UTF-16 surrogates (`U+D800..U+DFFF -> U+E000`) is required so the
+ * upper bound stays well-formed (otherwise `well-formed-storage.ts`'s `repairedWhere`
+ * would rewrite a lone surrogate bound to `U+FFFD`). In SQLite, `json_extract`
+ * decodes any legacy raw JSON lone surrogate to WTF-8 bytes (`ED A0 80..ED BF BF`),
+ * which sort strictly between `U+D7FF` and `U+E000`, so a pre-boundary legacy row
+ * starting with a lone surrogate would fall inside `[...\uD7FF, ...\uE000)`.
  */
 function nextCodePointPrefix(prefix: string): string | null {
-	const codePoints = Array.from(prefix, (ch) => ch.codePointAt(0) as number);
-	for (let i = codePoints.length - 1; i >= 0; i--) {
-		const cp = codePoints[i] as number;
+	for (let i = prefix.length - 1; i >= 0; i--) {
+		let cp = prefix.charCodeAt(i);
+		if (cp >= 0xdc00 && cp <= 0xdfff && i > 0) {
+			const hi = prefix.charCodeAt(i - 1);
+			if (hi >= 0xd800 && hi <= 0xdbff) {
+				cp = ((hi - 0xd800) << 10) + (cp - 0xdc00) + 0x10000;
+				i--;
+			}
+		}
 		if (cp < 0x10ffff) {
 			// Skip UTF-16 surrogates (U+D800..U+DFFF), which are not valid UTF-8.
 			const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-			return String.fromCodePoint(...codePoints.slice(0, i), next);
+			return prefix.slice(0, i) + String.fromCodePoint(next);
 		}
 	}
 	return null;

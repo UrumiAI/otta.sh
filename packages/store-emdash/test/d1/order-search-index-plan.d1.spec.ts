@@ -16,7 +16,13 @@ import { PluginStorageRepository } from "emdash";
 import { runMigrations } from "emdash/db";
 import { Kysely } from "kysely";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { ORDERS_COLLECTION, type StorageAccess } from "../../src/index.js";
+import {
+	EmdashOrderStore,
+	ORDERS_COLLECTION,
+	uuidIdGen,
+	type StorageAccess,
+	type StorageCollection,
+} from "../../src/index.js";
 import {
 	createHostIndexes,
 	PLAN_PLUGIN_ID,
@@ -235,4 +241,65 @@ test("countOrders prefix arms read only matching orders on D1, not all 2,000 (#7
 	for (const rows of [...idCounts, ...buyerCounts]) {
 		expect(rows).toBeLessThanOrEqual(20);
 	}
+});
+
+/** Plain closure wrapper matching production `ctx.storage` (no `.db` handle). */
+function hostShaped<T>(repo: StorageCollection<T>, onNulProbe: () => void): StorageCollection<T> {
+	return {
+		get: (id) => {
+			if (id === "\u0000") onNulProbe();
+			return repo.get(id);
+		},
+		...(repo.getMany && { getMany: repo.getMany.bind(repo) }),
+		put: (id, data) => repo.put(id, data),
+		delete: (id) => repo.delete(id),
+		query: (options) => repo.query(options),
+		count: (where) => repo.count(where),
+		updateIf: (id, args) => repo.updateIf(id, args),
+		getVersioned: (id) => repo.getVersioned(id),
+		compareAndSet: (id, expectedRevision, data) => repo.compareAndSet(id, expectedRevision, data),
+		compareAndDelete: (id, expectedRevision) => repo.compareAndDelete(id, expectedRevision),
+	};
+}
+
+test("host-shaped storage (no .db) probes once on D1, caches, and reads only matching rows (#797)", async () => {
+	const rawOrders = storage[ORDERS_COLLECTION];
+	if (rawOrders === undefined) throw new Error("arrange");
+
+	let firstProbes = 0;
+	const firstStore = new EmdashOrderStore({
+		storage: { ...storage, [ORDERS_COLLECTION]: hostShaped(rawOrders, () => firstProbes++) },
+		inventory: orders.inventory,
+		idGen: uuidIdGen,
+		clock: orders.clock,
+	});
+	const coldReads = await measure("host-shaped D1 cold searchKey", "searchKey", async () => {
+		const [page, total] = await Promise.all([
+			firstStore.listOrders({ search: "ord-target" }, { limit: 25 }),
+			firstStore.countOrders({ search: "ord-target" }),
+		]);
+		expect(page.orders.map((o) => o.id)).toEqual(["ord-target-😀", "ord-target-1"]);
+		expect(total).toBe(2);
+	});
+	expect(firstProbes).toBe(1);
+	for (const rows of coldReads) expect(rows).toBeLessThanOrEqual(20);
+
+	// Next request in the same isolate gets a fresh host-shaped handle and reuses the cache.
+	let secondProbes = 0;
+	const secondStore = new EmdashOrderStore({
+		storage: { ...storage, [ORDERS_COLLECTION]: hostShaped(rawOrders, () => secondProbes++) },
+		inventory: orders.inventory,
+		idGen: uuidIdGen,
+		clock: orders.clock,
+	});
+	const warmReads = await measure(
+		"host-shaped D1 warm buyerRefLower",
+		"buyerRefLower",
+		async () => {
+			const page = await secondStore.listOrders({ search: "target-buyer" }, { limit: 25 });
+			expect(page.orders.map((o) => o.id)).toEqual(["ord-target-1"]);
+		},
+	);
+	expect(secondProbes).toBe(0);
+	for (const rows of warmReads) expect(rows).toBeLessThanOrEqual(20);
 });

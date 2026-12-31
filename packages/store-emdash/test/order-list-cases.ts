@@ -567,6 +567,31 @@ export function orderListCases(storage: () => StorageAccess): void {
 			createdAt: "2026-07-10T00:00:15.000Z",
 			buyerRef: "btail@example.com",
 		});
+		// LIKE metacharacters (`%`, `_`, `\`) must stay literal, never wildcards.
+		await seed(h, "ord-wild-pct", {
+			createdAt: "2026-07-10T00:00:16.000Z",
+			buyerRef: "50%off@example.com",
+		});
+		await seed(h, "ord-wild-pct-decoy", {
+			createdAt: "2026-07-10T00:00:17.000Z",
+			buyerRef: "500off@example.com",
+		});
+		await seed(h, "ord-wild-under", {
+			createdAt: "2026-07-10T00:00:18.000Z",
+			buyerRef: "a_b@example.com",
+		});
+		await seed(h, "ord-wild-under-decoy", {
+			createdAt: "2026-07-10T00:00:19.000Z",
+			buyerRef: "axb@example.com",
+		});
+		await seed(h, "ord-wild-slash", {
+			createdAt: "2026-07-10T00:00:20.000Z",
+			buyerRef: "c\\d@example.com",
+		});
+		await seed(h, "ord-wild-slash-decoy", {
+			createdAt: "2026-07-10T00:00:21.000Z",
+			buyerRef: "cd@example.com",
+		});
 
 		const check = async (search: string, expectedIds: string[]) => {
 			const page = await h.store.listOrders({ search }, { limit: 25 });
@@ -598,6 +623,10 @@ export function orderListCases(storage: () => StorageAccess): void {
 		await check("a\uFFFF", ["ord-ffff"]);
 		await check("a\u{10FFFF}", ["ord-carry-cp"]); // carries to 'b', must NOT match "btail"
 		await check("\u{10FFFF}", ["ord-max-cp"]); // all U+10FFFF, no upper bound
+		// LIKE metacharacters remain literal on both SQLite/D1 ranges and Postgres LIKE.
+		await check("50%", ["ord-wild-pct"]);
+		await check("a_b", ["ord-wild-under"]);
+		await check("c\\d", ["ord-wild-slash"]);
 
 		// Combined search + customer exact buyerRef still reconciles cleanly.
 		const both = await h.store.listOrders(

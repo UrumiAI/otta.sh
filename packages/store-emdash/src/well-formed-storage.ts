@@ -249,11 +249,24 @@ interface HealState {
 	 *  a write first carries ill-formed text (see {@link repairsWrites}). */
 	repairsWrites?: boolean;
 	/** Whether this store's backend compares extracted JSON text in BINARY (UTF-8
-	 *  byte / Unicode code-point) order — true on SQLite/D1, false on Postgres. */
+	 *  byte / Unicode code-point) order — true on SQLite/D1, false on Postgres.
+	 *  Plain primitive boolean: safe to cache isolate-wide once settled. */
 	binaryStringOrder?: boolean;
-	/** In-flight cold-start dialect probe shared by concurrent callers. */
-	binaryOrderProbe?: Promise<boolean>;
 }
+
+/** Maps each `guardWellFormed` wrapper back to its immediate inner collection so
+ *  {@link supportsBinaryPrefixRange} can unwrap the guard structurally. */
+const guardedCollections = new WeakMap<StorageCollection<unknown>, StorageCollection<unknown>>();
+
+/**
+ * In-flight cold-start dialect probes, deduplicated PER collection handle rather
+ * than on module-scoped {@link HealState}. Within one request, concurrent calls
+ * sharing the same collection handle coalesce to a single `get("\u0000")`; across
+ * requests on Cloudflare Workers (`workerd`), each request gets a fresh
+ * `ctx.storage` handle bound to its own `IoContext`, so a cancelled cold-start
+ * request cannot share I/O with or deadlock subsequent requests.
+ */
+let binaryOrderProbes = new WeakMap<object, Promise<boolean>>();
 
 /**
  * The heal state, at module scope (see the module doc for why not per object),
@@ -286,12 +299,26 @@ function healStateOf(target: StorageCollection<unknown>, collection: string): He
 /** Whether an inconclusive dialect probe has been said this process (said once). */
 let inconclusiveProbeSaid = false;
 
+/** Whether an inconclusive binary-order probe has been said this process (said once). */
+let inconclusiveBinaryOrderProbeSaid = false;
+
 /** Forget every walk's cursor and cool-down. Suites only: state is per process,
  *  and store-emdash's test setup calls this after every case. */
 export function resetHealStateForTests(): void {
 	healStatesByStore = new WeakMap();
 	healStatesByName = new Map();
+	binaryOrderProbes = new WeakMap();
 	inconclusiveProbeSaid = false;
+	inconclusiveBinaryOrderProbeSaid = false;
+}
+
+function unwrapGuarded(collection: StorageCollection<unknown>): StorageCollection<unknown> {
+	let current = collection;
+	while (true) {
+		const inner = guardedCollections.get(current);
+		if (inner === undefined) return current;
+		current = inner;
+	}
 }
 
 function warnRepaired(collection: string, id: string, path: string, why: string): void {
@@ -504,45 +531,66 @@ function adapterSupportsTransactionalDdl(db: unknown): boolean | undefined {
  * the default of `postgres:16`), where punctuation is primary-ignorable and a
  * code-point range both drops matches (`ord-`..`ord.`, `3f9`..`3f:`, `buzz`..`buz{`)
  * and admits false positives (`buy` matching `bu-y`, `cafe` matching `café`).
- * Callers must pass the UNGUARDED collection from `StorageAccess` so Postgres's
- * 22021 refusal on U+0000 is not swallowed by `guardWellFormed`'s read wrapper.
+ *
+ * Accepts either a guarded (`collectionOf` / `guardWellFormed`) or raw
+ * collection: any `guardWellFormed` wrapper is unwrapped structurally so
+ * Postgres's 22021 refusal on U+0000 is not swallowed by `addressing()`.
  */
 export async function supportsBinaryPrefixRange(
 	collection: StorageCollection<unknown>,
 	name: string,
 ): Promise<boolean> {
-	const target =
-		(collection as { [UNMETERED_COLLECTION]?: StorageCollection<unknown> })[UNMETERED_COLLECTION] ??
-		collection;
-	const state = healStateOf(target, name);
+	// Unwrap `guardWellFormed` structurally so Postgres's 22021 refusal reaches
+	// this probe, while keeping any metering proxy on `probeTarget` so a cold-start
+	// D1 probe is accounted against a sweep's query budget. Unwrap
+	// `UNMETERED_COLLECTION` only for state/adapter inspection.
+	const probeTarget = unwrapGuarded(collection);
+	const stateTarget = unwrapGuarded(
+		(probeTarget as { [UNMETERED_COLLECTION]?: StorageCollection<unknown> })[
+			UNMETERED_COLLECTION
+		] ?? probeTarget,
+	);
+	const state = healStateOf(stateTarget, name);
 	if (state.binaryStringOrder !== undefined) return state.binaryStringOrder;
 	if (state.repairsWrites !== undefined) {
 		state.binaryStringOrder = !state.repairsWrites;
 		return state.binaryStringOrder;
 	}
-	const transactionalDdl = adapterSupportsTransactionalDdl((target as { db?: unknown }).db);
+	const transactionalDdl = adapterSupportsTransactionalDdl((stateTarget as { db?: unknown }).db);
 	if (transactionalDdl !== undefined) {
 		state.binaryStringOrder = !transactionalDdl;
 		return state.binaryStringOrder;
 	}
-	if (state.binaryOrderProbe !== undefined) return state.binaryOrderProbe;
+	const existing = binaryOrderProbes.get(probeTarget);
+	if (existing !== undefined) return existing;
+	let settled = false;
 	const probe = (async (): Promise<boolean> => {
 		try {
-			await target.get("\u0000");
+			await probeTarget.get("\u0000");
 			state.binaryStringOrder = true;
+			state.repairsWrites = false;
 			return true;
 		} catch (err) {
 			if (isNulParameterError(err)) {
 				state.binaryStringOrder = false;
+				state.repairsWrites = true;
 				return false;
 			}
 			// Inconclusive (transient error): do not cache; stay on `startsWith`.
+			if (!inconclusiveBinaryOrderProbeSaid) {
+				inconclusiveBinaryOrderProbeSaid = true;
+				console.warn(
+					"[otta] storage: could not tell this store's dialect (the probe failed); prefix " +
+						"searches stay on startsWith, and the next one asks again",
+				);
+			}
 			return false;
 		} finally {
-			state.binaryOrderProbe = undefined;
+			settled = true;
+			binaryOrderProbes.delete(probeTarget);
 		}
 	})();
-	state.binaryOrderProbe = probe;
+	if (!settled) binaryOrderProbes.set(probeTarget, probe);
 	return probe;
 }
 
@@ -686,7 +734,7 @@ export function guardWellFormed<T>(
 
 	const get = (id: string) => addressing(id, () => inner.get(id), null);
 	const bulk = inner.getMany?.bind(inner);
-	return {
+	const wrapper: StorageCollection<T> = {
 		get,
 		...(bulk && {
 			async getMany(ids: string[]) {
@@ -751,4 +799,9 @@ export function guardWellFormed<T>(
 			);
 		},
 	};
+	guardedCollections.set(
+		wrapper as StorageCollection<unknown>,
+		inner as StorageCollection<unknown>,
+	);
+	return wrapper;
 }
