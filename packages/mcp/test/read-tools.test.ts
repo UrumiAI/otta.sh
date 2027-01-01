@@ -213,8 +213,15 @@ describe("shipping and tax", () => {
 });
 
 describe("reports", () => {
-	const range = { from: "2026-01-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" };
+	const DAY_MS = 86_400_000;
+	const placed = async (): Promise<string> =>
+		(await call("orders_get", { orderId: SEED.orderId })).order.createdAt;
 	test("revenue, orders by status and top products see the seeded order", async () => {
+		const at = Date.parse(await placed());
+		const range = {
+			from: new Date(at - DAY_MS).toISOString(),
+			to: new Date(at + DAY_MS).toISOString(),
+		};
 		const revenue = await call("reports_revenue", { ...range, granularity: "month" });
 		expect(revenue.items.reduce((n: number, b: any) => n + b.revenueCents, 0)).toBe(
 			SEED.orderTotalCents,
@@ -256,8 +263,6 @@ describe("reports", () => {
 		/** How many orders the tool counts from `from` to `to`. */
 		const counted = async (from: string, to: string, ctx = harness.ctx): Promise<number> =>
 			(await call(name, { from, to }, ctx)).items.reduce((n: number, i: any) => n + i[count], 0);
-		const placed = async (): Promise<string> =>
-			(await call("orders_get", { orderId: SEED.orderId })).order.createdAt;
 
 		test("the description: both ends included, finer times rounded", () => {
 			const { description } = OTTA_MCP_TOOLS.find((t) => t.name === name)!;
@@ -275,15 +280,19 @@ describe("reports", () => {
 		test("a finer `to` rounds down onto the order, a finer `from` rounds up past it", async () => {
 			const at = await placed();
 			const finer = at.replace("Z", "9Z");
+			const dayAfter = new Date(Date.parse(at) + DAY_MS).toISOString();
 			expect(await counted(at, finer)).toBe(1);
-			expect(await counted(finer, `${at.slice(0, 4)}-12-31T23:59:59.999Z`)).toBe(0);
+			expect(await counted(finer, dayAfter)).toBe(0);
 		});
 
 		test("back-to-back ranges one millisecond apart count the order at the join once", async () => {
 			const at = await placed();
-			const before = new Date(Date.parse(at) - 1).toISOString();
-			expect(await counted(`${at.slice(0, 4)}-01-01T00:00:00.000Z`, before)).toBe(0);
-			expect(await counted(at, `${at.slice(0, 4)}-12-31T23:59:59.999Z`)).toBe(1);
+			const atMs = Date.parse(at);
+			const dayBefore = new Date(atMs - DAY_MS).toISOString();
+			const before = new Date(atMs - 1).toISOString();
+			const dayAfter = new Date(atMs + DAY_MS).toISOString();
+			expect(await counted(dayBefore, before)).toBe(0);
+			expect(await counted(at, dayAfter)).toBe(1);
 		});
 
 		test("back-to-back ranges count an order on each side of the join once each", async () => {
