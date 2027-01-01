@@ -56,6 +56,55 @@ describe("reports period: presets resolve to whole UTC days ending today", () =>
 			days: 1,
 		});
 	});
+
+	test("365d and ytd across year-end, New Year, and leap-year boundaries", () => {
+		// Non-leap Dec 31: 365d is the exact calendar year (12 months), and so is its previous period.
+		const nonLeapYearEnd = presetRange("365d", "2026-12-31");
+		expect(nonLeapYearEnd).toMatchObject({ fromDay: "2026-01-01", toDay: "2026-12-31", days: 365 });
+		expect(previousPeriod(nonLeapYearEnd)).toMatchObject({
+			fromDay: "2025-01-01",
+			toDay: "2025-12-31",
+			days: 365,
+		});
+
+		// Leap Dec 31: 365d starts on 2 Jan; ytd covers all 366 days and its previous spans 13 months.
+		expect(presetRange("365d", "2024-12-31")).toMatchObject({
+			fromDay: "2024-01-02",
+			toDay: "2024-12-31",
+			days: 365,
+		});
+		const leapYtd = presetRange("ytd", "2024-12-31");
+		expect(leapYtd).toMatchObject({ fromDay: "2024-01-01", toDay: "2024-12-31", days: 366 });
+		expect(previousPeriod(leapYtd)).toMatchObject({
+			fromDay: "2022-12-31",
+			toDay: "2023-12-31",
+			days: 366,
+		});
+
+		// New Year: 365d crosses the year; mtd and ytd are a single day.
+		expect(presetRange("365d", "2027-01-01")).toMatchObject({
+			fromDay: "2026-01-02",
+			toDay: "2027-01-01",
+			days: 365,
+		});
+		expect(presetRange("ytd", "2027-01-01")).toMatchObject({
+			fromDay: "2027-01-01",
+			toDay: "2027-01-01",
+			days: 1,
+		});
+
+		// Leap day: mtd is 29 days; 365d starts on 2 Mar of the prior year.
+		expect(presetRange("mtd", "2024-02-29")).toMatchObject({
+			fromDay: "2024-02-01",
+			toDay: "2024-02-29",
+			days: 29,
+		});
+		expect(presetRange("365d", "2024-02-29")).toMatchObject({
+			fromDay: "2023-03-02",
+			toDay: "2024-02-29",
+			days: 365,
+		});
+	});
 });
 
 describe("reports period: the comparison period is the equal-length run immediately before", () => {

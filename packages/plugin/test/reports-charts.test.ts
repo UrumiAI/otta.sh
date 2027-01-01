@@ -349,6 +349,62 @@ describe("chart day labels carry the year only when the period crosses a calenda
 		expect(tooltips?.[0]?.[2]).toBe("$0.00 · 20 Dec 2025");
 	});
 
+	test("current and previous in different single years put the year on BOTH series", () => {
+		// Dec 31 non-leap 365d: Jan–Dec 2026 vs Jan–Dec 2025 — neither series crosses New
+		// Year on its own, yet without a year every tooltip would compare "Jan" against "Jan".
+		const yearCurrent = timeBuckets(periodFromDays("2026-01-01", "2026-12-31"), [], "USD");
+		const yearPrevious = timeBuckets(periodFromDays("2025-01-01", "2025-12-31"), [], "USD");
+		const yearOptions = salesChart({
+			current: yearCurrent,
+			previous: yearPrevious,
+			currency: USD,
+		}).config.options;
+		expect((yearOptions["xAxis"] as { data: string[] }).data).toEqual([
+			"Jan 2026",
+			"Feb 2026",
+			"Mar 2026",
+			"Apr 2026",
+			"May 2026",
+			"Jun 2026",
+			"Jul 2026",
+			"Aug 2026",
+			"Sept 2026",
+			"Oct 2026",
+			"Nov 2026",
+			"Dec 2026",
+		]);
+		const [, yearBefore] = series(yearOptions);
+		const yearTooltips = yearBefore?.["data"] as Array<[number, number, string]> | undefined;
+		expect(yearTooltips?.[0]?.[2]).toBe("$0.00 · Jan 2025");
+		expect(yearTooltips?.[11]?.[2]).toBe("$0.00 · Dec 2025");
+
+		// Jan 30 default 30d: 1–30 Jan 2027 vs 2–31 Dec 2026.
+		const jan30Current = timeBuckets(periodFromDays("2027-01-01", "2027-01-30"), [], "USD");
+		const jan30Previous = timeBuckets(periodFromDays("2026-12-02", "2026-12-31"), [], "USD");
+		const jan30Options = salesChart({
+			current: jan30Current,
+			previous: jan30Previous,
+			currency: USD,
+		}).config.options;
+		expect((jan30Options["xAxis"] as { data: string[] }).data[0]).toBe("1 Jan 2027");
+		const [, jan30Before] = series(jan30Options);
+		const jan30Tooltips = jan30Before?.["data"] as Array<[number, number, string]> | undefined;
+		expect(jan30Tooltips?.[0]?.[2]).toBe("$0.00 · 2 Dec 2026");
+
+		// Jan 1 single day: 1 Jan 2027 vs 31 Dec 2026.
+		const jan1Current = timeBuckets(periodFromDays("2027-01-01", "2027-01-01"), [], "USD");
+		const jan1Previous = timeBuckets(periodFromDays("2026-12-31", "2026-12-31"), [], "USD");
+		const jan1Options = salesChart({
+			current: jan1Current,
+			previous: jan1Previous,
+			currency: USD,
+		}).config.options;
+		expect((jan1Options["xAxis"] as { data: string[] }).data).toEqual(["1 Jan 2027"]);
+		const [, jan1Before] = series(jan1Options);
+		const jan1Tooltips = jan1Before?.["data"] as Array<[number, number, string]> | undefined;
+		expect(jan1Tooltips?.[0]?.[2]).toBe("$0.00 · 31 Dec 2026");
+	});
+
 	test("the orders chart agrees", () => {
 		const current = timeBuckets(periodFromDays("2025-12-31", "2026-01-01"), [], "USD");
 		expect((ordersChart(current).config.options["xAxis"] as { data: string[] }).data).toEqual([
