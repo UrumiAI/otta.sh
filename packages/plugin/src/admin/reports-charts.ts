@@ -259,6 +259,19 @@ function crossesYear(series: TimeSeries): boolean {
 	return first !== undefined && first !== series.points.at(-1)?.startDay.slice(0, 4);
 }
 
+/** Whether the plotted points span more than one calendar year — either because a
+ *  series crosses New Year on its own, or because `current` and `previous` sit in
+ *  different calendar years (e.g. a full calendar year vs the year before, or
+ *  1–30 Jan vs Dec). */
+function spansYears(current: TimeSeries, previous: TimeSeries | undefined): boolean {
+	if (crossesYear(current)) return true;
+	if (previous === undefined) return false;
+	if (crossesYear(previous)) return true;
+	const currentYear = current.points[0]?.startDay.slice(0, 4);
+	const previousYear = previous.points[0]?.startDay.slice(0, 4);
+	return currentYear !== undefined && previousYear !== undefined && currentYear !== previousYear;
+}
+
 /** Show about six x labels whatever the point count. */
 function labelInterval(points: number): number {
 	return Math.max(0, Math.ceil(points / 6) - 1);
@@ -283,9 +296,11 @@ export function salesChart(args: {
 	currency: Currency;
 }): ChartBlock {
 	const { current, previous, currency } = args;
-	// One format for both lines: either series crossing New Year puts the year on
-	// every label and tooltip, so a tooltip never mixes "20 Dec 2025" and "10 Jan".
-	const withYear = crossesYear(current) || (previous !== undefined && crossesYear(previous));
+	// One format for both lines: either series crossing New Year — or the two
+	// falling in different calendar years — puts the year on every label and
+	// tooltip, so a tooltip never mixes "20 Dec 2025" and "10 Jan" or compares
+	// "Jan" against "Jan".
+	const withYear = spansYears(current, previous);
 	const money = (amount: number): string => formatMoney(toCents(amount), currency, MONEY_LOCALE);
 	const top = Math.max(
 		0,

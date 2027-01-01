@@ -5,7 +5,7 @@ import {
 	type StorageAccess,
 } from "@urumi.ai/otta-store-emdash";
 import { makeSqliteStorage } from "@urumi.ai/otta-store-emdash/testing";
-import { beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { createInProcessCommerceStores } from "../src/commerce/in-process-commerce-stores.js";
 import { createReportsPageHandler } from "../src/admin/reports-page.js";
 import { presetRange, previousPeriod, shiftDay } from "../src/admin/reports-period.js";
@@ -32,6 +32,19 @@ import { commerceStorageLayout } from "./sandbox/storage-layout.js";
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A fixed interior UTC day for the pinned-budget suite.
+ *
+ * On an interior day (here 20 Oct 2026), `365d` (`2025-10-21..2026-10-20`) and its
+ * previous period (`2024-10-21..2025-10-20`) both have leading AND trailing partial
+ * months — the worst-case query geometry (12 queries settled, 53 unsettled). On a
+ * month-end (such as 31 Dec 2026) or a leap-year boundary, whole-month alignment
+ * eliminates 1–3 partial-month day queries, dropping the count below the interior pin.
+ * Pinning `Date` keeps the upper-bound pin exact on every calendar day and removes
+ * UTC midnight drift between seeding, settling and measuring.
+ */
+const PINNED_INTERIOR_NOW = new Date("2026-10-20T12:00:00.000Z");
 
 /** A fresh migrated store per test, so each case stands alone (`-t` runs one). */
 async function freshStorage(): Promise<StorageAccess> {
@@ -127,6 +140,14 @@ async function measure(
 }
 
 describe("Reports page: storage-read budget over a 365-day range", () => {
+	beforeAll(() => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(PINNED_INTERIOR_NOW);
+	});
+	afterAll(() => {
+		vi.useRealTimers();
+	});
+
 	test("a single-currency store scans the orders once", async () => {
 		const storage = await freshStorage();
 		await seedPaid(storage, "USD", "q-usd-1");
@@ -259,8 +280,13 @@ describe("Reports page: the query count on a large store is pinned (#572)", () =
 	let storage: StorageAccess;
 	const unsettled = new Map<string, string>();
 	beforeAll(async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(PINNED_INTERIOR_NOW);
 		storage = await largeStore();
 	}, 300_000);
+	afterAll(() => {
+		vi.useRealTimers();
+	});
 
 	test.each(["30d", "90d", "365d"] as const)(
 		"%s before the rollup refresh has run: the old cost, and every figure",
@@ -307,4 +333,70 @@ describe("Reports page: the query count on a large store is pinned (#572)", () =
 		expect(counts.total).toBe(PINNED_WEEKLY_MAX_QUERIES);
 		expect(counts.total).toBeLessThan(WORKERS_FREE_QUERIES);
 	}, 120_000);
+});
+
+/**
+ * Seeds a two-currency store with orders on the endpoints and every calendar month of
+ * `365d` and its previous period, so `#readWindow` exercises the exact same month/day
+ * query pattern as {@link largeStore} for any chosen "today".
+ */
+async function boundaryStore(today: string): Promise<StorageAccess> {
+	const storage = await freshStorage();
+	const { reportingStore } = createInProcessCommerceStores(countedContext(storage).ctx);
+	const period = presetRange("365d", today);
+	const previous = previousPeriod(period);
+	const days = new Set<string>([period.fromDay, period.toDay, previous.fromDay, previous.toDay]);
+	for (const range of [previous, period]) {
+		for (let offset = 0; offset < range.days; offset += 28) {
+			days.add(shiftDay(range.fromDay, offset));
+		}
+	}
+	let index = 0;
+	for (const day of [...days].toSorted()) {
+		for (const code of CURRENCIES) {
+			await seedOrder(storage, reportingStore, `b-${index++}`, day, code, index % 4);
+		}
+	}
+	return storage;
+}
+
+describe("Reports page: 365d settled query count across calendar boundaries", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	test.each([
+		// Interior day: both periods have leading + trailing partial months (worst case).
+		["interior day (2026-10-20)", "2026-10-20T12:00:00.000Z", 12],
+		// Non-leap year-end: 2026-01-01..2026-12-31 (1 unsettled month, 0 partial edges)
+		// and 2025-01-01..2025-12-31 (12 settled whole months, 0 day runs) → 3 fewer reads.
+		["non-leap year-end (2026-12-31)", "2026-12-31T12:00:00.000Z", 9],
+		// New Year: 2026-01-02..2027-01-01 and 2025-01-02..2026-01-01 split both ends.
+		["New Year (2027-01-01)", "2027-01-01T12:00:00.000Z", 12],
+		// Leap day: 2023-03-02..2024-02-29 (leading partial + unsettled Feb) and
+		// 2022-03-02..2023-03-01 (both ends partial).
+		["leap day (2024-02-29)", "2024-02-29T12:00:00.000Z", 12],
+		// Day before leap day: 2023-03-01..2024-02-28 (no leading partial) and
+		// 2022-03-01..2023-02-28 (12 whole settled months).
+		["day before leap day (2024-02-28)", "2024-02-28T12:00:00.000Z", 9],
+		// Post-leap month-end: 2024-04-01..2025-03-31 (12 whole months, 1 unsettled) and
+		// 2023-04-02..2024-03-31 (leading partial, 0 trailing).
+		["post-leap month-end (2025-03-31)", "2025-03-31T12:00:00.000Z", 10],
+	] as const)(
+		"%s: settled 365d matches unsettled figures and uses %i queries (<= interior pin)",
+		async (_label, iso, expectedQueries) => {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(new Date(iso));
+			const today = iso.slice(0, 10);
+			const storage = await boundaryStore(today);
+			const before = await measure(storage, "365d");
+			expect(JSON.stringify(before.res)).not.toContain("Reports are unavailable");
+			await settle(storage);
+			const after = await measure(storage, "365d");
+			expect(JSON.stringify(after.res)).toBe(JSON.stringify(before.res));
+			expect(after.counts.total).toBe(expectedQueries);
+			expect(after.counts.total).toBeLessThanOrEqual(PINNED_QUERIES["365d"]);
+		},
+		60_000,
+	);
 });
