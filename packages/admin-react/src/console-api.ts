@@ -170,6 +170,24 @@ export interface OrderDetail {
 	readonly shippingAddress: ShippingAddress | null;
 	readonly totals: OrderTotals;
 	readonly lines: readonly OrderLine[];
+	readonly returns?: readonly {
+		readonly id: string;
+		readonly returnedAt: string;
+		readonly returnedBy: string;
+		readonly reason: string | null;
+		readonly lines: readonly { sku: string; quantity: number; restock: boolean }[];
+		readonly refund: { amountCents: number; currency: string } | null;
+		readonly restocked: boolean;
+		readonly restockPending?: true;
+	}[];
+	readonly returnable?: readonly {
+		readonly sku: string;
+		readonly title: string;
+		readonly quantity: number;
+		readonly returnable: number;
+		readonly fulfillmentKind: string;
+		readonly refundCents: number;
+	}[];
 }
 
 export interface RefundRow {
@@ -231,6 +249,8 @@ export interface TimelineEntry {
 	readonly status?: string | null;
 	readonly purpose?: string | null;
 	readonly refundedBy?: string | null;
+	readonly returnedBy?: string | null;
+	readonly lines?: readonly { sku: string; quantity: number; restock: boolean }[] | null;
 	/** cancellation: what it refunded, and whether it returned the units to stock. */
 	readonly refund?: { readonly amount: number; readonly currency: string } | null;
 	readonly restocked?: boolean | null;

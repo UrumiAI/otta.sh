@@ -292,9 +292,10 @@ describe("the Orders write path (workerd sandbox)", () => {
 		// one-click control, so it derives no id (and the deleted `-review` pair
 		// derives none either).
 		// Twelve order states since ADR-0044 (awaiting_payment, shipped_awaiting_payment).
-		expect(ORDERS_ACTION_IDS.size).toBe(9 + 12 + 4);
+		expect(ORDERS_ACTION_IDS.size).toBe(10 + 12 + 4);
 		expect(ORDERS_ACTION_IDS.has("orders:revoke-downloads")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:end-sessions")).toBe(true);
+		expect(ORDERS_ACTION_IDS.has("orders:record-return")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:resolve-refund-confirmed")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:resolve-refund-voided")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:cancel-other")).toBe(false);

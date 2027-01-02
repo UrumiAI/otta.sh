@@ -135,6 +135,7 @@ function recorder(): Recorder {
 		resolveUnverifiedRefund: refuse("resolveUnverifiedRefund"),
 		revokeDownloadAccess: refuse("revokeDownloadAccess"),
 		endCustomerSessions: refuse("endCustomerSessions"),
+		recordReturn: refuse("recordReturn"),
 	};
 	return {
 		client,

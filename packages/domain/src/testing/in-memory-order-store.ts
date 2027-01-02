@@ -55,6 +55,11 @@ import type {
 	ResolveReconciliationInput,
 	ResolveReconciliationStoreResult,
 	MarkPaidOptions,
+	RecordReturnInput,
+	RecordReturnStoreResult,
+	CompleteReturnRestockInput,
+	CompleteReturnRestockResult,
+	AttachReturnRefundInput,
 } from "../ports/order-store.js";
 import type {
 	CancellationRestockPending,
@@ -63,6 +68,7 @@ import type {
 	OrderAddress,
 	OrderLine,
 	OrderNotice,
+	OrderReturn,
 	OrderState,
 	OrderTotals,
 	PaymentMethod,
@@ -153,6 +159,8 @@ export class InMemoryOrderStore implements OrderStore {
 	/** Append-only refunds ledger — the fake analogue of the `refunds` table
 	 *  (ADR-0008). */
 	#refunds: RefundRecord[] = [];
+	/** Return idempotency key → the order that holds the return (issue #826). */
+	#returnKeys = new Map<string, string>();
 	#outbox: StoredOutbox[] = [];
 	/** Append-only state-change audit — the fake analogue of `order_events`,
 	 *  appended IN the same synchronous step as each guarded flip (mirrors the
@@ -862,6 +870,122 @@ export class InMemoryOrderStore implements OrderStore {
 		return failures;
 	}
 
+	async getReturnByIdempotencyKey(
+		key: IdempotencyKey,
+	): Promise<{ orderId: OrderId; returned: OrderReturn } | null> {
+		const orderId = this.#returnKeys.get(key);
+		if (orderId === undefined) return null;
+		const stored = this.#orders.get(orderId);
+		const returned = stored?.order.returns?.find((row) => row.idempotencyKey === key);
+		if (stored === undefined || returned === undefined) return null;
+		return { orderId: stored.order.id, returned: cloneReturn(returned) };
+	}
+
+	async recordReturn(input: RecordReturnInput): Promise<RecordReturnStoreResult> {
+		const held = this.#returnKeys.get(input.idempotencyKey);
+		if (held !== undefined) {
+			const stored = this.#orders.get(held);
+			const returned = stored?.order.returns?.find(
+				(row) => row.idempotencyKey === input.idempotencyKey,
+			);
+			if (held !== input.orderId) {
+				return {
+					outcome: "key_reused",
+					returned: null,
+					order: stored ? this.#clone(stored.order) : null,
+				};
+			}
+			if (returned !== undefined && stored !== undefined) {
+				return {
+					outcome: "duplicate",
+					returned: cloneReturn(returned),
+					order: this.#clone(stored.order),
+				};
+			}
+		}
+		const stored = this.#orders.get(input.orderId);
+		if (stored === undefined) return { outcome: "order_not_found", returned: null, order: null };
+		const state = stored.order.state;
+		if (state !== "shipped" && state !== "delivered" && state !== "completed") {
+			return { outcome: "not_returnable", returned: null, order: this.#clone(stored.order) };
+		}
+		const remaining = remainingReturnable(stored.order);
+		const lines: OrderReturn["lines"] = [];
+		for (const line of input.lines) {
+			const orderLine = stored.order.lines.find((row) => row.sku === line.sku);
+			if (orderLine === undefined) {
+				return { outcome: "exceeds_returnable", returned: null, order: this.#clone(stored.order) };
+			}
+			const left = remaining.get(line.sku) ?? 0;
+			if (line.quantity > left) {
+				return { outcome: "exceeds_returnable", returned: null, order: this.#clone(stored.order) };
+			}
+			remaining.set(line.sku, left - line.quantity);
+			lines.push({
+				lineId: orderLine.id,
+				sku: line.sku,
+				quantity: line.quantity,
+				restock: line.restock,
+			});
+		}
+		const now = this.#clock.now().toISOString();
+		const recorded: OrderReturn = {
+			id: this.#idGen.newId(),
+			idempotencyKey: input.idempotencyKey,
+			lines,
+			reason: input.reason,
+			returnedBy: input.returnedBy,
+			returnedAt: now,
+			refund: input.refund,
+			restocked: input.restockPending === null,
+			...(input.restockPending !== null ? { restockPending: input.restockPending } : {}),
+		};
+		stored.order.returns = [...(stored.order.returns ?? []), recorded];
+		stored.order.updatedAt = now;
+		this.#returnKeys.set(input.idempotencyKey, input.orderId);
+		return {
+			outcome: "recorded",
+			returned: cloneReturn(recorded),
+			order: this.#clone(stored.order),
+		};
+	}
+
+	async completeReturnRestock(
+		input: CompleteReturnRestockInput,
+	): Promise<CompleteReturnRestockResult> {
+		const stored = this.#orders.get(input.orderId);
+		if (stored === undefined) return { completed: false, order: null };
+		const returns = stored.order.returns ?? [];
+		const index = returns.findIndex(
+			(row) => (row.restockPending ?? null)?.idempotencyKey === input.idempotencyKey,
+		);
+		if (index < 0) return { completed: false, order: this.#clone(stored.order) };
+		const current = returns[index];
+		if (current === undefined) return { completed: false, order: this.#clone(stored.order) };
+		const { restockPending: _closed, ...rest } = current;
+		const next = [...returns];
+		next[index] = { ...rest, restocked: current.restocked || input.restocked };
+		stored.order.returns = next;
+		stored.order.updatedAt = this.#clock.now().toISOString();
+		return { completed: true, order: this.#clone(stored.order) };
+	}
+
+	async attachReturnRefund(input: AttachReturnRefundInput): Promise<OrderReturn | null> {
+		const stored = this.#orders.get(input.orderId);
+		if (stored === undefined) return null;
+		const returns = stored.order.returns ?? [];
+		const index = returns.findIndex((row) => row.idempotencyKey === input.idempotencyKey);
+		if (index < 0) return null;
+		const current = returns[index];
+		if (current === undefined) return null;
+		if (current.refund !== null) return cloneReturn(current);
+		const next = [...returns];
+		next[index] = { ...current, refund: { ...input.refund } };
+		stored.order.returns = next;
+		stored.order.updatedAt = this.#clock.now().toISOString();
+		return cloneReturn(next[index]!);
+	}
+
 	// -- Phase 5: state machine + outbox --------------------------------------
 
 	async transition(input: OrderTransitionInput): Promise<OrderTransitionResult> {
@@ -1378,8 +1502,38 @@ export class InMemoryOrderStore implements OrderStore {
 			shippingAddress: cloneAddress(order.shippingAddress),
 			fulfillment: order.fulfillment === null ? null : { ...order.fulfillment },
 			cancellation: order.cancellation === null ? null : { ...order.cancellation },
+			...(order.returns !== undefined ? { returns: order.returns.map(cloneReturn) } : {}),
 		};
 	}
+}
+
+function cloneReturn(recorded: OrderReturn): OrderReturn {
+	return {
+		...recorded,
+		lines: recorded.lines.map((line) => ({ ...line })),
+		refund: recorded.refund === null ? null : { ...recorded.refund },
+		...(recorded.restockPending !== undefined && recorded.restockPending !== null
+			? {
+					restockPending: {
+						...recorded.restockPending,
+						lines: recorded.restockPending.lines.map((line) => ({ ...line })),
+					},
+				}
+			: {}),
+	};
+}
+
+function remainingReturnable(order: Order): Map<string, number> {
+	const remaining = new Map<string, number>();
+	for (const line of order.lines) {
+		remaining.set(line.sku, (remaining.get(line.sku) ?? 0) + line.quantity);
+	}
+	for (const recorded of order.returns ?? []) {
+		for (const line of recorded.lines) {
+			remaining.set(line.sku, (remaining.get(line.sku) ?? 0) - line.quantity);
+		}
+	}
+	return remaining;
 }
 
 /** Copy an {@link OrderAddress} (or pass null through) so the fake never shares a

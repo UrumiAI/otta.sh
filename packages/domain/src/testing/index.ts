@@ -74,6 +74,11 @@ export {
 	type CancelWithRefundHarness,
 } from "./cancel-with-refund-contract.js";
 export {
+	recordReturnContract,
+	type RecordReturnContractOptions,
+	type RecordReturnHarness,
+} from "./record-return-contract.js";
+export {
 	paymentDeclineContract,
 	type PaymentDeclineContractOptions,
 	type PaymentDeclineHarness,

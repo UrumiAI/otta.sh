@@ -120,6 +120,7 @@ const CANCELLABLE_STATES: ReadonlySet<string> = new Set([
  *  an unpaid cash-on-delivery order, which ships before the cash (ADR-0044:
  *  it moves to `shipped_awaiting_payment`). */
 const SHIPPABLE_STATES: ReadonlySet<string> = new Set(["processing", "awaiting_payment"]);
+const RETURNABLE_STATES: ReadonlySet<string> = new Set(["shipped", "delivered", "completed"]);
 
 /** The Cancel group's alert title — the same on every order. */
 const CANCEL_BANNER_TITLE = CANCEL_BANNER.title;
@@ -331,6 +332,8 @@ function timelineWhat(entry: TimelineEntry): string {
 			return "Reconciliation resolved";
 		case "refund":
 			return refundWhat(entry);
+		case "return":
+			return "Items returned";
 		default:
 			return entry.kind;
 	}
@@ -358,6 +361,7 @@ function timelineWho(entry: TimelineEntry): string {
 		entry.cancelledBy ??
 		entry.resolvedBy ??
 		entry.refundedBy ??
+		entry.returnedBy ??
 		"—"
 	);
 }
@@ -399,6 +403,17 @@ function timelineDetail(entry: TimelineEntry, reasonLabels: ReadonlyMap<string, 
 				? formatAmount(entry.amount, entry.currency)
 				: "";
 		const parts = [amount, entry.reason ?? ""].filter((part) => part.length > 0);
+		return parts.length > 0 ? parts.join(" · ") : "—";
+	}
+	if (entry.kind === "return") {
+		const items = (entry.lines ?? [])
+			.map((line) => `${line.sku} ×${String(line.quantity)}${line.restock ? " restocked" : ""}`)
+			.join(", ");
+		const refund =
+			entry.refund != null
+				? `refunded ${formatAmount(entry.refund.amount, entry.refund.currency)}`
+				: "";
+		const parts = [items, entry.reason ?? "", refund].filter((part) => part.length > 0);
 		return parts.length > 0 ? parts.join(" · ") : "—";
 	}
 	if (entry.kind === "reconciliation_resolved") return entry.outcome ?? "—";
@@ -962,6 +977,10 @@ export function OrderDetail({
 	const [amountInput, setAmountInput] = React.useState("");
 	const [refundReason, setRefundReason] = React.useState("");
 	const [refundedBy, setRefundedBy] = React.useState("");
+	const [returnQty, setReturnQty] = React.useState<Record<string, string>>({});
+	const [returnRestock, setReturnRestock] = React.useState<Record<string, boolean>>({});
+	const [returnRefund, setReturnRefund] = React.useState(true);
+	const [returnReason, setReturnReason] = React.useState("");
 	const [cancelReason, setCancelReason] = React.useState("");
 	const [cancelDetail, setCancelDetail] = React.useState("");
 	const [cancelledBy, setCancelledBy] = React.useState("");
@@ -1411,6 +1430,141 @@ export function OrderDetail({
 						<p style={{ fontSize: 12, color: KUMO.subtle, marginBlockStart: 10 }}>
 							{ORDER_LINES_SNAPSHOT_NOTE}
 						</p>
+
+						{(order.returns?.length ?? 0) > 0 && (
+							<Group testId="detail-returns" label="Returns">
+								<ul style={{ margin: 0, paddingInlineStart: 18, fontSize: 13 }}>
+									{order.returns?.map((recorded) => (
+										<li key={recorded.id}>
+											{formatTimestamp(recorded.returnedAt)} — {recorded.returnedBy}
+											{recorded.reason != null && recorded.reason.length > 0
+												? `: ${recorded.reason}`
+												: ""}
+											{" · "}
+											{recorded.lines
+												.map(
+													(line) =>
+														`${line.sku} ×${String(line.quantity)}${line.restock ? " restocked" : ""}`,
+												)
+												.join(", ")}
+											{recorded.refund != null
+												? ` · refunded ${formatAmount(recorded.refund.amountCents, recorded.refund.currency)}`
+												: ""}
+										</li>
+									))}
+								</ul>
+							</Group>
+						)}
+
+						{RETURNABLE_STATES.has(order.state) &&
+							(order.returnable ?? []).some((line) => line.returnable > 0) && (
+								<Group testId="detail-record-return" label="Return items">
+									<div style={{ display: "grid", gap: 10 }}>
+										{(order.returnable ?? [])
+											.filter((line) => line.returnable > 0)
+											.map((line) => (
+												<div
+													key={line.sku}
+													style={{
+														display: "flex",
+														gap: 12,
+														alignItems: "center",
+														flexWrap: "wrap",
+													}}
+												>
+													<span style={{ minInlineSize: 140 }}>
+														{line.title} ({line.sku}) — {String(line.returnable)} returnable
+													</span>
+													<input
+														className="otta-focusable"
+														data-testid={`return-qty-${line.sku}`}
+														style={{ ...inputStyle, inlineSize: 72 }}
+														inputMode="numeric"
+														value={returnQty[line.sku] ?? ""}
+														onChange={(event) =>
+															setReturnQty((prev) => ({ ...prev, [line.sku]: event.target.value }))
+														}
+													/>
+													{line.fulfillmentKind === "physical" && (
+														<label style={{ fontSize: 13 }}>
+															<input
+																type="checkbox"
+																data-testid={`return-restock-${line.sku}`}
+																checked={returnRestock[line.sku] ?? true}
+																onChange={(event) =>
+																	setReturnRestock((prev) => ({
+																		...prev,
+																		[line.sku]: event.target.checked,
+																	}))
+																}
+															/>{" "}
+															Restock
+														</label>
+													)}
+												</div>
+											))}
+										<label style={{ fontSize: 13 }}>
+											<input
+												type="checkbox"
+												data-testid="return-refund"
+												checked={returnRefund}
+												onChange={(event) => setReturnRefund(event.target.checked)}
+											/>{" "}
+											Refund the returned items
+										</label>
+										<Field label="Reason (optional)">
+											<input
+												className="otta-focusable"
+												data-testid="return-reason"
+												style={inputStyle}
+												value={returnReason}
+												onChange={(event) => setReturnReason(event.target.value)}
+											/>
+										</Field>
+										<div>
+											<Button
+												label="Record return"
+												testId="record-return"
+												disabled={busy}
+												onClick={() => {
+													const lines = (order.returnable ?? [])
+														.map((line) => {
+															const raw = (returnQty[line.sku] ?? "").trim();
+															const quantity = raw.length === 0 ? 0 : Number(raw);
+															return {
+																sku: line.sku,
+																quantity,
+																restock:
+																	line.fulfillmentKind === "physical"
+																		? (returnRestock[line.sku] ?? true)
+																		: false,
+															};
+														})
+														.filter(
+															(line) => Number.isSafeInteger(line.quantity) && line.quantity > 0,
+														);
+													if (lines.length === 0) return;
+													setPending({
+														actionId: "orders:record-return",
+														value: {
+															orderId: order.id,
+															lines: JSON.stringify(lines),
+															refund: returnRefund ? "true" : "false",
+															refundAmountCents: "computed",
+															reason: returnReason,
+															nonce: crypto.randomUUID(),
+														},
+														title: "Record this return?",
+														text: "The returned units are recorded on the order. Restocked units go back into stock, and a refund uses the order's payment method.",
+														confirmLabel: "Record return",
+														denyLabel: "Keep",
+													});
+												}}
+											/>
+										</div>
+									</div>
+								</Group>
+							)}
 
 						<div
 							style={{ marginBlockStart: 16, maxInlineSize: 360 }}

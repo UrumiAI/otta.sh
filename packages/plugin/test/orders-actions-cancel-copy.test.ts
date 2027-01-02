@@ -37,6 +37,7 @@ function surface(outcome: CancelOrderResult): AdminOrdersSurface {
 		resolveUnverifiedRefund: refuse("resolveUnverifiedRefund"),
 		revokeDownloadAccess: refuse("revokeDownloadAccess"),
 		endCustomerSessions: refuse("endCustomerSessions"),
+		recordReturn: refuse("recordReturn"),
 	};
 }
 

@@ -80,6 +80,16 @@ export type OrderTimelineEntry =
 			outcome: ReconciliationOutcome;
 			reason: string;
 			resolvedBy: string;
+	  }
+	| {
+			kind: "return";
+			at: string;
+			returnedBy: string;
+			reason: string | null;
+			lines: Array<{ sku: string; quantity: number; restock: boolean }>;
+			refund: { amount: number; currency: string } | null;
+			restocked: boolean;
+			restockPending?: true;
 	  };
 
 export interface OrderTimeline {
@@ -111,8 +121,9 @@ const KIND_RANK: Record<OrderTimelineEntry["kind"], number> = {
 	fulfillment: 2,
 	cancellation: 3,
 	refund: 4,
-	reconciliation_resolved: 5,
-	note: 6,
+	return: 5,
+	reconciliation_resolved: 6,
+	note: 7,
 };
 
 /**
@@ -174,6 +185,25 @@ export async function getOrderTimeline(
 			refund: c.refund ?? null,
 			restocked: c.restocked === true,
 			...((c.restockPending ?? null) !== null ? { restockPending: true as const } : {}),
+		});
+	}
+	for (const recorded of order.returns ?? []) {
+		entries.push({
+			kind: "return",
+			at: recorded.returnedAt,
+			returnedBy: recorded.returnedBy,
+			reason: recorded.reason,
+			lines: recorded.lines.map((line) => ({
+				sku: line.sku,
+				quantity: line.quantity,
+				restock: line.restock,
+			})),
+			refund:
+				recorded.refund === null
+					? null
+					: { amount: recorded.refund.amount, currency: recorded.refund.currency },
+			restocked: recorded.restocked,
+			...((recorded.restockPending ?? null) !== null ? { restockPending: true as const } : {}),
 		});
 	}
 	// The refunds ledger (QA2): every row that moved, or is moving, money.

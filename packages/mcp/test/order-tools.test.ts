@@ -147,6 +147,7 @@ const WRITE_TOOLS = [
 	"orders_add_note",
 	"orders_revoke_download_access",
 	"orders_end_customer_sessions",
+	"orders_record_return",
 ];
 
 test("the order write tools are in the table; cancel, refund and revoke are destructive", () => {
@@ -158,6 +159,7 @@ test("the order write tools are in the table; cancel, refund and revoke are dest
 		"orders_refund",
 		"orders_revoke_download_access",
 		"orders_end_customer_sessions",
+		"orders_record_return",
 	]);
 	expect(byName.get("orders_refund")?.description).toContain(
 		"Pass refundedSoFarCents exactly as orders_get returned it. Retrying with identical arguments is safe and never refunds twice.",
@@ -413,6 +415,40 @@ describe("the remaining writes refuse with the service's codes", () => {
 		});
 		expect(err.code).toBe("NOT_UNVERIFIED");
 		expect(await ledger(id)).toEqual([["recorded", `admin-refund:${id}:100:0`, 100]]);
+	});
+
+	test("orders_record_return records a shipped order's items and restocks them", async () => {
+		const id = await seedPaidCod();
+		await orders.transition({
+			orderId: toOrderId(id),
+			fromState: "paid",
+			toState: "processing",
+			idempotencyKey: toIdempotencyKey(`proc-${id}`),
+			enqueueEmail: false,
+		});
+		await orders.recordFulfillment({
+			orderId: toOrderId(id),
+			fromState: "processing",
+			carrier: "UPS",
+			trackingNumber: "1Z",
+			trackingUrl: null,
+			shippedAt: null,
+			recordedBy: "ops",
+			idempotencyKey: toIdempotencyKey(`ship-${id}`),
+			enqueueEmail: false,
+		});
+		const sku = `SKU-${id}`;
+		const args = {
+			orderId: id,
+			lines: [{ sku, quantity: 1, restock: true }],
+			reason: "too small",
+			idempotencyKey: `ret-${id}`,
+		};
+		const first = await call("orders_record_return", args);
+		expect(first).toMatchObject({ status: "recorded" });
+		const again = await call("orders_record_return", args);
+		expect(again).toMatchObject({ status: "unchanged" });
+		expect((await orders.getById(toOrderId(id)))?.returns).toHaveLength(1);
 	});
 
 	test("an unknown order is NOT_FOUND on every write, whatever the service called it", async () => {

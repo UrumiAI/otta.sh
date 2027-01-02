@@ -363,4 +363,45 @@ export interface Order {
 	 * snapshot invariant).
 	 */
 	cancellation: OrderCancellation | null;
+	/**
+	 * Merchant-recorded returns on this order (issue #826). Append-only: each
+	 * return names the lines and quantities that came back, whether those units
+	 * went to stock, and any refund issued with it. ABSENT on orders written
+	 * before returns existed — read as none. Never mutates line snapshots.
+	 */
+	returns?: OrderReturn[];
+}
+
+/** One line of a recorded return. */
+export interface OrderReturnLine {
+	lineId: string;
+	sku: Sku;
+	quantity: number;
+	/** Whether these units were marked to go back into available stock. */
+	restock: boolean;
+}
+
+/** The restock a return still owes, keyed so a replay or the sweep returns the
+ *  units exactly once. */
+export interface ReturnRestockPending {
+	idempotencyKey: string;
+	lines: Array<{ lineId: string; sku: Sku; quantity: number }>;
+	failures?: number;
+	retryAt?: string;
+}
+
+/** A merchant-recorded return (issue #826). */
+export interface OrderReturn {
+	id: string;
+	idempotencyKey: IdempotencyKey;
+	lines: OrderReturnLine[];
+	reason: string | null;
+	returnedBy: string;
+	returnedAt: string;
+	/** The refund issued with this return, or null when none was requested. */
+	refund: { amount: Cents; currency: Currency; refundId: string } | null;
+	/** Whether restocked units are back in stock. */
+	restocked: boolean;
+	/** Present while restocked units are not yet back. */
+	restockPending?: ReturnRestockPending | null;
 }

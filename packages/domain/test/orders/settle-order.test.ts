@@ -376,6 +376,10 @@ describe("settleOrder", () => {
 			completeCancellationRestock: (i) => h.orderStore.completeCancellationRestock(i),
 			recordCancellationRestockFailure: (id, key, opts) =>
 				h.orderStore.recordCancellationRestockFailure(id, key, opts),
+			getReturnByIdempotencyKey: (k) => h.orderStore.getReturnByIdempotencyKey(k),
+			recordReturn: (i) => h.orderStore.recordReturn(i),
+			completeReturnRestock: (i) => h.orderStore.completeReturnRestock(i),
+			attachReturnRefund: (i) => h.orderStore.attachReturnRefund(i),
 			transition: (i) => h.orderStore.transition(i),
 			listForCustomer: (c) => h.orderStore.listForCustomer(c),
 			listEventsForOrder: (id) => h.orderStore.listEventsForOrder(id),

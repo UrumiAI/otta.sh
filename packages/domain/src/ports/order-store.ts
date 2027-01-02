@@ -17,9 +17,11 @@ import type {
 	Order,
 	OrderAddress,
 	OrderNotice,
+	OrderReturn,
 	OrderState,
 	PaymentMethod,
 	ReconciliationOutcome,
+	ReturnRestockPending,
 } from "../orders/model.js";
 
 /**
@@ -495,6 +497,28 @@ export interface OrderStore {
 		idempotencyKey: string,
 		opts?: { retryAfterMs?: number },
 	): Promise<number>;
+
+	// -- Returns (issue #826) -------------------------------------------------
+
+	/** The return already recorded under `key`, or null. Global: a key names one
+	 *  return, on one order. */
+	getReturnByIdempotencyKey(
+		key: IdempotencyKey,
+	): Promise<{ orderId: OrderId; returned: OrderReturn } | null>;
+
+	/**
+	 * Append a return to the order. Guarded: the order must still be returnable,
+	 * each line's quantity must still fit the remaining returnable qty, and the
+	 * key is once-only. A replay of the same key with the same lines is
+	 * `duplicate`. Never mutates line snapshots or totals.
+	 */
+	recordReturn(input: RecordReturnInput): Promise<RecordReturnStoreResult>;
+
+	/** Close a return's pending restock, guarded on the marker's key. */
+	completeReturnRestock(input: CompleteReturnRestockInput): Promise<CompleteReturnRestockResult>;
+
+	/** Attach the refund issued with a return, once `refundOrder` has recorded it. */
+	attachReturnRefund(input: AttachReturnRefundInput): Promise<OrderReturn | null>;
 
 	// -- Phase 5 (§5/§7): order state machine + email outbox ------------------
 
@@ -1543,4 +1567,43 @@ export interface MarkPaidOptions {
 	fromState?: OrderState;
 	toState?: "paid" | "delivered";
 	actor?: string;
+}
+
+export interface RecordReturnInput {
+	orderId: OrderId;
+	idempotencyKey: IdempotencyKey;
+	lines: Array<{ sku: Sku; quantity: number; restock: boolean }>;
+	reason: string | null;
+	returnedBy: string;
+	refund: { amount: Cents; currency: Currency; refundId: string } | null;
+	restockPending: ReturnRestockPending | null;
+}
+
+export interface RecordReturnStoreResult {
+	outcome:
+		| "recorded"
+		| "duplicate"
+		| "exceeds_returnable"
+		| "not_returnable"
+		| "key_reused"
+		| "order_not_found";
+	returned: OrderReturn | null;
+	order: Order | null;
+}
+
+export interface CompleteReturnRestockInput {
+	orderId: OrderId;
+	idempotencyKey: string;
+	restocked: boolean;
+}
+
+export interface CompleteReturnRestockResult {
+	completed: boolean;
+	order: Order | null;
+}
+
+export interface AttachReturnRefundInput {
+	orderId: OrderId;
+	idempotencyKey: IdempotencyKey;
+	refund: { amount: Cents; currency: Currency; refundId: string };
 }
