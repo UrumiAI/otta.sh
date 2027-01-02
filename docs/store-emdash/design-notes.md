@@ -1367,11 +1367,16 @@ exactly as it is for every other document write in this package.
   never only read: a release left over from an earlier drop is pinned to the claim's
   revision, and the write is what moves that (`updateIf` does move it, by the host's
   trigger; the cases fail on any dialect where it does not). And all the claims are read
-  again, together, right before the product write. Finding this call's own stamp on each
-  proves nobody has taken one since. If the product write is lost, the retry keeps the
-  claims it has, except for a size that came back and was dropped again meanwhile. What
-  remains is the residual described above, somewhat wider: a pause of half a lease between
-  the proof and the product write, or a taker whose clock is ahead by the rest of it.
+  again, together, right before the product write. Finding each claim still live, ours,
+  under half the lease, and stamped at or past what this call wrote proves nobody else
+  holds it (while letting concurrent deliveries of the same save converge instead of
+  invalidating each other's proofs into a budget-exhausting retry storm). If a retry of
+  the same orphaning sees a peer delivery already renewed a claim strictly past the
+  baseline this call read after the drop, it adopts that fresh renewal without rewriting
+  it. If the product write is lost, the retry keeps the claims it has, except for a size
+  that came back and was dropped again meanwhile. What remains is the residual described
+  above, somewhat wider: a pause of half a lease between the proof and the product write,
+  or a taker whose clock is ahead by the rest of it.
 
   *Past the budget a size is DEFERRED*, not brought back without its sku: a cleared sku has
   to be typed in again by hand, a deferred size only waits. Its row is left exactly as it
