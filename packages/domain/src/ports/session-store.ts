@@ -30,12 +30,30 @@ export interface SessionSummary {
  * later touches zero session/authorization code. Opaque DB-backed tokens (not
  * JWT) so revocation actually works (§9 decision 5).
  */
+export interface RevokeAllForCustomerOptions {
+	/** Keep this live token signed in; every other session of the customer ends. */
+	exceptToken?: string;
+}
+
 export interface SessionStore {
 	create(customerId: CustomerId): Promise<Session>;
 	/** The session's customer, or null if the token is unknown, expired, or
 	 *  revoked. The sole authority on identity for every `/me/*` handler. */
 	validate(token: string): Promise<CustomerId | null>;
 	revoke(token: string): Promise<void>;
+	/**
+	 * End every live session of one customer. Returns how many sessions that
+	 * were live are now revoked. Other customers are untouched. Idempotent: a
+	 * second call with nothing left live returns 0.
+	 *
+	 * `exceptToken`, when it names a live session of THIS customer, is left
+	 * signed in. An unknown, expired, revoked, or foreign token is ignored and
+	 * every live session of the customer ends.
+	 */
+	revokeAllForCustomer(
+		customerId: CustomerId,
+		options?: RevokeAllForCustomerOptions,
+	): Promise<number>;
 	/** A customer's session history, newest-first (`createdAt DESC, id DESC`) —
 	 *  token-free `SessionSummary` rows for the admin customer-context read
 	 *  (admin-UX Increment 1). Includes expired and revoked sessions (it is a

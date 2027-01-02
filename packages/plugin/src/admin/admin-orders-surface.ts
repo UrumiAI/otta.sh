@@ -491,6 +491,12 @@ export type RevokeDownloadAccessResult =
 	| { ok: true; revoked: boolean }
 	| { ok: false; status: number; reason: string };
 
+/** POST end-customer-sessions (issue #827). `revoked` is how many live sessions
+ *  the bulk revoke ended. A guest order has no account, so `NO_CUSTOMER`. */
+export type EndCustomerSessionsResult =
+	| { ok: true; revoked: number }
+	| { ok: false; status: number; reason: string };
+
 /** Why the admin transition was refused — the domain's `TransitionOrderAsAdminFailure`,
  *  restated here as a closed union (this module imports no domain type, MOD-4), so a
  *  caller comparing against it is checked by the compiler and the in-process client
@@ -793,4 +799,8 @@ export interface AdminOrdersSurface {
 		input: { revokedBy: string },
 		opts: { idempotencyKey: string },
 	): Promise<RevokeDownloadAccessResult>;
+
+	/** End every session of the account this order resolves to. The customer is
+	 *  taken from the order's own context, never from a caller-named id. */
+	endCustomerSessions(orderId: string): Promise<EndCustomerSessionsResult>;
 }

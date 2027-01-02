@@ -41,6 +41,8 @@ export const ACCOUNT_ORDERS_ROUTE = "storefront/account/orders";
 export const ACCOUNT_ORDER_ROUTE = "storefront/account/order";
 export const ACCOUNT_ADDRESSES_ROUTE = "storefront/account/addresses";
 export const ACCOUNT_LOGOUT_ROUTE = "storefront/account/logout";
+/** End every session of the signed-in customer, including the current one. */
+export const ACCOUNT_LOGOUT_EVERYWHERE_ROUTE = "storefront/account/logout-everywhere";
 /** Who the session is — its customer's email — for a storefront that greets a
  *  signed-in shopper or prefills their checkout. */
 export const ACCOUNT_ME_ROUTE = "storefront/account/me";
@@ -202,6 +204,25 @@ export function createAccountLogoutHandler(): RouteHandler<AccountSessionInput> 
 			const sessionToken = routeCtx.input.sessionToken;
 			if (isNonEmptyString(sessionToken) && sessionToken.length <= MAX_SESSION_TOKEN_LENGTH) {
 				await (await makeCommerceClient(ctx)).logout(sessionToken);
+			}
+			return {
+				ok: true as const,
+				clearCookie: { name: SESSION_COOKIE_NAME, path: "/" },
+				redirectTo: "/",
+			};
+		});
+}
+
+/** End every session of the customer this token names, including the current
+ *  one. Same uniform answer as logout: a missing or unknown token still asks
+ *  the theme to clear its cookie. Copied cookies from other browsers stop
+ *  working because `validate` honours the bulk revoke. */
+export function createAccountLogoutEverywhereHandler(): RouteHandler<AccountSessionInput> {
+	return (routeCtx, ctx): Promise<AccountLogoutResult | RenderGuardFailure> =>
+		renderGuard(ACCOUNT_LOGOUT_EVERYWHERE_ROUTE, async () => {
+			const sessionToken = routeCtx.input.sessionToken;
+			if (isNonEmptyString(sessionToken) && sessionToken.length <= MAX_SESSION_TOKEN_LENGTH) {
+				await (await makeCommerceClient(ctx)).logoutEverywhere(sessionToken);
 			}
 			return {
 				ok: true as const,

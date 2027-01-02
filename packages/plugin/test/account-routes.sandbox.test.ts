@@ -265,6 +265,36 @@ describe("the magic-link login, end to end (workerd sandbox)", () => {
 		expect(after).toEqual({ result: { ok: false, redirectTo: "/account/login" } });
 	}, 120_000);
 
+	test("logout-everywhere ends every session of that customer, including a copied cookie", async () => {
+		const email = `${NS}-logout-all@example.test`;
+		const first = await loginThroughSandbox(email);
+		const second = await loginThroughSandbox(email);
+		expect(
+			await sandbox.invokeRoute("storefront/account/orders", { sessionToken: first }),
+		).toMatchObject({ result: { ok: true } });
+		expect(
+			await sandbox.invokeRoute("storefront/account/orders", { sessionToken: second }),
+		).toMatchObject({ result: { ok: true } });
+
+		const out = await sandbox.invokeRoute("storefront/account/logout-everywhere", {
+			sessionToken: first,
+		});
+		expect(out).toEqual({
+			result: { ok: true, clearCookie: { name: "otta_session", path: "/" }, redirectTo: "/" },
+		});
+
+		expect(await sandbox.invokeRoute("storefront/account/orders", { sessionToken: first })).toEqual(
+			{
+				result: { ok: false, redirectTo: "/account/login" },
+			},
+		);
+		expect(
+			await sandbox.invokeRoute("storefront/account/orders", { sessionToken: second }),
+		).toEqual({
+			result: { ok: false, redirectTo: "/account/login" },
+		});
+	}, 120_000);
+
 	test("logout with no session, or an unknown one, is the same answer — idempotent", async () => {
 		const expected = {
 			result: { ok: true, clearCookie: { name: "otta_session", path: "/" }, redirectTo: "/" },

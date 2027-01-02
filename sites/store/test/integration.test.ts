@@ -50,6 +50,7 @@ describe("storefrontRoutes", () => {
 			"/account/login",
 			"/account/login/request",
 			"/account/logout",
+			"/account/logout-everywhere",
 			"/account/orders",
 			"/account/orders/[id]",
 			"/account/verify",

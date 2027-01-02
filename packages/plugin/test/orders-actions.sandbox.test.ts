@@ -286,14 +286,15 @@ describe("the Orders write path (workerd sandbox)", () => {
 		// The combination that used to blank a console: a control rendered for an id
 		// the dispatcher does not know. The set is read straight off the dispatch
 		// table, and this drives every member to prove it.
-		// 8 named (incl. the two answers to an unverified refund, review round 2, and
-		// revoke-downloads, #447) +
+		// 9 named (incl. the two answers to an unverified refund, review round 2,
+		// revoke-downloads, #447, and end-sessions, #827) +
 		// one per order state + one per ONE-CLICK cancellation reason. `other` has no
 		// one-click control, so it derives no id (and the deleted `-review` pair
 		// derives none either).
 		// Twelve order states since ADR-0044 (awaiting_payment, shipped_awaiting_payment).
-		expect(ORDERS_ACTION_IDS.size).toBe(8 + 12 + 4);
+		expect(ORDERS_ACTION_IDS.size).toBe(9 + 12 + 4);
 		expect(ORDERS_ACTION_IDS.has("orders:revoke-downloads")).toBe(true);
+		expect(ORDERS_ACTION_IDS.has("orders:end-sessions")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:resolve-refund-confirmed")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:resolve-refund-voided")).toBe(true);
 		expect(ORDERS_ACTION_IDS.has("orders:cancel-other")).toBe(false);

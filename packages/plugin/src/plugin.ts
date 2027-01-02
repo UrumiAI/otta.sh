@@ -39,6 +39,7 @@ import {
 import {
 	ACCOUNT_ADDRESSES_ROUTE,
 	ACCOUNT_LOGOUT_ROUTE,
+	ACCOUNT_LOGOUT_EVERYWHERE_ROUTE,
 	ACCOUNT_LOGIN_REQUEST_ROUTE,
 	ACCOUNT_LOGIN_VERIFY_ROUTE,
 	ACCOUNT_ME_ROUTE,
@@ -46,6 +47,7 @@ import {
 	ACCOUNT_ORDERS_ROUTE,
 	createAccountAddressesHandler,
 	createAccountLogoutHandler,
+	createAccountLogoutEverywhereHandler,
 	createAccountLoginRequestHandler,
 	createAccountLoginVerifyHandler,
 	createAccountOrderHandler,
@@ -247,6 +249,10 @@ const plugin: SandboxedPlugin = {
 		[ACCOUNT_ORDER_ROUTE]: { handler: createAccountOrderHandler() as never, public: true },
 		[ACCOUNT_ADDRESSES_ROUTE]: { handler: createAccountAddressesHandler() as never, public: true },
 		[ACCOUNT_LOGOUT_ROUTE]: { handler: createAccountLogoutHandler() as never, public: true },
+		[ACCOUNT_LOGOUT_EVERYWHERE_ROUTE]: {
+			handler: createAccountLogoutEverywhereHandler() as never,
+			public: true,
+		},
 		[ACCOUNT_ME_ROUTE]: { handler: createAccountMeHandler() as never, public: true },
 		[STOREFRONT_SHOPPER_STATE_ROUTE]: {
 			handler: createShopperStateHandler() as never,

@@ -21,12 +21,13 @@ import type { PluginContext } from "../src/types.js";
 import { commerceStorageLayout } from "./sandbox/storage-layout.js";
 
 /**
- * The most calls one redeem may make, whatever the race does: 35 of Workers Free's 50.
+ * The most calls one redeem may make, whatever the race does: 36 of Workers Free's 50.
  * The dearest is a redeem that waited the whole time for a peer that failed, then
- * created the account itself. It is 32 calls below, and three more if the redeem first
- * lost the address claim to that peer.
+ * created the account itself. It is 33 calls below, and three more if the redeem first
+ * lost the address claim to that peer. Session mint also reads the customer's
+ * bulk-revoke watermark (issue #827), which is one of those calls.
  */
-const WORST_CASE_CALLS = 35;
+const WORST_CASE_CALLS = 36;
 
 type Hold = (collection: string, method: string, args: unknown[]) => Promise<void> | undefined;
 
@@ -187,17 +188,17 @@ test("a redeem that waited for a peer that failed creates the account itself, wi
 	});
 	expect(await verify(waiting.ctx, second)).toMatchObject({ ok: true });
 	expect(await peer).toEqual({ ok: false, error: "RENDER_FAILED" });
-	expect(waiting.counts.total).toBe(32);
+	expect(waiting.counts.total).toBe(33);
 	// The failed peer's link was not spent either.
 	expect(await verify(countedContext(db.storage).ctx, first)).toMatchObject({ ok: true });
 }, 30_000);
 
-test("a sign-in nobody races costs 20 calls for a new account and 11 for an existing one", async () => {
+test("a sign-in nobody races costs 21 calls for a new account and 12 for an existing one", async () => {
 	const [first, second] = await links(2);
 	const created = countedContext(db.storage);
 	expect(await verify(created.ctx, first)).toMatchObject({ ok: true });
-	expect(created.counts.total).toBe(20);
+	expect(created.counts.total).toBe(21);
 	const existing = countedContext(db.storage);
 	expect(await verify(existing.ctx, second)).toMatchObject({ ok: true });
-	expect(existing.counts.total).toBe(11);
+	expect(existing.counts.total).toBe(12);
 });

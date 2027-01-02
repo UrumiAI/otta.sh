@@ -4,7 +4,8 @@
  *
  * The header asks on every uncached page a shopper with a cart or a session
  * loads, so this route is built for cost: at most ONE cart-document read and ONE
- * session-document read (`getShopperState`), no kv, no customer read, no price
+ * session-document read plus that customer's bulk-revoke watermark
+ * (`getShopperState`), no kv, no customer read, no price
  * join, no hold expiry. That is also why it constructs the in-process client
  * directly rather than through `makeCommerceClient`, which resolves the payment
  * gateways from kv on every call — a read path that takes no payment needs none.

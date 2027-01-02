@@ -96,6 +96,7 @@ import {
 	revokeOrderDownloadAccess,
 	isDownloadDeliverableState,
 	cancelOrderWithRefund,
+	customerId as toCustomerId,
 	emailTemplateForState,
 	computeRefundCeiling,
 	getOrderCustomerContext,
@@ -187,6 +188,7 @@ import type {
 	ResolveReconciliationResult,
 	ResolveUnverifiedRefundResult,
 	RevokeDownloadAccessResult,
+	EndCustomerSessionsResult,
 	TransitionOrderResult,
 } from "./admin-orders-surface.js";
 import { isCursorSearch, listCursor } from "./list-cursor.js";
@@ -1053,6 +1055,34 @@ export class InProcessAdminOrdersClient implements AdminOrdersSurface {
 			case "EMPTY_REVOKED_BY":
 				return { ok: false, status: 400, reason: "INVALID_INPUT" };
 		}
+	}
+
+	/** End every session of the account this order resolves to. The customer id
+	 *  comes from the order's own context — a guest order has none. */
+	async endCustomerSessions(orderId: string): Promise<EndCustomerSessionsResult> {
+		try {
+			requireIdToken("orderId", orderId);
+		} catch (err) {
+			if (isCommerceInputError(err)) return { ok: false, status: 400, reason: "INVALID_INPUT" };
+			throw err;
+		}
+		const context = await getOrderCustomerContext(
+			{
+				orderStore: this.#stores.orderStore,
+				customerStore: this.#stores.customerStore,
+				addressStore: this.#stores.addressStore,
+				sessionStore: this.#stores.sessionStore,
+			},
+			toOrderId(orderId),
+		);
+		if (context === null) return { ok: false, status: 404, reason: "ORDER_NOT_FOUND" };
+		if (context.identity.customerId === null) {
+			return { ok: false, status: 409, reason: "NO_CUSTOMER" };
+		}
+		const revoked = await this.#stores.sessionStore.revokeAllForCustomer(
+			toCustomerId(context.identity.customerId),
+		);
+		return { ok: true, revoked };
 	}
 }
 

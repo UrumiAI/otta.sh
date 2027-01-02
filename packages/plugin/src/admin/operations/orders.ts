@@ -31,6 +31,7 @@ import type {
 	ResolveReconciliationResult,
 	ResolveUnverifiedRefundResult,
 	RevokeDownloadAccessResult,
+	EndCustomerSessionsResult,
 	TransitionOrderResult,
 } from "../admin-orders-surface.js";
 
@@ -418,6 +419,21 @@ export async function revokeDownloadAccess(
 		{ revokedBy: operator ?? "admin" },
 		{ idempotencyKey: `admin-revoke-downloads:${orderId}` },
 	);
+}
+
+export interface EndCustomerSessionsInput {
+	orderId: string;
+}
+
+/** End every session of the account this order resolves to (issue #827). The
+ *  customer is taken from the order, never from a caller-named id. */
+export async function endCustomerSessions(
+	client: AdminOrdersSurface,
+	input: EndCustomerSessionsInput,
+): Promise<EndCustomerSessionsResult> {
+	const orderId = input.orderId.trim();
+	assertInput(orderId.length > 0, "orderId is required");
+	return await client.endCustomerSessions(orderId);
 }
 
 export interface ResolveReconciliationInput {

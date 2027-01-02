@@ -25,6 +25,9 @@ const { errorMessage, rows, signedInAs } = Astro.props.model;
 		<form method="POST" action="/account/logout">
 			<button type="submit" class="u-btn u-btn-ghost">Sign out</button>
 		</form>
+		<form method="POST" action="/account/logout-everywhere">
+			<button type="submit" class="u-btn u-btn-ghost">Sign out of all devices</button>
+		</form>
 	</div>
 </div>
 

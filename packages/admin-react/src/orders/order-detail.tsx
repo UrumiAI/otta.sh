@@ -53,6 +53,8 @@ import {
 	DOWNLOADS_REVOKED_NOTE,
 	REVOKE_DOWNLOADS_CONFIRM,
 	REVOKE_DOWNLOADS_NOTE,
+	END_SESSIONS_CONFIRM,
+	END_SESSIONS_NOTE,
 	PENDING_CANCEL_EFFECTS,
 	SHIPPED_UNPAID_CANCEL_EFFECTS,
 	ORDERS_BACK_LABEL,
@@ -1486,6 +1488,44 @@ export function OrderDetail({
 											],
 										]}
 									/>
+									{(detail.customer.sessions?.length ?? 0) > 0 ? (
+										<div style={{ marginBlockStart: 12 }} data-testid="detail-sessions">
+											<p style={{ fontSize: 12, color: KUMO.subtle, marginBlockStart: 0 }}>
+												{END_SESSIONS_NOTE}
+											</p>
+											<ul style={{ margin: 0, paddingInlineStart: 18, fontSize: 13 }}>
+												{detail.customer.sessions?.map((session) => (
+													<li key={session.id}>
+														{formatTimestamp(session.createdAt)}
+														{" — "}
+														{session.revokedAt != null
+															? `ended ${formatTimestamp(session.revokedAt)}`
+															: `expires ${formatTimestamp(session.expiresAt)}`}
+													</li>
+												))}
+											</ul>
+											{detail.customer.identity.linkage !== "guest" ? (
+												<div style={{ marginBlockStart: 8 }}>
+													<Button
+														testId="end-sessions"
+														label="End all sessions"
+														danger
+														disabled={busy}
+														onClick={() => {
+															setPending({
+																actionId: "orders:end-sessions",
+																value: { orderId: order.id },
+																title: END_SESSIONS_CONFIRM.title,
+																text: END_SESSIONS_CONFIRM.text,
+																confirmLabel: END_SESSIONS_CONFIRM.confirm,
+																denyLabel: END_SESSIONS_CONFIRM.deny,
+															});
+														}}
+													/>
+												</div>
+											) : null}
+										</div>
+									) : null}
 								</Group>
 							)}
 						</div>

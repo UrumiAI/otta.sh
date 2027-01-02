@@ -113,5 +113,60 @@ export function sessionContract(
 			const h = await makeHarness();
 			expect(await h.store.listForCustomer(customerId("cust-empty"))).toEqual([]);
 		});
+
+		// -- revokeAllForCustomer: bulk revoke (issue #827) ----------------------
+
+		test("revokeAllForCustomer ends every live session of that customer and leaves others alone", async () => {
+			const h = await makeHarness();
+			const other = customerId("cust-other");
+			const first = await h.store.create(CUST);
+			h.advance(10);
+			const second = await h.store.create(CUST);
+			const foreign = await h.store.create(other);
+
+			expect(await h.store.revokeAllForCustomer(CUST)).toBe(2);
+			expect(await h.store.validate(first.token)).toBeNull();
+			expect(await h.store.validate(second.token)).toBeNull();
+			expect(await h.store.validate(foreign.token)).toBe(other);
+
+			const sessions = await h.store.listForCustomer(CUST);
+			expect(sessions).toHaveLength(2);
+			for (const row of sessions) expect(row.revokedAt).not.toBeNull();
+			expect((await h.store.listForCustomer(other))[0]?.revokedAt).toBeNull();
+		});
+
+		test("revokeAllForCustomer with exceptToken leaves that one session live", async () => {
+			const h = await makeHarness();
+			const kept = await h.store.create(CUST);
+			h.advance(10);
+			const ended = await h.store.create(CUST);
+
+			expect(await h.store.revokeAllForCustomer(CUST, { exceptToken: kept.token })).toBe(1);
+			expect(await h.store.validate(kept.token)).toBe(CUST);
+			expect(await h.store.validate(ended.token)).toBeNull();
+		});
+
+		test("a session minted after revokeAllForCustomer is live", async () => {
+			const h = await makeHarness();
+			const old = await h.store.create(CUST);
+			await h.store.revokeAllForCustomer(CUST);
+			h.advance(10);
+			const fresh = await h.store.create(CUST);
+			expect(await h.store.validate(old.token)).toBeNull();
+			expect(await h.store.validate(fresh.token)).toBe(CUST);
+		});
+
+		test("revokeAllForCustomer is idempotent and ignores an unknown exceptToken", async () => {
+			const h = await makeHarness();
+			const session = await h.store.create(CUST);
+			expect(await h.store.revokeAllForCustomer(CUST, { exceptToken: "never-issued" })).toBe(1);
+			expect(await h.store.validate(session.token)).toBeNull();
+			expect(await h.store.revokeAllForCustomer(CUST)).toBe(0);
+		});
+
+		test("revokeAllForCustomer on a customer with no sessions returns 0", async () => {
+			const h = await makeHarness();
+			expect(await h.store.revokeAllForCustomer(customerId("cust-empty"))).toBe(0);
+		});
 	});
 }

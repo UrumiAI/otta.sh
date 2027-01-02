@@ -19,6 +19,7 @@ import {
 	resolveReconciliation,
 	resolveUnverifiedRefund,
 	revokeDownloadAccess,
+	endCustomerSessions,
 	transitionOrder,
 } from "@urumi.ai/otta-plugin";
 import { z } from "zod";
@@ -409,6 +410,20 @@ export const ORDER_WRITE_TOOLS = [
 			);
 			if (!result.ok) return refuse(result, "REVOKE_FAILED", "Download access was not revoked.");
 			return { status: result.revoked ? "revoked" : "unchanged" };
+		},
+	}),
+	defineTool({
+		name: "orders_end_customer_sessions",
+		description:
+			'End every signed-in session of the customer this order belongs to, including copied cookies. The customer is taken from the order, never from a caller-named id. A guest order fails NO_CUSTOMER. Returns `{status: "ended", revoked}` where revoked is how many live sessions ended.',
+		destructive: true,
+		input: z.object({ orderId: orderIdInput }).strict(),
+		async run({ clients, input }) {
+			const result = await operate(() =>
+				endCustomerSessions(clients.orders, { orderId: input.orderId }),
+			);
+			if (!result.ok) return refuse(result, "END_SESSIONS_FAILED", "Sessions were not ended.");
+			return { status: "ended", revoked: result.revoked };
 		},
 	}),
 ];

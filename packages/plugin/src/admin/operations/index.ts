@@ -11,6 +11,7 @@ export {
 	resolveReconciliation,
 	resolveUnverifiedRefund,
 	revokeDownloadAccess,
+	endCustomerSessions,
 	transitionOrder,
 	type AddNoteInput,
 	type CancelInput,
@@ -22,6 +23,7 @@ export {
 	type ResolveReconciliationInput,
 	type ResolveUnverifiedRefundInput,
 	type RevokeDownloadAccessInput,
+	type EndCustomerSessionsInput,
 	type TransitionInput,
 	type TransitionOutcome,
 } from "./orders.js";

@@ -100,6 +100,7 @@ const REFUSAL_HEADERS: Array<[string, string]> = [
 const GUARDED: readonly string[] = [
 	"/account/login/request",
 	"/account/logout",
+	"/account/logout-everywhere",
 	"/account/verify/confirm",
 	"/cart/add",
 	"/cart/remove",

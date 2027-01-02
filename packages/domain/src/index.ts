@@ -345,7 +345,12 @@ export type {
 	CreateAddressInput,
 	UpdateAddressInput,
 } from "./ports/address-store.js";
-export type { Session, SessionStore, SessionSummary } from "./ports/session-store.js";
+export type {
+	RevokeAllForCustomerOptions,
+	Session,
+	SessionStore,
+	SessionSummary,
+} from "./ports/session-store.js";
 export type {
 	CustomerCredentialVerifier,
 	IssueChallengeResult,

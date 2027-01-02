@@ -57,4 +57,12 @@ test.describe("customer login in the browser", () => {
 		await expect(page).toHaveURL(/\/account\/login\?sent=1$/);
 		await expect(page.getByText("A sign-in link is on its way")).toBeVisible();
 	});
+
+	test("a cross-site POST to sign out of all devices is refused", async ({ page }, testInfo) => {
+		await skipWithoutSite(testInfo);
+		const response = await page.request.post("/account/logout-everywhere", {
+			headers: { origin: "https://evil.example" },
+		});
+		expect(response.status(), "the cross-site sign-out-everywhere POST was not refused").toBe(403);
+	});
 });

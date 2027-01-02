@@ -87,6 +87,7 @@ import {
 	resolveReconciliation,
 	resolveUnverifiedRefund,
 	revokeDownloadAccess,
+	endCustomerSessions,
 	transitionOrder,
 } from "./operations/index.js";
 import { readString, screenActions, startOfDay, type Notice } from "./scaffold/index.js";
@@ -109,6 +110,8 @@ const ACTION_RESOLVE_REFUND_CONFIRMED = ORDERS_ACTIONS.custom("resolve-refund-co
 const ACTION_RESOLVE_REFUND_VOIDED = ORDERS_ACTIONS.custom("resolve-refund-voided");
 /** Close a paid order's download access by hand — a dispute or chargeback (#447). */
 const ACTION_REVOKE_DOWNLOADS = ORDERS_ACTIONS.custom("revoke-downloads");
+/** End every session of the account this order resolves to (issue #827). */
+const ACTION_END_SESSIONS = ORDERS_ACTIONS.custom("end-sessions");
 
 /** `transition-<state>` — one DISTINCT verb per state, derived. */
 const transitionVerb = (state: string): string => `transition-${state}`;
@@ -566,6 +569,30 @@ const revokeDownloadsAction: OrdersAction = async (client, payload, operator) =>
 					description: "This order's downloads were already closed. Nothing was changed.",
 				},
 	);
+};
+
+const endSessionsAction: OrdersAction = async (client, payload) => {
+	const orderId = readString(payload["orderId"])?.trim();
+	if (orderId === undefined || orderId.length === 0) return applied(UNREADABLE);
+	const result = await endCustomerSessions(client, { orderId });
+	if (!result.ok) {
+		return applied({
+			variant: "error",
+			title: "Sessions not ended",
+			description:
+				result.reason === "NO_CUSTOMER"
+					? "This order has no customer account, so there are no sessions to end. Nothing was changed."
+					: "That could not be done. Nothing was changed — reload the order and try again.",
+		});
+	}
+	return applied({
+		variant: "default",
+		title: "Sessions ended",
+		description:
+			result.revoked === 0
+				? "This customer had no live sessions. Nothing was changed."
+				: "Every session of this customer has ended. Copied cookies no longer work.",
+	});
 };
 
 // -- reconciliation -----------------------------------------------------------
@@ -1444,6 +1471,7 @@ const ORDERS_ACTIONS_BY_ID: Readonly<Record<string, OrdersAction>> = {
 	[ACTION_RESOLVE_REFUND_CONFIRMED]: resolveUnverifiedRefundAction("confirmed"),
 	[ACTION_RESOLVE_REFUND_VOIDED]: resolveUnverifiedRefundAction("voided"),
 	[ACTION_REVOKE_DOWNLOADS]: revokeDownloadsAction,
+	[ACTION_END_SESSIONS]: endSessionsAction,
 	// One handler per state, keyed by the SAME derived id the control uses.
 	...Object.fromEntries(
 		ORDER_STATES.map((state) => [

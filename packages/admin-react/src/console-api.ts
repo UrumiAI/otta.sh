@@ -257,6 +257,12 @@ export interface CustomerContext {
 		readonly emailVerifiedAt?: string | null;
 	};
 	readonly orderCount: number;
+	readonly sessions?: readonly {
+		readonly id: string;
+		readonly createdAt: string;
+		readonly expiresAt: string;
+		readonly revokedAt: string | null;
+	}[];
 	readonly addresses?: readonly ShippingAddress[];
 	readonly recentOrders?: readonly {
 		readonly id: string;

@@ -345,6 +345,17 @@ export const REVOKE_DOWNLOADS_CONFIRM = {
 	deny: "Keep access",
 } as const;
 
+/** The confirm before ending every session of the order's customer. */
+export const END_SESSIONS_CONFIRM = {
+	title: "End all sessions?",
+	text: "Every signed-in session of this customer ends at once, including copied cookies. They can sign in again with a new link.",
+	confirm: "Yes, end all sessions",
+	deny: "Keep sessions",
+} as const;
+
+export const END_SESSIONS_NOTE =
+	"Sessions this customer still holds. End all sessions if a device was lost or a cookie was copied.";
+
 // ── the detail: refunds ──────────────────────────────────────────────────────
 
 /** DA-7: no control at all, one line naming the reason. */
