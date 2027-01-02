@@ -285,6 +285,25 @@ type ClaimStatus = "held" | "owed" | "in-flight" | "abandoned";
 interface SyncClaim {
 	readonly sku: string;
 	readonly claimedAt: string;
+	readonly createsTarget?: boolean;
+	readonly allocationId?: string;
+	readonly orphanedAt: string | null;
+	readonly updatedAt: string;
+}
+
+/**
+ * The first claim state this `applyVariantSync` call saw for one orphaning,
+ * read AFTER the product document already recorded that orphaning. If a later
+ * retry of the same orphaning sees the claim live, fresh, still ours, with no
+ * new rename allocation, and with `claimedAt` strictly past this baseline, a
+ * peer delivery already renewed it and defeated any in-flight release from the
+ * drop.
+ */
+interface SyncSeenClaim {
+	readonly sku: string;
+	readonly claimedAt: string | null;
+	readonly createsTarget?: boolean;
+	readonly allocationId?: string;
 	readonly orphanedAt: string | null;
 	readonly updatedAt: string;
 }
@@ -293,6 +312,8 @@ interface SyncClaim {
 interface SyncClaims {
 	/** By variant key. */
 	readonly held: Map<string, SyncClaim>;
+	/** By variant key. */
+	readonly seen: Map<string, SyncSeenClaim>;
 	readonly budget: number;
 	spent: number;
 }
@@ -1533,6 +1554,7 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const { productId, contentUpdatedAt } = input;
 		const claims: SyncClaims = {
 			held: new Map(),
+			seen: new Map(),
 			budget: normalizeSkuClaimBudget(input.skuClaimBudget),
 			spent: 0,
 		};
@@ -2163,13 +2185,22 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 		const entries = [...reclaim.entries()];
 		const reusable = entries.map(([variantKey, sku]) => {
 			const orphan = doc.variants[variantKey];
+			const baseline = claims.seen.get(variantKey);
+			if (
+				baseline !== undefined &&
+				(baseline.sku !== sku ||
+					baseline.orphanedAt !== orphan?.orphanedAt ||
+					baseline.updatedAt !== orphan.updatedAt)
+			) {
+				claims.seen.delete(variantKey);
+			}
 			const mine = claims.held.get(variantKey);
 			if (
 				mine !== undefined &&
 				mine.sku === sku &&
 				mine.orphanedAt === orphan?.orphanedAt &&
 				mine.updatedAt === orphan.updatedAt &&
-				this.#isFreshSyncClaim(mine)
+				this.#isFreshClaimedAt(mine.claimedAt)
 			) {
 				return true;
 			}
@@ -2214,6 +2245,20 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				}
 				batchEnd = next;
 				found = await this.#readClaims(batch.map(([, s]) => s));
+				for (const [key, s] of batch) {
+					if (claims.seen.has(key)) continue;
+					const orphan = doc.variants[key];
+					if (orphan === undefined) continue;
+					const current = found.get(s);
+					claims.seen.set(key, {
+						sku: s,
+						claimedAt: current?.claimedAt ?? null,
+						createsTarget: current?.createsTarget,
+						allocationId: current?.allocationId,
+						orphanedAt: orphan.orphanedAt,
+						updatedAt: orphan.updatedAt,
+					});
+				}
 				owners = await this.#readClaimOwners(
 					batch.flatMap(([key, s]) => {
 						const claim = found.get(s);
@@ -2225,6 +2270,36 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 			const ref: SkuOwnerRef = { kind: "variant", productId, variantKey };
 			const claim = found.get(sku) ?? null;
 			const ours = claim !== null && isOwnedBy(claim, ref);
+			const orphan = doc.variants[variantKey];
+			if (orphan === undefined) throw new Error("unreachable: a resurrect has a stored row");
+			// If a peer delivery of this same orphaning already moved our claim strictly
+			// past the baseline this call read after the drop, any earlier release is
+			// already defeated: adopt the peer's fresh renewal instead of rewriting and
+			// burning budget in a mutual retry storm.
+			const seen = claims.seen.get(variantKey);
+			if (
+				seen !== undefined &&
+				claim !== null &&
+				claim.live &&
+				claim.withdrawing !== true &&
+				ours &&
+				(claim.createsTarget !== true || seen.createsTarget === true) &&
+				(claim.allocationId === undefined || claim.allocationId === seen.allocationId) &&
+				(seen.claimedAt === null || compareClaimedAt(claim.claimedAt, seen.claimedAt) > 0) &&
+				this.#isFreshClaimedAt(claim.claimedAt)
+			) {
+				claims.held.set(variantKey, {
+					sku,
+					claimedAt: claim.claimedAt,
+					createsTarget: claim.createsTarget,
+					allocationId: claim.allocationId,
+					orphanedAt: orphan.orphanedAt,
+					updatedAt: orphan.updatedAt,
+				});
+				held.push(variantKey);
+				spoken.add(sku);
+				continue;
+			}
 			const theirs = claim !== null && claim.live && !ours;
 			const owner = theirs ? (owners.get(claim.ownerId) ?? null) : null;
 			if (theirs && this.#claimStatus(claim, owner) !== "abandoned") {
@@ -2262,10 +2337,18 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				lost.push(variantKey);
 				continue;
 			}
-			const orphan = doc.variants[variantKey];
-			if (orphan === undefined) throw new Error("unreachable: a resurrect has a stored row");
 			const { orphanedAt, updatedAt } = orphan;
-			claims.held.set(variantKey, { sku, claimedAt, orphanedAt, updatedAt });
+			const keptOwn = oneWrite && claim.live && ours;
+			const createsTarget = keptOwn ? claim.createsTarget : false;
+			const allocationId = keptOwn ? claim.allocationId : undefined;
+			claims.held.set(variantKey, {
+				sku,
+				claimedAt,
+				createsTarget,
+				allocationId,
+				orphanedAt,
+				updatedAt,
+			});
 			held.push(variantKey);
 			spoken.add(sku);
 		}
@@ -2292,9 +2375,11 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	 *
 	 * The batch's heartbeat (see `#heartbeatClaim` for the hole it closes). A read is
 	 * enough here because the write already happened, moments ago in this same step or
-	 * in an earlier attempt of this call: finding `claimedAt` exactly as this call
-	 * wrote it proves nobody has taken the claim since, and at under half the lease
-	 * nobody may yet. A claim that fails either test is taken again by the retry.
+	 * in an earlier attempt of this call: finding the claim live, still ours, with
+	 * `claimedAt` at or past what this call wrote (so a concurrent peer delivery
+	 * renewing the same variant's claim does not trigger a mutual invalidation loop),
+	 * and under half the lease proves nobody else holds it and nobody may yet take it.
+	 * A claim that fails any check is taken again by the retry.
 	 *
 	 * **The residual** is `#heartbeatClaim`'s, a little wider. That one needs a pause of
 	 * the full lease between its write and the commit; this one, of half a lease between
@@ -2320,9 +2405,14 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 				now?.live === true &&
 				now.withdrawing !== true &&
 				isOwnedBy(now, { kind: "variant", productId, variantKey }) &&
-				now.claimedAt === claim.claimedAt &&
-				this.#isFreshSyncClaim(claim)
+				(now.createsTarget === true) === (claim.createsTarget === true) &&
+				now.allocationId === claim.allocationId &&
+				compareClaimedAt(now.claimedAt, claim.claimedAt) >= 0 &&
+				this.#isFreshClaimedAt(now.claimedAt)
 			) {
+				if (now.claimedAt !== claim.claimedAt) {
+					claims.held.set(variantKey, { ...claim, claimedAt: now.claimedAt });
+				}
 				continue;
 			}
 			claims.held.delete(variantKey);
@@ -2332,8 +2422,8 @@ export class EmdashProductCommerceStore implements ProductCommerceStore {
 	}
 
 	/** Young enough to commit on: at half the lease nobody can be about to take it. */
-	#isFreshSyncClaim(claim: SyncClaim): boolean {
-		const age = this.#clock.now().getTime() - new Date(claim.claimedAt).getTime();
+	#isFreshClaimedAt(claimedAt: string): boolean {
+		const age = this.#clock.now().getTime() - new Date(claimedAt).getTime();
 		return age * 2 <= this.#claimAbandonAfterMs;
 	}
 
@@ -2537,6 +2627,26 @@ function nextClaimedAtIso(prior: string, now: Date): string {
 		return `${base.slice(0, -1)}${String(sub + 1).padStart(3, "0")}Z`;
 	}
 	return nextWatermarkIso(new Date(priorMs).toISOString(), validNow);
+}
+
+function parseClaimedAt(iso: string): { readonly ms: number; readonly sub: number } | null {
+	const ms = Date.parse(iso);
+	if (Number.isNaN(ms)) return null;
+	const subMatch = /\.\d{3}(\d{3})Z$/.exec(iso);
+	return { ms, sub: subMatch !== null ? Number(subMatch[1]) : 0 };
+}
+
+/**
+ * Chronological order of two `claimedAt` stamps, including the 3-digit
+ * sub-millisecond suffix {@link nextClaimedAtIso} emits for same-ms renewals.
+ * Returns `-1` when an unparseable value is compared against a different string.
+ */
+function compareClaimedAt(a: string, b: string): number {
+	if (a === b) return 0;
+	const pa = parseClaimedAt(a);
+	const pb = parseClaimedAt(b);
+	if (pa === null || pb === null) return -1;
+	return pa.ms !== pb.ms ? pa.ms - pb.ms : pa.sub - pb.sub;
 }
 
 /**

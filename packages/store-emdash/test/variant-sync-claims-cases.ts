@@ -35,6 +35,7 @@ import {
 import {
 	countingCollection,
 	type CountingCollection,
+	delegatingCollection,
 	failCall,
 	InjectedCrashError,
 	isClaimWrite,
@@ -1129,6 +1130,162 @@ export function variantSyncClaimsCases(bound: { readonly storage: StorageAccess 
 				sku: null,
 			});
 			await expectClaimsTrue(h);
+		});
+
+		it("two concurrent deliveries of a bulk re-add do not invalidate each other's claim proofs into deferring sizes", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const keys = await seed(h, 6);
+			await h.store.applyVariantSync(save([], 2));
+
+			/** Park right before the Nth `getMany` on `sku_owners` (2nd = `#syncClaimsHold`). */
+			const parkNthBatchRead = (n: number) => {
+				let seen = 0;
+				let announce: (() => void) | undefined;
+				let releaseGate: (() => void) | undefined;
+				const arrived = new Promise<void>((resolve) => {
+					announce = resolve;
+				});
+				const gate = new Promise<void>((resolve) => {
+					releaseGate = resolve;
+				});
+				const raw = owners();
+				const getMany = raw.getMany?.bind(raw);
+				const collection = delegatingCollection(raw, {
+					...(getMany && {
+						async getMany(ids: string[]) {
+							seen++;
+							if (seen === n) {
+								announce?.();
+								await gate;
+							}
+							return getMany(ids);
+						},
+					}),
+				});
+				return {
+					collection,
+					arrived,
+					release() {
+						releaseGate?.();
+					},
+				};
+			};
+
+			// Delivery 1 renews all 6 claims (spending its full budget of 6) and parks right
+			// before `#syncClaimsHold`.
+			const hold1 = parkNthBatchRead(2);
+			const first = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, hold1.collection),
+			).store.applyVariantSync(save(keys, 3, { skuClaimBudget: keys.length }));
+			await hold1.arrived;
+
+			// Delivery 2 runs the same save while Delivery 1 is parked: it renews all 6 claims
+			// past Delivery 1's stamps (spending its own budget of 6) and parks right before its
+			// own `#syncClaimsHold`.
+			const hold2 = parkNthBatchRead(2);
+			const second = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, hold2.collection),
+			).store.applyVariantSync(save(keys, 3, { skuClaimBudget: keys.length }));
+			await hold2.arrived;
+
+			// Releasing Delivery 1 must let it commit all 6 sizes rather than evicting its held
+			// claims over Delivery 2's peer renewal and deferring the tail once out of budget.
+			hold1.release();
+			const firstResult = await first;
+			hold2.release();
+			const secondResult = await second;
+
+			expect(firstResult).toEqual({ deferred: [] });
+			expect(secondResult).toEqual({ deferred: [] });
+			expect(await liveSizes(h)).toEqual(whole(keys));
+			await expectClaimsTrue(h);
+		});
+
+		it("a retry that sees a peer delivery already renewed its claims adopts them without rewriting or deferring", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const keys = await seed(h, 6);
+			await h.store.applyVariantSync(save([], 2));
+
+			// Delivery 2 reads the product and all 6 initial claims, then parks right before
+			// its first guarded claim write on `s00`.
+			const parkedWrite = parkCall(owners(), onId(skuOf("s00"), isGuardedUpdate));
+			const countedOwners = countingCollection(parkedWrite.collection);
+			const second = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, countedOwners.collection),
+			).store.applyVariantSync(save(keys, 3, { skuClaimBudget: keys.length }));
+			await parkedWrite.arrived;
+
+			// Delivery 1 renews all 6 claims and parks right before its product commit, so all
+			// 6 sizes are still orphaned on the product document when Delivery 2 retries.
+			const parkedCommit = parkCall(products(), onId(pid, isUpdateWrite));
+			const first = later(
+				0,
+				withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, parkedCommit.collection),
+			).store.applyVariantSync(save(keys, 3, { skuClaimBudget: keys.length }));
+			await parkedCommit.arrived;
+
+			// Delivery 2's guarded write on `s00` fails once; on retry it observes every claim
+			// strictly past what it saw for this same orphaning, adopts them with zero further
+			// claim writes, and commits all 6 sizes.
+			parkedWrite.release();
+			expect(await second).toEqual({ deferred: [] });
+			expect(countedOwners.counts.of("updateIf")).toBe(1);
+
+			parkedCommit.release();
+			expect(await first).toEqual({ deferred: [] });
+			expect(await liveSizes(h)).toEqual(whole(keys));
+			await expectClaimsTrue(h);
+		});
+
+		it("a peer delivery adopting another delivery's renewed claim still defeats an earlier in-flight release", async () => {
+			const h = makeProductCommerceHarness(bound.storage);
+			const keys = await seed(h, 3);
+
+			// An earlier drop of `s01` commits the orphan and parks before releasing the claim.
+			const parkedRelease = parkCall(owners(), onId(skuOf("s01"), isUpdateWrite));
+			const dropping = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedRelease.collection),
+			).store.deactivateVariant(pid, "s01", idempotencyKey("drop-s01-peer"), at(2));
+			await parkedRelease.arrived;
+
+			// Delivery 1 reads the initial claim and parks right before its guarded write.
+			const parkedWrite = parkCall(owners(), onId(skuOf("s01"), isGuardedUpdate));
+			const first = later(
+				0,
+				withCollection(bound.storage, SKU_OWNERS_COLLECTION, parkedWrite.collection),
+			).store.applyVariantSync(save(keys, 3));
+			await parkedWrite.arrived;
+
+			// Delivery 2 renews the claim (moving its revision past the parked release) and
+			// parks before committing the product document.
+			const parkedCommit = parkCall(products(), onId(pid, isUpdateWrite));
+			const second = later(
+				0,
+				withCollection(bound.storage, PRODUCT_COMMERCE_COLLECTION, parkedCommit.collection),
+			).store.applyVariantSync(save(keys, 3));
+			await parkedCommit.arrived;
+
+			// Delivery 1 fails its guarded write, retries, adopts Delivery 2's renewal, and
+			// commits `s01` live before the parked release runs.
+			parkedWrite.release();
+			expect(await first).toEqual({ deferred: [] });
+			parkedRelease.release();
+			await dropping;
+			parkedCommit.release();
+			expect(await second).toEqual({ deferred: [] });
+
+			expect(await liveSizes(h)).toEqual(whole(keys));
+			await expectClaimsTrue(h);
+			await expect(
+				h.store.upsert(
+					{ productId: productId("rival-peer-release"), sku: sku(skuOf("s01")) },
+					idempotencyKey("rival-peer-release"),
+				),
+			).rejects.toBeInstanceOf(SkuConflictError);
 		});
 	});
 }
