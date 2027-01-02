@@ -174,6 +174,7 @@ import {
 	expireHoldsBatch,
 	expireOrdersBatch,
 	finishCancellationRestock,
+	finishReturnRestock,
 	idempotencyKey as toIdempotencyKey,
 	MAX_REPORT_RANGE_DAYS,
 	orderHoldingRedemption,
@@ -3310,7 +3311,7 @@ export function indexLayoutOf(layout: CommerceStorageLayout): string {
  * 1.5.0, or on the first non-GET plugin request of a new isolate, if sooner: every
  * storefront Otta call is a POST, reads included),
  * so a tick that finds a different one stored is on that deploy's day. That assumes a
- * build that finishes: under EmDash 1.5.x a full index sync is about 140 D1 queries,
+ * build that finishes: under EmDash 1.5.x a full index sync is about 141 D1 queries,
  * past Workers Free's 50 an invocation, so on Free it never does (DEPLOYMENT.md §5,
  * "EmDash's index sync cannot finish on Workers Free"; #692). A layout change on Free
  * then means a store on Workers Paid for the build, not a held day.
@@ -4381,6 +4382,21 @@ async function completeHoldIntents(
 				anomalies.push(...restocked.anomalies);
 				if (restocked.finished) completed++;
 			}
+			const returnOwed = (item.data.returns ?? []).some(
+				(recorded) => (recorded.restockPending ?? null) !== null,
+			);
+			if (returnOwed) {
+				const finished = await finishReturnRestock(
+					{
+						orderStore: stores.orderStore,
+						inventoryStore: stores.inventory,
+						logger: CONSOLE_LOGGER,
+					},
+					id,
+				);
+				if (finished.failure !== null) anomalies.push(`${item.data.orderId}:return-restock`);
+				if (finished.finished) completed++;
+			}
 			const lost = attempts.filter((attempt) => attempt.result.lost.length > 0);
 			if (lost.length === 0) return;
 			// HAZARD 2. The completers decided from a non-versioned read; re-read the
@@ -4491,6 +4507,9 @@ interface HoldIntentCostView {
 	readonly cancellation?: {
 		readonly restockPending?: { readonly lineIds: readonly unknown[] } | null;
 	} | null;
+	readonly returns?: ReadonlyArray<{
+		readonly restockPending?: { readonly lines: readonly unknown[] } | null;
+	}>;
 }
 interface HoldIntentCostIntent {
 	readonly reservationIds: readonly unknown[];
@@ -4510,6 +4529,10 @@ export function holdIntentCost(item: { data: HoldIntentCostView }): number {
 	}
 	const restock = item.data.cancellation?.restockPending ?? null;
 	if (restock !== null) calls += 6 * restock.lineIds.length + 4;
+	for (const recorded of item.data.returns ?? []) {
+		const pending = recorded.restockPending ?? null;
+		if (pending !== null) calls += 6 * pending.lines.length + 4;
+	}
 	return calls;
 }
 

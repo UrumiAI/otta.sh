@@ -421,6 +421,57 @@ export async function revokeDownloadAccess(
 	);
 }
 
+export interface RecordReturnInput {
+	orderId: string;
+	lines: Array<{ sku: string; quantity: number; restock: boolean }>;
+	refund?: { amountCents: number | "computed" };
+	reason?: string;
+	returnedBy?: string;
+	/** Per-submission nonce: two identical partial returns must not collapse. */
+	nonce: string;
+}
+
+export type RecordReturnOutcome =
+	| { kind: "failed"; reason: string | undefined }
+	| {
+			kind: "recorded";
+			duplicate: boolean;
+			fullyRefunded: boolean;
+			restockedUnits: number;
+			restockPending: boolean;
+			email: InlineEmailStatus | undefined;
+	  };
+
+export async function recordReturn(
+	client: AdminOrdersSurface,
+	input: RecordReturnInput,
+	operator: string | undefined,
+): Promise<RecordReturnOutcome> {
+	assertInput(nonBlank(input.orderId), "orderId is required");
+	assertInput(input.lines.length > 0, "at least one line is required");
+	assertInput(nonBlank(input.nonce), "nonce is required");
+	const returnedBy = (input.returnedBy ?? "").trim();
+	const result = await client.recordReturn(
+		input.orderId,
+		{
+			lines: input.lines,
+			...(input.refund !== undefined ? { refund: input.refund } : {}),
+			...(input.reason !== undefined ? { reason: input.reason } : {}),
+			returnedBy: returnedBy.length > 0 ? returnedBy : (operator ?? "admin"),
+		},
+		{ idempotencyKey: `admin-return:${input.orderId}:${input.nonce}` },
+	);
+	if (!result.ok) return { kind: "failed", reason: result.reason };
+	return {
+		kind: "recorded",
+		duplicate: result.duplicate,
+		fullyRefunded: result.fullyRefunded,
+		restockedUnits: result.restockedUnits,
+		restockPending: result.restockPending,
+		email: result.email,
+	};
+}
+
 export interface EndCustomerSessionsInput {
 	orderId: string;
 }

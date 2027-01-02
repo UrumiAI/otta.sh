@@ -88,6 +88,7 @@ import {
 	resolveUnverifiedRefund,
 	revokeDownloadAccess,
 	endCustomerSessions,
+	recordReturn,
 	transitionOrder,
 } from "./operations/index.js";
 import { readString, screenActions, startOfDay, type Notice } from "./scaffold/index.js";
@@ -112,6 +113,8 @@ const ACTION_RESOLVE_REFUND_VOIDED = ORDERS_ACTIONS.custom("resolve-refund-voide
 const ACTION_REVOKE_DOWNLOADS = ORDERS_ACTIONS.custom("revoke-downloads");
 /** End every session of the account this order resolves to (issue #827). */
 const ACTION_END_SESSIONS = ORDERS_ACTIONS.custom("end-sessions");
+/** Record returned items, restock, and optionally refund (issue #826). */
+const ACTION_RECORD_RETURN = ORDERS_ACTIONS.custom("record-return");
 
 /** `transition-<state>` — one DISTINCT verb per state, derived. */
 const transitionVerb = (state: string): string => `transition-${state}`;
@@ -1451,6 +1454,95 @@ function refundFailureNotice(reason: string | undefined, currency: string): Noti
 	}
 }
 
+const recordReturnAction: OrdersAction = async (client, payload, operator) => {
+	const orderId = readString(payload["orderId"]);
+	const nonce = (readString(payload["nonce"]) ?? "").trim();
+	const reason = (readString(payload["reason"]) ?? "").trim();
+	const returnedBy = (readString(payload["returnedBy"]) ?? "").trim();
+	const rawLines = payload["lines"];
+	if (
+		orderId === undefined ||
+		nonce.length === 0 ||
+		rawLines === undefined ||
+		rawLines.length === 0
+	) {
+		return applied(UNREADABLE);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawLines);
+	} catch {
+		return applied(UNREADABLE);
+	}
+	if (!Array.isArray(parsed) || parsed.length === 0) return applied(UNREADABLE);
+	const lines: Array<{ sku: string; quantity: number; restock: boolean }> = [];
+	for (const raw of parsed) {
+		if (raw === null || typeof raw !== "object") return applied(UNREADABLE);
+		const row = raw as Record<string, unknown>;
+		const sku = (readString(row["sku"]) ?? "").trim();
+		const quantity =
+			typeof row["quantity"] === "number" ? row["quantity"] : Number(row["quantity"]);
+		const restock = row["restock"] === true || row["restock"] === "true";
+		if (sku.length === 0 || !Number.isSafeInteger(quantity) || quantity <= 0) {
+			return applied(UNREADABLE);
+		}
+		lines.push({ sku, quantity, restock });
+	}
+	const refundFlag = payload["refund"];
+	const amountRaw = payload["refundAmountCents"];
+	let refund: { amountCents: number | "computed" } | undefined;
+	if (refundFlag === "true" || refundFlag === "computed") {
+		if (amountRaw === "computed" || amountRaw === undefined || amountRaw === "") {
+			refund = { amountCents: "computed" };
+		} else {
+			const amount = parseCents(amountRaw);
+			if (amount === null || amount <= 0) return applied(UNREADABLE);
+			refund = { amountCents: amount };
+		}
+	}
+	const outcome = await recordReturn(
+		client,
+		{
+			orderId,
+			lines,
+			nonce,
+			...(refund !== undefined ? { refund } : {}),
+			...(reason.length > 0 ? { reason } : {}),
+			...(returnedBy.length > 0 ? { returnedBy } : {}),
+		},
+		operator,
+	);
+	if (outcome.kind === "failed") {
+		return applied({
+			variant: "error",
+			title: "Return not recorded",
+			description:
+				outcome.reason === "RETURN_EXCEEDS_RETURNABLE"
+					? "That quantity is more than is still returnable on this order."
+					: outcome.reason === "NOT_RETURNABLE"
+						? "A return can be recorded only after the order has shipped."
+						: "The return could not be recorded. Reload and try again.",
+		});
+	}
+	if (outcome.duplicate) {
+		return applied({
+			variant: "default",
+			title: "Return already recorded",
+			description: "This return was already on the order. Nothing more was changed.",
+		});
+	}
+	const stock = outcome.restockPending
+		? " Some units are not back in stock yet; Otta will return them automatically."
+		: outcome.restockedUnits > 0
+			? ` ${String(outcome.restockedUnits)} unit${outcome.restockedUnits === 1 ? "" : "s"} returned to stock.`
+			: "";
+	return applied({
+		variant: "default",
+		title: outcome.fullyRefunded ? "Return recorded and order refunded" : "Return recorded",
+		description: `The returned items are on the order.${stock}${emailSentence(outcome.email)}`,
+	});
+};
+
 // -- dispatch -----------------------------------------------------------------
 
 /**
@@ -1472,6 +1564,7 @@ const ORDERS_ACTIONS_BY_ID: Readonly<Record<string, OrdersAction>> = {
 	[ACTION_RESOLVE_REFUND_VOIDED]: resolveUnverifiedRefundAction("voided"),
 	[ACTION_REVOKE_DOWNLOADS]: revokeDownloadsAction,
 	[ACTION_END_SESSIONS]: endSessionsAction,
+	[ACTION_RECORD_RETURN]: recordReturnAction,
 	// One handler per state, keyed by the SAME derived id the control uses.
 	...Object.fromEntries(
 		ORDER_STATES.map((state) => [

@@ -108,11 +108,15 @@ import {
 	ORDER_STATE_MACHINE,
 	orderHasEmailRecipient,
 	orderId as toOrderId,
+	sku as toSku,
 	orderNumber,
 	orderTaxRows,
 	providerCaptured,
 	readOrderTaxSnapshot,
 	recordFulfillment as recordFulfillmentUseCase,
+	recordReturn as recordReturnUseCase,
+	computedReturnRefundCents,
+	returnableQuantities,
 	refundOrder as refundOrderUseCase,
 	resolveReconciliation as resolveReconciliationUseCase,
 	resolveUnverifiedRefund as resolveUnverifiedRefundUseCase,
@@ -124,6 +128,7 @@ import {
 	currency as toCurrency,
 	type CancellationReason,
 	type Order,
+	type RecordReturnFailure,
 	type OrderCustomerContext,
 	type OrderListCursor,
 	type OrderListFilter,
@@ -181,6 +186,7 @@ import type {
 	OrderSummaryWire,
 	OrderTimelineWire,
 	RecordFulfillmentResult,
+	RecordReturnResult,
 	RefundOrderResult,
 	RefundsSummaryWire,
 	RefundWire,
@@ -1084,6 +1090,107 @@ export class InProcessAdminOrdersClient implements AdminOrdersSurface {
 		);
 		return { ok: true, revoked };
 	}
+
+	/** POST record a return (issue #826). */
+	async recordReturn(
+		orderId: string,
+		input: {
+			lines: Array<{ sku: string; quantity: number; restock: boolean }>;
+			refund?: { amountCents: number | "computed" };
+			reason?: string | null;
+			returnedBy: string;
+		},
+		opts: { idempotencyKey: string },
+	): Promise<RecordReturnResult> {
+		const deadline = this.#writeDeadline();
+		try {
+			requireIdToken("orderId", orderId);
+			requireBoundedText("returnedBy", input.returnedBy, 1, 200);
+			if (input.reason !== undefined && input.reason !== null) {
+				requireBoundedText("reason", input.reason, 0, 4000);
+			}
+			if (input.lines.length === 0) throw new CommerceInputError("lines", "required");
+			for (const line of input.lines) {
+				requireIdToken("sku", line.sku);
+				if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0) {
+					throw new CommerceInputError("quantity", "must be a positive integer");
+				}
+			}
+			if (input.refund !== undefined && input.refund.amountCents !== "computed") {
+				requireRefundAmount(input.refund.amountCents);
+			}
+		} catch (err) {
+			if (isCommerceInputError(err)) return { ok: false, status: 400, reason: "INVALID_INPUT" };
+			throw err;
+		}
+		if (opts.idempotencyKey.length === 0) {
+			return { ok: false, status: 400, reason: "MISSING_IDEMPOTENCY_KEY" };
+		}
+		const oid = toOrderId(orderId);
+		const order = await this.#stores.orderStore.getById(oid);
+		if (order === null) return { ok: false, status: 404, reason: "ORDER_NOT_FOUND" };
+		const gateway = this.#refundGatewayForOrder(order) ?? null;
+		const res = await recordReturnUseCase(
+			{
+				logger: CONSOLE_LOGGER,
+				orderStore: this.#stores.orderStore,
+				inventoryStore: this.#stores.inventory,
+				paymentEventStore: this.#stores.paymentEventStore,
+				clock: this.#stores.clock,
+				entitlementStore: this.#stores.entitlementStore,
+			},
+			gateway,
+			{
+				orderId: oid,
+				lines: input.lines.map((line) => ({
+					sku: toSku(line.sku),
+					quantity: line.quantity,
+					restock: line.restock,
+				})),
+				...(input.refund !== undefined
+					? {
+							refund: {
+								amount:
+									input.refund.amountCents === "computed"
+										? ("computed" as const)
+										: toCents(input.refund.amountCents),
+							},
+						}
+					: {}),
+				reason: input.reason ?? null,
+				returnedBy: input.returnedBy,
+				idempotencyKey: toIdempotencyKey(opts.idempotencyKey),
+			},
+		);
+		if (!res.ok) {
+			return {
+				ok: false,
+				status: returnFailureStatus(res.reason),
+				reason: res.refundFailure ?? res.reason,
+			};
+		}
+		const email =
+			res.refund === null
+				? undefined
+				: await this.#sendEmailsNow(
+						oid,
+						deadline,
+						(row) =>
+							res.fullyRefunded
+								? isStateRow(row, "refunded")
+								: row.notice?.kind === "refund-issued" && row.notice.refundId === res.refund?.id,
+						order,
+					);
+		return {
+			ok: true,
+			recorded: res.recorded,
+			duplicate: res.duplicate,
+			fullyRefunded: res.fullyRefunded,
+			restockedUnits: res.restockedUnits,
+			restockPending: res.restockPending,
+			...(email !== undefined ? { email } : {}),
+		};
+	}
 }
 
 /** An outbox row that is the STATE email for `state` — never a notice row, whatever
@@ -1222,6 +1329,35 @@ function toOrderDetailWire(order: Order, autoCancelAt: string | null): OrderDeta
 				...(taxStatus !== undefined ? { taxStatus } : {}),
 			};
 		}),
+		returns: (order.returns ?? []).map((recorded) => ({
+			id: recorded.id,
+			returnedAt: recorded.returnedAt,
+			returnedBy: recorded.returnedBy,
+			reason: recorded.reason,
+			lines: recorded.lines.map((line) => ({
+				sku: line.sku,
+				quantity: line.quantity,
+				restock: line.restock,
+			})),
+			refund:
+				recorded.refund === null
+					? null
+					: { amountCents: recorded.refund.amount, currency: recorded.refund.currency },
+			restocked: recorded.restocked,
+			...((recorded.restockPending ?? null) !== null ? { restockPending: true as const } : {}),
+		})),
+		returnable: order.lines.map((line) => {
+			const left = returnableQuantities(order).get(line.sku) ?? 0;
+			return {
+				sku: line.sku,
+				title: line.title,
+				quantity: line.quantity,
+				returnable: left,
+				fulfillmentKind: line.fulfillmentKind,
+				refundCents:
+					left > 0 ? computedReturnRefundCents(order, [{ sku: line.sku, quantity: left }]) : 0,
+			};
+		}),
 	};
 }
 
@@ -1347,6 +1483,22 @@ function toNoteWire(note: OrderNote): OrderNoteWire {
  *  capability / provider-divergence conflicts → 409; a definite provider
  *  rejection → 502; a transient transport failure → 503; the ambiguous timeout →
  *  409 (the caller must RE-CHECK before retrying, never auto-retry). */
+function returnFailureStatus(reason: RecordReturnFailure): 400 | 404 | 409 {
+	switch (reason) {
+		case "ORDER_NOT_FOUND":
+			return 404;
+		case "EMPTY_RETURNED_BY":
+		case "EMPTY_LINES":
+		case "INVALID_QUANTITY":
+		case "DUPLICATE_LINE":
+		case "UNKNOWN_SKU":
+		case "RESTOCK_NOT_PHYSICAL":
+			return 400;
+		default:
+			return 409;
+	}
+}
+
 function refundFailureStatus(reason: RefundOrderFailure): 400 | 404 | 409 | 502 | 503 {
 	switch (reason) {
 		case "ORDER_NOT_FOUND":

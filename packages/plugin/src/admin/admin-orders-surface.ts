@@ -164,6 +164,31 @@ export interface OrderDetailWire {
 	shippingAddress: OrderAddressWire | null;
 	totals: OrderTotalsWire;
 	lines: OrderLineWire[];
+	/** Merchant-recorded returns (issue #826). Absent on an older plugin. */
+	returns?: OrderReturnWire[];
+	/** Remaining returnable quantity and the computed refund for that quantity. */
+	returnable?: OrderReturnableLineWire[];
+}
+
+export interface OrderReturnWire {
+	id: string;
+	returnedAt: string;
+	returnedBy: string;
+	reason: string | null;
+	lines: Array<{ sku: string; quantity: number; restock: boolean }>;
+	refund: { amountCents: number; currency: string } | null;
+	restocked: boolean;
+	restockPending?: true;
+}
+
+export interface OrderReturnableLineWire {
+	sku: string;
+	title: string;
+	quantity: number;
+	returnable: number;
+	fulfillmentKind: string;
+	/** Computed refund for returning every remaining unit of this line. */
+	refundCents: number;
 }
 
 /** The list filter the console builds from its filter form. `states` is an OR set
@@ -803,4 +828,28 @@ export interface AdminOrdersSurface {
 	/** End every session of the account this order resolves to. The customer is
 	 *  taken from the order's own context, never from a caller-named id. */
 	endCustomerSessions(orderId: string): Promise<EndCustomerSessionsResult>;
+
+	/** Record a merchant-side return (issue #826): lines, optional restock, optional refund. */
+	recordReturn(
+		orderId: string,
+		input: {
+			lines: Array<{ sku: string; quantity: number; restock: boolean }>;
+			refund?: { amountCents: number | "computed" };
+			reason?: string | null;
+			returnedBy: string;
+		},
+		opts: { idempotencyKey: string },
+	): Promise<RecordReturnResult>;
 }
+
+export type RecordReturnResult =
+	| {
+			ok: true;
+			recorded: boolean;
+			duplicate: boolean;
+			fullyRefunded: boolean;
+			restockedUnits: number;
+			restockPending: boolean;
+			email?: InlineEmailStatus;
+	  }
+	| { ok: false; status: number; reason?: string };

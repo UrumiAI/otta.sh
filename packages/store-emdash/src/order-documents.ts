@@ -80,6 +80,7 @@ import type {
 	OrderCancellation,
 	OrderEventKind,
 	OrderFulfillment,
+	OrderReturn,
 	OrderNoticeInput,
 	RefundRetrySchedule,
 	PaymentIntentCancelOutcome,
@@ -128,6 +129,12 @@ export const PAYMENT_REFS_COLLECTION = "payment_refs";
  * re-minted.
  */
 export const REFUND_KEYS_COLLECTION = "refund_keys";
+
+/**
+ * Collection name: return idempotency key → the order that holds the return
+ * (issue #826). Every access is by document id, like `refund_keys`.
+ */
+export const RETURN_KEYS_COLLECTION = "return_keys";
 
 /**
  * Collection name: the derived by-sku index over the orders' FROZEN lines — one
@@ -217,6 +224,7 @@ export const ORDER_COLLECTIONS: Readonly<Record<string, OrderCollectionIndexDecl
 	[PAYMENT_REFS_COLLECTION]: {},
 	// Every access is by document id — the whole point of keying a claim by the key.
 	[REFUND_KEYS_COLLECTION]: {},
+	[RETURN_KEYS_COLLECTION]: {},
 	// The search's line-sku arm: an exact-lower equality on `sku`, ORDERED by the
 	// order's frozen `createdAt` so the arm takes its own keyset top `limit + 1`
 	// instead of resolving every pointer a sku ever collected. Declared as a
@@ -604,6 +612,9 @@ export interface OrderDoc {
 	fulfillment: OrderFulfillment | null;
 	/** The structured cancellation; it rides the guarded `→ cancelled` flip. */
 	cancellation: OrderCancellation | null;
+	/** Merchant-recorded returns (issue #826). Absent on documents written before
+	 *  returns existed — read as none. */
+	returns?: OrderReturn[];
 	createdAt: string;
 	updatedAt: string;
 }
@@ -846,7 +857,10 @@ export function isOutstanding(intent: HoldIntentDoc | null): boolean {
  * disagree with the fields it summarizes.
  */
 export function computeHoldsPendingAt(
-	doc: Pick<OrderDoc, "holdsAdopted" | "holdsCommitted" | "holdsReleased" | "cancellation">,
+	doc: Pick<
+		OrderDoc,
+		"holdsAdopted" | "holdsCommitted" | "holdsReleased" | "cancellation" | "returns"
+	>,
 ): string | null {
 	let earliest: string | null = null;
 	for (const intent of [doc.holdsAdopted, doc.holdsCommitted, doc.holdsReleased]) {
@@ -859,6 +873,12 @@ export function computeHoldsPendingAt(
 		// A flagged restock that keeps failing waits out its back-off (`retryAt`), so it
 		// sorts behind newer work instead of heading every scan.
 		const at = restock.retryAt ?? cancellation.cancelledAt;
+		if (earliest === null || at < earliest) earliest = at;
+	}
+	for (const recorded of doc.returns ?? []) {
+		const pending = recorded.restockPending ?? null;
+		if (pending === null) continue;
+		const at = pending.retryAt ?? recorded.returnedAt;
 		if (earliest === null || at < earliest) earliest = at;
 	}
 	return earliest;
@@ -904,6 +924,17 @@ export type RefundKeyDoc =
 /** The refund an idempotency key minted inside this order, if any. */
 export function findRefund(doc: OrderDoc, key: string): RefundEntryDoc | undefined {
 	return doc.refunds.find((refund) => refund.idempotencyKey === key);
+}
+
+/** `return_keys/{idempotencyKey}` — which order holds that return. */
+export interface ReturnKeyDoc {
+	orderId: string;
+	returnId: string;
+}
+
+/** The return an idempotency key minted inside this order, if any. */
+export function findReturn(doc: OrderDoc, key: string): OrderReturn | undefined {
+	return (doc.returns ?? []).find((recorded) => recorded.idempotencyKey === key);
 }
 
 /**

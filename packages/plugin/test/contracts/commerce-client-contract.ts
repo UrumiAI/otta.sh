@@ -4074,6 +4074,17 @@ export function adminOrdersProductsClientContract(tier: CommerceClientTier): voi
 							fulfillmentKind: "digital",
 						},
 					],
+					returns: [],
+					returnable: [
+						{
+							sku: "ADM-O-DETAIL",
+							title: "Detail",
+							quantity: 2,
+							returnable: 2,
+							fulfillmentKind: "digital",
+							refundCents: 5000,
+						},
+					],
 				},
 				// DERIVED, never re-listed: the domain's `adminNextStates` — the state
 				// machine's row for `pending` MINUS `paid` (only the payment provider's

@@ -149,6 +149,7 @@ import {
 	type Order,
 	type OrderEvent,
 	type OrderId,
+	type OrderReturn,
 	type OrderLine,
 	type OrderCustomerKey,
 	type OrderListCursor,
@@ -178,6 +179,11 @@ import {
 	type RefundStatus,
 	type RecordRefundInput,
 	type RecordRefundStoreResult,
+	type RecordReturnInput,
+	type RecordReturnStoreResult,
+	type CompleteReturnRestockInput,
+	type CompleteReturnRestockResult,
+	type AttachReturnRefundInput,
 	type RefundRecord,
 	type ReconciliationFlagGuard,
 	type ResolveReconciliationInput,
@@ -237,8 +243,11 @@ import {
 	outboxDueAt,
 	physicalReservationIds,
 	REFUND_KEYS_COLLECTION,
+	RETURN_KEYS_COLLECTION,
+	findReturn,
 	type RefundEntryDoc,
 	type RefundKeyDoc,
+	type ReturnKeyDoc,
 	searchKeyFor,
 } from "./order-documents.js";
 import type { ReportingRollupWriter } from "./reporting-documents.js";
@@ -431,6 +440,7 @@ export class EmdashOrderStore implements OrderStore {
 	readonly #keys: StorageCollection<OrderKeyDoc>;
 	readonly #paymentRefs: StorageCollection<PaymentRefDoc>;
 	readonly #refundKeys: StorageCollection<RefundKeyDoc>;
+	readonly #returnKeys: StorageCollection<ReturnKeyDoc>;
 	readonly #skuIndex: StorageCollection<OrderSkuIndexDoc>;
 	readonly #outboxKeys: StorageCollection<OutboxKeyDoc>;
 	readonly #inventory: InventoryStore;
@@ -447,6 +457,7 @@ export class EmdashOrderStore implements OrderStore {
 		this.#keys = collectionOf<OrderKeyDoc>(options.storage, ORDER_KEYS_COLLECTION);
 		this.#paymentRefs = collectionOf<PaymentRefDoc>(options.storage, PAYMENT_REFS_COLLECTION);
 		this.#refundKeys = collectionOf<RefundKeyDoc>(options.storage, REFUND_KEYS_COLLECTION);
+		this.#returnKeys = collectionOf<ReturnKeyDoc>(options.storage, RETURN_KEYS_COLLECTION);
 		this.#skuIndex = collectionOf<OrderSkuIndexDoc>(options.storage, ORDER_SKU_INDEX_COLLECTION);
 		this.#outboxKeys = collectionOf<OutboxKeyDoc>(options.storage, OUTBOX_KEYS_COLLECTION);
 		this.#inventory = options.inventory;
@@ -1578,6 +1589,160 @@ export class EmdashOrderStore implements OrderStore {
 			const written = await this.#orders.compareAndSet(orderId, current.revision, next);
 			return written.applied ? casDone(failures) : CAS_RETRY;
 		});
+	}
+
+	async getReturnByIdempotencyKey(
+		key: IdempotencyKey,
+	): Promise<{ orderId: OrderId; returned: OrderReturn } | null> {
+		const held = await this.#returnKeys.get(key);
+		if (held === null) return null;
+		const current = await this.#orders.get(held.orderId);
+		if (current === null) return null;
+		const returned = findReturn(normalizeOrderDoc(current), key);
+		if (returned === undefined) return null;
+		return { orderId: held.orderId as OrderId, returned };
+	}
+
+	async recordReturn(input: RecordReturnInput): Promise<RecordReturnStoreResult> {
+		const now = this.#clock.now().toISOString();
+		const claimed = await this.#returnKeys.compareAndSet(input.idempotencyKey, null, {
+			orderId: input.orderId,
+			returnId: this.#idGen.newId(),
+		});
+		if (!claimed.applied) {
+			const held = await this.#returnKeys.get(input.idempotencyKey);
+			if (held === null) return { outcome: "order_not_found", returned: null, order: null };
+			if (held.orderId !== input.orderId) {
+				return {
+					outcome: "key_reused",
+					returned: null,
+					order: await this.getById(input.orderId),
+				};
+			}
+			const existing = await this.getById(input.orderId);
+			const returned = existing?.returns?.find(
+				(row) => row.idempotencyKey === input.idempotencyKey,
+			);
+			if (returned !== undefined && existing !== null) {
+				return { outcome: "duplicate", returned, order: existing };
+			}
+		}
+		const held = await this.#returnKeys.get(input.idempotencyKey);
+		const returnId = held?.returnId ?? this.#idGen.newId();
+
+		const result = await this.#casOrder<Omit<RecordReturnStoreResult, "order">>(
+			"recordReturn",
+			async () => {
+				const current = await this.#orders.getVersioned(input.orderId);
+				if (current === null) {
+					return casDone({ outcome: "order_not_found" as const, returned: null });
+				}
+				const doc = normalizeOrderDoc(current.value);
+				const already = findReturn(doc, input.idempotencyKey);
+				if (already !== undefined) {
+					return casDone({ outcome: "duplicate" as const, returned: already });
+				}
+				if (doc.state !== "shipped" && doc.state !== "delivered" && doc.state !== "completed") {
+					return casDone({ outcome: "not_returnable" as const, returned: null });
+				}
+				const remaining = new Map<string, number>();
+				for (const item of doc.items) {
+					remaining.set(item.sku, (remaining.get(item.sku) ?? 0) + item.quantity);
+				}
+				for (const recorded of doc.returns ?? []) {
+					for (const line of recorded.lines) {
+						remaining.set(line.sku, (remaining.get(line.sku) ?? 0) - line.quantity);
+					}
+				}
+				const preparedLines: Array<{
+					lineId: string;
+					sku: (typeof input.lines)[number]["sku"];
+					quantity: number;
+					restock: boolean;
+				}> = [];
+				for (const line of input.lines) {
+					const item = doc.items.find((row) => row.sku === line.sku);
+					const left = remaining.get(line.sku) ?? 0;
+					if (item === undefined || line.quantity > left) {
+						return casDone({ outcome: "exceeds_returnable" as const, returned: null });
+					}
+					remaining.set(line.sku, left - line.quantity);
+					preparedLines.push({
+						lineId: item.id,
+						sku: line.sku,
+						quantity: line.quantity,
+						restock: line.restock,
+					});
+				}
+				const recorded = {
+					id: returnId,
+					idempotencyKey: input.idempotencyKey,
+					lines: preparedLines,
+					reason: input.reason,
+					returnedBy: input.returnedBy,
+					returnedAt: now,
+					refund: input.refund,
+					restocked: input.restockPending === null,
+					...(input.restockPending !== null ? { restockPending: input.restockPending } : {}),
+				};
+				const next: OrderDoc = {
+					...doc,
+					returns: [...(doc.returns ?? []), recorded],
+					updatedAt: now,
+				};
+				next.holdsPendingAt = computeHoldsPendingAt(next);
+				const written = await this.#orders.compareAndSet(input.orderId, current.revision, next);
+				return written.applied
+					? casDone({ outcome: "recorded" as const, returned: recorded })
+					: CAS_RETRY;
+			},
+		);
+		return { ...result, order: await this.getById(input.orderId) };
+	}
+
+	async completeReturnRestock(
+		input: CompleteReturnRestockInput,
+	): Promise<CompleteReturnRestockResult> {
+		const completed = await this.#casOrder<boolean>("completeReturnRestock", async () => {
+			const current = await this.#orders.getVersioned(input.orderId);
+			if (current === null) return casDone(false);
+			const doc = normalizeOrderDoc(current.value);
+			const returns = [...(doc.returns ?? [])];
+			const index = returns.findIndex(
+				(row) => (row.restockPending ?? null)?.idempotencyKey === input.idempotencyKey,
+			);
+			if (index < 0) return casDone(false);
+			const held = returns[index];
+			if (held === undefined) return casDone(false);
+			const { restockPending: _closed, ...rest } = held;
+			returns[index] = { ...rest, restocked: held.restocked || input.restocked };
+			const stamped = this.#clock.now().toISOString();
+			const next: OrderDoc = { ...doc, returns, updatedAt: stamped };
+			next.holdsPendingAt = computeHoldsPendingAt(next);
+			const written = await this.#orders.compareAndSet(input.orderId, current.revision, next);
+			return written.applied ? casDone(true) : CAS_RETRY;
+		});
+		return { completed, order: await this.getById(input.orderId) };
+	}
+
+	async attachReturnRefund(input: AttachReturnRefundInput): Promise<OrderReturn | null> {
+		const attached = await this.#casOrder<OrderReturn | null>("attachReturnRefund", async () => {
+			const current = await this.#orders.getVersioned(input.orderId);
+			if (current === null) return casDone(null);
+			const doc = normalizeOrderDoc(current.value);
+			const returns = [...(doc.returns ?? [])];
+			const index = returns.findIndex((row) => row.idempotencyKey === input.idempotencyKey);
+			if (index < 0) return casDone(null);
+			const held = returns[index];
+			if (held === undefined) return casDone(null);
+			if (held.refund !== null) return casDone(held);
+			returns[index] = { ...held, refund: { ...input.refund } };
+			const now = this.#clock.now().toISOString();
+			const next: OrderDoc = { ...doc, returns, updatedAt: now };
+			const written = await this.#orders.compareAndSet(input.orderId, current.revision, next);
+			return written.applied ? casDone(returns[index] ?? null) : CAS_RETRY;
+		});
+		return attached;
 	}
 
 	// -- lists, search, counts, the customer view, guest linking ---------------
@@ -3616,6 +3781,7 @@ function toOrder(doc: OrderDoc): Order {
 		reconciliationResolution: doc.reconciliationResolution,
 		fulfillment: doc.fulfillment,
 		cancellation: doc.cancellation,
+		returns: doc.returns ?? [],
 	};
 }
 

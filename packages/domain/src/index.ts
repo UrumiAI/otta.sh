@@ -314,6 +314,11 @@ export type {
 	RecordPaymentIntentInput,
 	RecordRefundInput,
 	RecordRefundStoreResult,
+	RecordReturnInput,
+	RecordReturnStoreResult,
+	CompleteReturnRestockInput,
+	CompleteReturnRestockResult,
+	AttachReturnRefundInput,
 	FinalizeRefundInput,
 	FinalizeRefundStoreResult,
 	RefundKind,
@@ -507,6 +512,9 @@ export type {
 	OrderCancellation,
 	OrderFulfillment,
 	OrderLine,
+	OrderReturn,
+	OrderReturnLine,
+	ReturnRestockPending,
 	OrderNotice,
 	OrderTotals,
 	PaymentMethod,
@@ -622,6 +630,18 @@ export {
 	type CancelOrderFailure,
 	type CancelOrderOutcome,
 } from "./orders/cancel-order.js";
+export {
+	recordReturn,
+	finishReturnRestock,
+	RETURNABLE_ORDER_STATES,
+	type RecordReturnCommand,
+	type RecordReturnDeps,
+	type RecordReturnFailure,
+	type RecordReturnOutcome,
+	type RecordReturnLineInput,
+	type FinishReturnRestockOutcome,
+} from "./orders/record-return.js";
+export { computedReturnRefundCents, returnableQuantities } from "./orders/return-refund-amount.js";
 export {
 	DEFAULT_RECENT_ORDERS_LIMIT,
 	getOrderCustomerContext,

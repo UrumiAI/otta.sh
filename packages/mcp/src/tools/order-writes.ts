@@ -20,6 +20,7 @@ import {
 	resolveUnverifiedRefund,
 	revokeDownloadAccess,
 	endCustomerSessions,
+	recordReturn,
 	transitionOrder,
 } from "@urumi.ai/otta-plugin";
 import { z } from "zod";
@@ -410,6 +411,68 @@ export const ORDER_WRITE_TOOLS = [
 			);
 			if (!result.ok) return refuse(result, "REVOKE_FAILED", "Download access was not revoked.");
 			return { status: result.revoked ? "revoked" : "unchanged" };
+		},
+	}),
+	defineTool({
+		name: "orders_record_return",
+		description:
+			"Record a return on a shipped, delivered or completed order: which units came back, whether each line goes back into stock, and optionally a refund through the order's payment method. Retrying with the same idempotencyKey never restocks or refunds twice. Returning more than the remaining returnable quantity fails RETURN_EXCEEDS_RETURNABLE.",
+		destructive: true,
+		input: z
+			.object({
+				orderId: orderIdInput,
+				lines: z
+					.array(
+						z
+							.object({
+								sku: z.string().min(1),
+								quantity: z.number().int().positive(),
+								restock: z.boolean(),
+							})
+							.strict(),
+					)
+					.min(1),
+				refund: z
+					.union([z.literal("computed"), z.number().int().positive()])
+					.optional()
+					.describe('Refund amount in minor units, or "computed" for the returned lines.'),
+				reason: z.string().max(4000).optional(),
+				idempotencyKey: z
+					.string()
+					.min(1)
+					.describe("A key unique to this return. Retry with the same key."),
+			})
+			.strict(),
+		async run({ clients, input, operator }) {
+			const outcome = await operate(() =>
+				recordReturn(
+					clients.orders,
+					{
+						orderId: input.orderId,
+						lines: input.lines,
+						nonce: input.idempotencyKey,
+						...(input.refund === undefined
+							? {}
+							: {
+									refund: {
+										amountCents: input.refund === "computed" ? "computed" : input.refund,
+									},
+								}),
+						...(input.reason === undefined ? {} : { reason: input.reason }),
+					},
+					operator,
+				),
+			);
+			if (outcome.kind === "failed") {
+				return toolFailure(outcome.reason ?? "RETURN_FAILED", "The return was not recorded.");
+			}
+			return defined({
+				status: outcome.duplicate ? "unchanged" : "recorded",
+				fullyRefunded: outcome.fullyRefunded,
+				restockedUnits: outcome.restockedUnits,
+				...(outcome.restockPending ? { restockPending: true } : {}),
+				email: outcome.email,
+			});
 		},
 	}),
 	defineTool({

@@ -626,6 +626,10 @@ describeEachDialect("order flow", (ctx) => {
 			completeCancellationRestock: (i) => h.store.completeCancellationRestock(i),
 			recordCancellationRestockFailure: (id, key, opts) =>
 				h.store.recordCancellationRestockFailure(id, key, opts),
+			getReturnByIdempotencyKey: (k) => h.store.getReturnByIdempotencyKey(k),
+			recordReturn: (i) => h.store.recordReturn(i),
+			completeReturnRestock: (i) => h.store.completeReturnRestock(i),
+			attachReturnRefund: (i) => h.store.attachReturnRefund(i),
 			transition: (i) => h.store.transition(i),
 			listForCustomer: (c) => h.store.listForCustomer(c),
 			listEventsForOrder: (id) => h.store.listEventsForOrder(id),

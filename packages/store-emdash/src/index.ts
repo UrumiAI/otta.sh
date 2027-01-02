@@ -140,6 +140,7 @@ export {
 	PAYMENT_REFS_COLLECTION,
 	physicalReservationIds,
 	REFUND_KEYS_COLLECTION,
+	RETURN_KEYS_COLLECTION,
 	searchKeyFor,
 	type HoldIntentDoc,
 	type OrderCollectionIndexDeclaration,
@@ -156,6 +157,7 @@ export {
 	type PaymentRefDoc,
 	type RefundEntryDoc,
 	type RefundKeyDoc,
+	type ReturnKeyDoc,
 } from "./order-documents.js";
 export {
 	adjustClaimId,

@@ -83,6 +83,7 @@ function surface(state: string, email: InlineEmailStatus | undefined): AdminOrde
 		resolveUnverifiedRefund: refuse("resolveUnverifiedRefund"),
 		revokeDownloadAccess: refuse("revokeDownloadAccess"),
 		endCustomerSessions: refuse("endCustomerSessions"),
+		recordReturn: refuse("recordReturn"),
 	};
 }
 
