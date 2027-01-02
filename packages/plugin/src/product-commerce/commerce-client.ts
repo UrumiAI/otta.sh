@@ -449,7 +449,8 @@ export interface CommerceClient {
 	/**
 	 * The storefront header's two facts, as cheaply as they can be known: the
 	 * cart's state and unit count (ONE cart-document read — no hold expiry, no
-	 * price join) and whether the session is live (ONE session-document read — no
+	 * price join) and whether the session is live (ONE session-document read and
+	 * that customer's bulk-revoke watermark — no
 	 * customer read, and never who). Either input absent or unusable ⇒ `null` /
 	 * `false` without a read. Read-only.
 	 */
@@ -490,6 +491,12 @@ export interface CommerceClient {
 	requestLoginLink(email: string, options?: { verifyPageUrl?: string }): Promise<{ ok: true }>;
 	verifyLogin(challengeId: string, token: string): Promise<LoginVerifyResult>;
 	logout(sessionToken: string): Promise<void>;
+	/**
+	 * End every session of the customer this token names, including this one.
+	 * An unknown or unusable token is a no-op. Identity comes from the session,
+	 * never from a caller-named customer id.
+	 */
+	logoutEverywhere(sessionToken: string): Promise<void>;
 	listMyOrders(sessionToken: string): Promise<AuthedResult<{ orders: OrderSummaryWire[] }>>;
 	getMyOrder(
 		sessionToken: string,

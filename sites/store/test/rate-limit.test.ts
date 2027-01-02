@@ -239,6 +239,7 @@ describe("the protected route table", () => {
 		).toBeNull();
 		for (const route of [
 			"/account/logout",
+			"/account/logout-everywhere",
 			"/webhooks/stripe",
 			"/otta-admin/downloads/[productId]",
 		]) {

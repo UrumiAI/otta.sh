@@ -48,6 +48,7 @@ import {
 	ACCOUNT_LOGIN_REQUEST_ROUTE,
 	ACCOUNT_LOGIN_VERIFY_ROUTE,
 	ACCOUNT_LOGOUT_ROUTE,
+	ACCOUNT_LOGOUT_EVERYWHERE_ROUTE,
 	ACCOUNT_ME_ROUTE,
 	ACCOUNT_ORDER_ROUTE,
 	ACCOUNT_ORDERS_ROUTE,
@@ -145,6 +146,10 @@ export const PLUGIN_ROUTES: ReadonlyMap<string, RateLimitClass> = new Map([
 export const RATE_LIMIT_EXEMPT_SITE_ROUTES: ReadonlyMap<string, string> = new Map([
 	["/account/logout", "ends the caller's own session; mints nothing, sends nothing"],
 	[
+		"/account/logout-everywhere",
+		"ends every session of the caller's own customer; mints nothing, sends nothing",
+	],
+	[
 		"/webhooks/stripe",
 		"Stripe-signed server-to-server delivery; refusing one could leave a paid order unsettled",
 	],
@@ -167,6 +172,7 @@ export const RATE_LIMIT_EXEMPT_PLUGIN_ROUTES: ReadonlyMap<string, string> = new 
 	[ACCOUNT_ORDER_ROUTE, "answers only for a valid session token"],
 	[ACCOUNT_ADDRESSES_ROUTE, "answers only for a valid session token"],
 	[ACCOUNT_LOGOUT_ROUTE, "ends the caller's own session"],
+	[ACCOUNT_LOGOUT_EVERYWHERE_ROUTE, "ends every session of the caller's own customer"],
 	[ACCOUNT_ME_ROUTE, "answers only for a valid session token"],
 ]);
 

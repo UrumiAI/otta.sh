@@ -25,6 +25,7 @@ import {
 	ACCOUNT_LOGIN_REQUEST_ROUTE,
 	ACCOUNT_LOGIN_VERIFY_ROUTE,
 	ACCOUNT_LOGOUT_ROUTE,
+	ACCOUNT_LOGOUT_EVERYWHERE_ROUTE,
 	ACCOUNT_ME_ROUTE,
 	ACCOUNT_ORDER_ROUTE,
 	ACCOUNT_ORDERS_ROUTE,
@@ -62,6 +63,7 @@ import { GET as ACCOUNT_INDEX_GET } from "../src/pages/account/index.js";
 import { keepPrivate } from "../src/lib/no-store.js";
 import { POST as LOGIN_REQUEST_POST } from "../src/pages/account/login/request.js";
 import { POST as LOGOUT_POST } from "../src/pages/account/logout.js";
+import { POST as LOGOUT_EVERYWHERE_POST } from "../src/pages/account/logout-everywhere.js";
 import { POST as VERIFY_CONFIRM_POST } from "../src/pages/account/verify/confirm.js";
 import { splitAstro, templateOf } from "./astro-source.js";
 import { viewCases } from "./theme-views.js";
@@ -451,6 +453,41 @@ describe("POST /account/logout", () => {
 		const { context } = makeContext("/account/logout", {}, handler);
 		expect(location(await LOGOUT_POST(context))).toBe("/?signed-out=1");
 		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("POST /account/logout-everywhere", () => {
+	const LOGGED_OUT = {
+		ok: true,
+		clearCookie: { name: SESSION_COOKIE_NAME, path: "/" },
+		redirectTo: "/",
+	};
+
+	test("a cross-origin POST is 403 and leaves the sessions alone", async () => {
+		const { handler, calls } = makeHandler({ [ACCOUNT_LOGOUT_EVERYWHERE_ROUTE]: LOGGED_OUT });
+		const { context, cookieOps } = makeContext("/account/logout-everywhere", {}, handler, {
+			origin: "https://evil.example",
+			session: "sess-1",
+		});
+		expect((await serve(onRequest, context, LOGOUT_EVERYWHERE_POST)).status).toBe(403);
+		expect(calls).toHaveLength(0);
+		expect(cookieOps).toHaveLength(0);
+	});
+
+	test("revokes every session through the plugin, clears the cookie and goes home", async () => {
+		const { handler, calls } = makeHandler({ [ACCOUNT_LOGOUT_EVERYWHERE_ROUTE]: LOGGED_OUT });
+		const { context, cookieOps } = makeContext("/account/logout-everywhere", {}, handler, {
+			session: "sess-1",
+		});
+		const response = await LOGOUT_EVERYWHERE_POST(context);
+		expect(response.status).toBe(303);
+		expect(location(response)).toBe("/?signed-out=1");
+		expect(calls).toEqual([
+			{ route: ACCOUNT_LOGOUT_EVERYWHERE_ROUTE, body: { sessionToken: "sess-1" } },
+		]);
+		expect(cookieOps).toEqual([
+			{ op: "delete", name: SESSION_COOKIE_NAME, options: { path: "/" } },
+		]);
 	});
 });
 

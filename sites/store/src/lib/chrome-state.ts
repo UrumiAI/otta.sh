@@ -5,7 +5,8 @@
  *
  * COST. It is asked on every uncached page a shopper with a cart or a session
  * loads, so it is ONE dispatch of the lean `storefront/shopper-state` route — at
- * most one cart-document read and one session-document read on the plugin side,
+ * most one cart-document read, one session-document read and that customer's
+ * bulk-revoke watermark on the plugin side,
  * no price join, no customer read — and dispatched ONCE, without the BUSY retry.
  * Not the full cart read (`storefront/cart/read`) and not `account/me`.
  *

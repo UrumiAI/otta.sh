@@ -20,8 +20,8 @@
  * THE RESULT. A full sync costs `1 + collections + 2 × indexes` (+2 per tracked
  * index no longer declared): one `SELECT` per collection for its tracked indexes,
  * then a `CREATE INDEX IF NOT EXISTS` and an upsert per declared index, whether or
- * not the index already exists. For Otta's 38 collections and 50 indexes that is
- * 139 queries (142 with the MCP add-on), well past Workers Free's 50 D1 queries
+ * not the index already exists. For Otta's 39 collections and 50 indexes that is
+ * 140 queries (143 with the MCP add-on), well past Workers Free's 50 D1 queries
  * per invocation, so on Free it can never finish: each attempt starts again at
  * the first collection. With nothing changed the check is one query.
  *
@@ -283,16 +283,16 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		);
 	});
 
-	test("Otta declares 38 collections and 50 indexes (51 and 39 with the MCP add-on)", () => {
-		expect(Object.keys(COMMERCE()).length).toBe(38);
-		expect(fullSyncQueries(COMMERCE())).toBe(1 + 38 + 2 * 50);
-		expect(Object.keys(WITH_MCP()).length).toBe(39);
-		expect(fullSyncQueries(WITH_MCP())).toBe(1 + 39 + 2 * 51);
+	test("Otta declares 39 collections and 50 indexes (51 and 40 with the MCP add-on)", () => {
+		expect(Object.keys(COMMERCE()).length).toBe(39);
+		expect(fullSyncQueries(COMMERCE())).toBe(1 + 39 + 2 * 50);
+		expect(Object.keys(WITH_MCP()).length).toBe(40);
+		expect(fullSyncQueries(WITH_MCP())).toBe(1 + 40 + 2 * 51);
 	});
 
 	test.each([
-		["commerce", COMMERCE, 139],
-		["commerce + MCP audit", WITH_MCP, 142],
+		["commerce", COMMERCE, 140],
+		["commerce + MCP audit", WITH_MCP, 143],
 	])(
 		"a full sync of the %s layout is %i queries, past Workers Free's 50",
 		async (_label, layout, queries) => {
@@ -310,7 +310,7 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		},
 	);
 
-	test("a release that adds one index re-syncs everything: 141 queries", async () => {
+	test("a release that adds one index re-syncs everything: 142 queries", async () => {
 		const db = await freshDb();
 		await firstNonGetRequest(db, COMMERCE());
 		const changed = COMMERCE();
@@ -318,10 +318,10 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		const request = invocation(db);
 		expect(await firstNonGetRequest(request.db, changed)).toBe(true);
 		expect(request.sent()).toBe(fullSyncQueries(changed));
-		expect(request.sent()).toBe(141);
+		expect(request.sent()).toBe(142);
 	});
 
-	test("a release that drops one index re-syncs everything: 139 queries", async () => {
+	test("a release that drops one index re-syncs everything: 140 queries", async () => {
 		const db = await freshDb();
 		await firstNonGetRequest(db, COMMERCE());
 		const changed = COMMERCE();
@@ -330,7 +330,7 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		expect(await firstNonGetRequest(request.db, changed)).toBe(true);
 		// One index fewer to create (-2), one orphan to drop and untrack (+2).
 		expect(request.sent()).toBe(fullSyncQueries(changed) + 2);
-		expect(request.sent()).toBe(139);
+		expect(request.sent()).toBe(140);
 	});
 
 	test("capped at 50 queries an invocation, the sync never finishes: every attempt restarts", async () => {
@@ -373,7 +373,7 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 		// Uncapped (Workers Paid), the same request re-syncs everything, not one query...
 		const paid = invocation(db);
 		expect(await firstNonGetRequest(paid.db, COMMERCE())).toBe(true);
-		expect(paid.sent()).toBe(139);
+		expect(paid.sent()).toBe(140);
 		expect(await trackedIndexes(db)).toBe(50);
 
 		// ...after which the check is one query again, so the store can go back to Free.
@@ -415,7 +415,7 @@ describe("EmDash 1.5.0's storage-index sync, in D1 queries, for Otta's layout", 
 			const paid = invocation(db);
 			expect(await firstNonGetRequest(paid.db, COMMERCE())).toBe(true);
 			expect(paid.sent()).toBe(fullSyncQueries(COMMERCE()) + 2 * 3);
-			expect(paid.sent()).toBe(145);
+			expect(paid.sent()).toBe(146);
 			const after = invocation(db, FREE_D1_QUERIES_PER_INVOCATION);
 			expect(await firstNonGetRequest(after.db, COMMERCE())).toBe(true);
 			expect(after.sent()).toBe(1);

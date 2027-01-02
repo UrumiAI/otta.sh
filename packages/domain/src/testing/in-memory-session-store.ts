@@ -1,7 +1,12 @@
 import type { CustomerId } from "../money/ids.js";
 import type { Clock } from "../ports/clock.js";
 import type { IdGen } from "../ports/id-gen.js";
-import type { Session, SessionStore, SessionSummary } from "../ports/session-store.js";
+import type {
+	RevokeAllForCustomerOptions,
+	Session,
+	SessionStore,
+	SessionSummary,
+} from "../ports/session-store.js";
 
 interface StoredSession {
 	id: string;
@@ -10,6 +15,13 @@ interface StoredSession {
 	createdAt: string;
 	expiresAt: string;
 	revokedAt: string | null;
+	generation: number;
+}
+
+interface CustomerRevocation {
+	generation: number;
+	revokedAt: string;
+	exceptToken: string | null;
 }
 
 /** Descending code-unit string comparison (`>` first) — mirrors the SQL
@@ -34,6 +46,7 @@ export class InMemorySessionStore implements SessionStore {
 	#clock: Clock;
 	#ttlMs: number;
 	#byToken = new Map<string, StoredSession>();
+	#revocations = new Map<CustomerId, CustomerRevocation>();
 
 	constructor(options: { idGen: IdGen; clock: Clock; ttlMs?: number }) {
 		this.#idGen = options.idGen;
@@ -52,20 +65,45 @@ export class InMemorySessionStore implements SessionStore {
 			createdAt: now.toISOString(),
 			expiresAt,
 			revokedAt: null,
+			generation: this.#revocations.get(customerId)?.generation ?? 0,
 		});
 		return { token, expiresAt };
 	}
 
 	async validate(token: string): Promise<CustomerId | null> {
 		const s = this.#byToken.get(token);
-		if (s === undefined || s.revokedAt !== null) return null;
-		if (s.expiresAt <= this.#clock.now().toISOString()) return null; // expired
+		if (s === undefined || !this.#isLive(s)) return null;
 		return s.customerId;
 	}
 
 	async revoke(token: string): Promise<void> {
 		const s = this.#byToken.get(token);
 		if (s !== undefined && s.revokedAt === null) s.revokedAt = this.#clock.now().toISOString();
+	}
+
+	async revokeAllForCustomer(
+		customerId: CustomerId,
+		options?: RevokeAllForCustomerOptions,
+	): Promise<number> {
+		const exceptToken = options?.exceptToken;
+		const except =
+			exceptToken !== undefined && this.#byToken.get(exceptToken)?.customerId === customerId
+				? exceptToken
+				: null;
+		let revoked = 0;
+		for (const session of this.#byToken.values()) {
+			if (session.customerId !== customerId) continue;
+			if (!this.#isLive(session)) continue;
+			if (except !== null && session.token === except) continue;
+			revoked += 1;
+		}
+		const previous = this.#revocations.get(customerId);
+		this.#revocations.set(customerId, {
+			generation: (previous?.generation ?? 0) + 1,
+			revokedAt: this.#clock.now().toISOString(),
+			exceptToken: except,
+		});
+		return revoked;
 	}
 
 	async listForCustomer(customerId: CustomerId): Promise<SessionSummary[]> {
@@ -83,7 +121,25 @@ export class InMemorySessionStore implements SessionStore {
 				id: s.id,
 				createdAt: s.createdAt,
 				expiresAt: s.expiresAt,
-				revokedAt: s.revokedAt,
+				revokedAt: this.#summaryRevokedAt(s),
 			}));
+	}
+
+	#isLive(session: StoredSession): boolean {
+		if (session.revokedAt !== null) return false;
+		if (session.expiresAt <= this.#clock.now().toISOString()) return false;
+		const revocation = this.#revocations.get(session.customerId);
+		if (revocation === undefined) return true;
+		if (session.generation === revocation.generation) return true;
+		return revocation.exceptToken !== null && session.token === revocation.exceptToken;
+	}
+
+	#summaryRevokedAt(session: StoredSession): string | null {
+		if (session.revokedAt !== null) return session.revokedAt;
+		const revocation = this.#revocations.get(session.customerId);
+		if (revocation === undefined) return null;
+		if (session.generation === revocation.generation) return null;
+		if (revocation.exceptToken !== null && session.token === revocation.exceptToken) return null;
+		return revocation.revokedAt;
 	}
 }

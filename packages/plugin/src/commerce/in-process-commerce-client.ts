@@ -1159,6 +1159,14 @@ export class InProcessCommerceClient implements CommerceClient {
 		await this.#stores.sessionStore.revoke(sessionToken);
 	}
 
+	/** End every session of the customer this token names, including this one.
+	 *  An unknown token is a no-op — the same uniform answer as `logout`. */
+	async logoutEverywhere(sessionToken: string): Promise<void> {
+		const customerId = await this.#stores.sessionStore.validate(sessionToken);
+		if (customerId === null) return;
+		await this.#stores.sessionStore.revokeAllForCustomer(customerId);
+	}
+
 	/** Newest first, and including the guest orders placed under the session's
 	 *  own email: the session proves that inbox, so they are claimed here as the
 	 *  sign-in would (`listCustomerOrders`, which states the cost; ADR-0004 as

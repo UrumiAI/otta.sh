@@ -6,8 +6,9 @@
  * loads, so its cost is the point (review: Workers Free allows 50 D1 queries per
  * invocation). The full cart read is the wrong tool — it builds the client
  * (payment-gateway kv reads), expires holds and joins live prices. This route is
- * at most ONE cart-document read and ONE session-document read, no kv, no
- * customer read, no price join — and these cases count the reads.
+ * at most ONE cart-document read, ONE session-document read, and that
+ * customer's bulk-revoke watermark, no kv, no customer read, no price join —
+ * and these cases count the reads.
  */
 import { afterAll, beforeEach, describe, expect, test } from "vitest";
 import {
@@ -139,12 +140,14 @@ describe("storefront/shopper-state — what the header draws", () => {
 });
 
 describe("storefront/shopper-state — what it costs (pinned)", () => {
-	test("cart + session: exactly one cart-document read and one session-document read; no kv, no customer, no prices", async () => {
+	test("cart + session: one cart-document read, one session-document read, and the customer's bulk-revoke watermark; no kv, no customer, no prices", async () => {
 		const cartId = await cartWithUnits(2);
 		const sessionToken = await liveSession();
 		const { ctx, ops } = countingCtx();
 		await ask({ cartId, sessionToken }, ctx);
-		expect(ops.toSorted()).toEqual(["carts.get", "sessions.get"].toSorted());
+		expect(ops.toSorted()).toEqual(
+			["carts.get", "sessions.get", "session_revocations.get"].toSorted(),
+		);
 	});
 
 	test("no cookies' worth of input: no read at all", async () => {

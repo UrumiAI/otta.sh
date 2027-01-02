@@ -27,7 +27,7 @@ deploys it to your Cloudflare account as one Worker. On `0.2.0` (EmDash 1.3.1) i
 **Workers Free** (R2 still needs a payment method on the Cloudflare account). On a release built on
 EmDash 1.5.x, a new store's first boot needs **Workers Paid**, by our reading of EmDash's source
 and a local measurement not yet confirmed on a real account: EmDash's storage-index sync takes about
-139 D1 queries, past Free's 50 a request, and until it finishes every Otta request answers 503. Once
+140 D1 queries, past Free's 50 a request, and until it finishes every Otta request answers 503. Once
 it has run, the store can go back to Free ([DEPLOYMENT.md](./DEPLOYMENT.md) §5, "EmDash's index
 sync cannot finish on Workers Free"). It creates the D1 database, the two R2 buckets (public
 media, private downloads), the KV namespace for admin sessions, the image binding, two rate limits

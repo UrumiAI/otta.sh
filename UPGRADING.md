@@ -405,7 +405,7 @@ releasing an order's coupon uses stops reading every redemption in the store (#6
 
 EmDash 1.5.x checks the indexes it tracks against Otta's declared names before the first
 state-changing Otta request of each new isolate. A name it does not track starts a full
-re-sync of every Otta index, about 145 D1 queries, and that request waits for it. On Workers
+re-sync of every Otta index, about 146 D1 queries, and that request waits for it. On Workers
 Free (50 queries a request) the re-sync is cut off long before it reaches `coupon_redemptions`,
 so it never converges, and every Otta request answers `503 STORAGE_INDEXES_NOT_READY` until the
 three new names are tracked. Take ONE of these routes. Count Otta's tracked indexes first
@@ -570,7 +570,7 @@ not rolling, upgrade for `092` when sandboxed `ctx.kv` values exist
    also turns on `mcp: true` declares **51** (the audit log's index, under the same plugin id).
    **Otta `0.3.0` renames three of them** (on `coupon_redemptions`, #652), and 1.5.0's index check
    compares index NAMES, so the first Otta request after this bump re-syncs every index Otta
-   declares, about 145 D1 queries, **whatever the count**. On Workers Paid that finishes on the
+   declares, about 146 D1 queries, **whatever the count**. On Workers Paid that finishes on the
    first request and the store needs nothing more. **On Workers Free (cap: 50 queries a request) it
    never finishes:** each attempt is cut off around the 50th query, long before the sync reaches
    `coupon_redemptions`, so nothing it tracks changes and the next attempt fails the same way.

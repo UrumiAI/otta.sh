@@ -146,13 +146,19 @@ const WRITE_TOOLS = [
 	"orders_resolve_reconciliation",
 	"orders_add_note",
 	"orders_revoke_download_access",
+	"orders_end_customer_sessions",
 ];
 
 test("the order write tools are in the table; cancel, refund and revoke are destructive", () => {
 	const byName = new Map(OTTA_MCP_TOOLS.map((t) => [t.name, t]));
 	for (const name of WRITE_TOOLS) expect(byName.has(name), name).toBe(true);
 	const destructive = WRITE_TOOLS.filter((n) => byName.get(n)?.destructive === true);
-	expect(destructive).toEqual(["orders_cancel", "orders_refund", "orders_revoke_download_access"]);
+	expect(destructive).toEqual([
+		"orders_cancel",
+		"orders_refund",
+		"orders_revoke_download_access",
+		"orders_end_customer_sessions",
+	]);
 	expect(byName.get("orders_refund")?.description).toContain(
 		"Pass refundedSoFarCents exactly as orders_get returned it. Retrying with identical arguments is safe and never refunds twice.",
 	);

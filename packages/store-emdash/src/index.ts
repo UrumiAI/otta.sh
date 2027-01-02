@@ -343,6 +343,7 @@ export {
 	normalizeSessionDoc,
 	normalizeThrottleDoc,
 	SESSIONS_COLLECTION,
+	SESSION_REVOCATIONS_COLLECTION,
 	sortAddresses,
 	sortSessionHistory,
 	toAddress,
@@ -360,6 +361,7 @@ export {
 	type CustomerEmailDoc,
 	type IdentityCollectionIndexDeclaration,
 	type SessionDoc,
+	type SessionRevocationDoc,
 } from "./identity-documents.js";
 export {
 	ChallengeIdCollisionError,

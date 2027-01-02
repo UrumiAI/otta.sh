@@ -19,11 +19,18 @@
  * is the exact scope of the SQL's `SET revoked_at = :now WHERE token_hash = :hash
  * AND revoked_at IS NULL` — including its idempotence: a second revoke, or a revoke
  * of a token that was never issued, writes nothing and raises nothing.
+ *
+ * Bulk revoke (`revokeAllForCustomer`) writes ONE watermark document per customer
+ * and bumps its generation. Sessions minted afterwards carry the new generation;
+ * older ones fail `validate` unless they are the excepted token. That is one
+ * compare-and-set, not a per-session loop, so a customer with many sessions stays
+ * inside Workers Free's query budget (ADR-0019: no multi-row update).
  */
 import type {
 	Clock,
 	CustomerId,
 	IdGen,
+	RevokeAllForCustomerOptions,
 	Session,
 	SessionStore,
 	SessionSummary,
@@ -40,10 +47,15 @@ import { ScanPageLimitError } from "./errors.js";
 import {
 	isLiveSession,
 	normalizeSessionDoc,
+	normalizeSessionRevocationDoc,
+	revokedAtForSummary,
+	SESSION_REVOCATIONS_COLLECTION,
 	SESSIONS_COLLECTION,
+	sessionHonoursRevocation,
 	sortSessionHistory,
 	toSessionSummary,
 	type SessionDoc,
+	type SessionRevocationDoc,
 } from "./identity-documents.js";
 import { hashToken } from "./token-hash.js";
 import type { StorageAccess, StorageCollection } from "./storage-access.js";
@@ -84,6 +96,7 @@ export interface EmdashSessionStoreOptions {
 
 export class EmdashSessionStore implements SessionStore {
 	readonly #sessions: StorageCollection<SessionDoc>;
+	readonly #revocations: StorageCollection<SessionRevocationDoc>;
 	readonly #idGen: IdGen;
 	readonly #clock: Clock;
 	readonly #ttlMs: number;
@@ -92,6 +105,10 @@ export class EmdashSessionStore implements SessionStore {
 
 	constructor(options: EmdashSessionStoreOptions) {
 		this.#sessions = collectionOf<SessionDoc>(options.storage, SESSIONS_COLLECTION);
+		this.#revocations = collectionOf<SessionRevocationDoc>(
+			options.storage,
+			SESSION_REVOCATIONS_COLLECTION,
+		);
 		this.#idGen = options.idGen;
 		this.#clock = options.clock;
 		this.#ttlMs = options.ttlMs ?? DEFAULT_SESSION_TTL_MS;
@@ -115,12 +132,14 @@ export class EmdashSessionStore implements SessionStore {
 		const token = this.#idGen.newId();
 		const now = this.#clock.now();
 		const expiresAt = new Date(now.getTime() + this.#ttlMs).toISOString();
+		const revocation = await this.#readRevocation(customerId);
 		const doc: SessionDoc = {
 			sessionId: this.#idGen.newId(),
 			customerId,
 			createdAt: now.toISOString(),
 			expiresAt,
 			revokedAt: null,
+			generation: revocation?.generation ?? 0,
 		};
 		const id = await hashToken(token);
 		await this.#cas<void>("createSession", async () => {
@@ -132,10 +151,13 @@ export class EmdashSessionStore implements SessionStore {
 
 	/** The sole authority on liveness: unknown, revoked and expired are all `null`. */
 	async validate(token: string): Promise<CustomerId | null> {
-		const doc = await this.#sessions.get(await hashToken(token));
+		const id = await hashToken(token);
+		const doc = await this.#sessions.get(id);
 		if (doc === null) return null;
 		const session = normalizeSessionDoc(doc);
-		return isLiveSession(session, this.#clock.now().toISOString())
+		if (!isLiveSession(session, this.#clock.now().toISOString())) return null;
+		const revocation = await this.#readRevocation(session.customerId);
+		return sessionHonoursRevocation(session, id, revocation)
 			? (session.customerId as CustomerId)
 			: null;
 	}
@@ -157,6 +179,58 @@ export class EmdashSessionStore implements SessionStore {
 	}
 
 	/**
+	 * End every live session of one customer by bumping that customer's
+	 * generation. One watermark write, plus a bounded history read to count how
+	 * many live sessions the bump ends — never a write per session.
+	 */
+	async revokeAllForCustomer(
+		customerId: CustomerId,
+		options?: RevokeAllForCustomerOptions,
+	): Promise<number> {
+		const exceptToken = options?.exceptToken;
+		const exceptHash =
+			exceptToken !== undefined && exceptToken.length > 0 ? await hashToken(exceptToken) : null;
+		const listed = await this.#listSessionDocs(customerId);
+		const current = await this.#readRevocation(customerId);
+		const nowIso = this.#clock.now().toISOString();
+		let excepted: string | null = null;
+		if (exceptHash !== null) {
+			const match = listed.find((row) => row.id === exceptHash);
+			if (
+				match !== undefined &&
+				isLiveSession(match.doc, nowIso) &&
+				sessionHonoursRevocation(match.doc, match.id, current)
+			) {
+				excepted = exceptHash;
+			}
+		}
+		let revoked = 0;
+		for (const row of listed) {
+			if (!isLiveSession(row.doc, nowIso)) continue;
+			if (!sessionHonoursRevocation(row.doc, row.id, current)) continue;
+			if (excepted !== null && row.id === excepted) continue;
+			revoked += 1;
+		}
+		await this.#cas<void>("revokeAllForCustomer", async () => {
+			const versioned = await this.#revocations.getVersioned(customerId);
+			const previous = versioned === null ? null : normalizeSessionRevocationDoc(versioned.value);
+			const next: SessionRevocationDoc = {
+				customerId,
+				generation: (previous?.generation ?? 0) + 1,
+				revokedAt: nowIso,
+				exceptTokenHash: excepted,
+			};
+			const written = await this.#revocations.compareAndSet(
+				customerId,
+				versioned === null ? null : versioned.revision,
+				next,
+			);
+			return written.applied ? casDone(undefined) : CAS_RETRY;
+		});
+		return revoked;
+	}
+
+	/**
 	 * The token-free history, newest-first, including expired and revoked sessions.
 	 *
 	 * The filter is the declared `customerId` index; the `createdAt DESC, id DESC`
@@ -169,7 +243,25 @@ export class EmdashSessionStore implements SessionStore {
 	 * credential material has a path onto an admin surface even by accident.
 	 */
 	async listForCustomer(customerId: CustomerId): Promise<SessionSummary[]> {
-		const docs: SessionDoc[] = [];
+		const listed = await this.#listSessionDocs(customerId);
+		const revocation = await this.#readRevocation(customerId);
+		return sortSessionHistory(listed.map((row) => row.doc)).map((doc) => {
+			const row = listed.find((entry) => entry.doc.sessionId === doc.sessionId);
+			const summary = toSessionSummary(doc);
+			return {
+				...summary,
+				revokedAt: revokedAtForSummary(doc, row?.id ?? "", revocation),
+			};
+		});
+	}
+
+	async #readRevocation(customerId: string): Promise<SessionRevocationDoc | null> {
+		const doc = await this.#revocations.get(customerId);
+		return doc === null ? null : normalizeSessionRevocationDoc(doc);
+	}
+
+	async #listSessionDocs(customerId: CustomerId): Promise<Array<{ id: string; doc: SessionDoc }>> {
+		const rows: Array<{ id: string; doc: SessionDoc }> = [];
 		let cursor: string | undefined;
 		for (let page = 0; page < this.#maxHistoryPages; page++) {
 			const result = await this.#sessions.query({
@@ -178,16 +270,16 @@ export class EmdashSessionStore implements SessionStore {
 				limit: HISTORY_PAGE_SIZE,
 				cursor,
 			});
-			for (const { data } of result.items) docs.push(normalizeSessionDoc(data));
-			if (!result.hasMore || result.cursor === undefined) {
-				return sortSessionHistory(docs).map(toSessionSummary);
+			for (const { id, data } of result.items) {
+				rows.push({ id, doc: normalizeSessionDoc(data) });
 			}
+			if (!result.hasMore || result.cursor === undefined) return rows;
 			cursor = result.cursor;
 		}
 		throw new ScanPageLimitError(
 			"listSessionsForCustomer",
 			this.#maxHistoryPages,
-			docs.length,
+			rows.length,
 			"maxHistoryPages",
 		);
 	}

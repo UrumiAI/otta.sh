@@ -3310,7 +3310,7 @@ export function indexLayoutOf(layout: CommerceStorageLayout): string {
  * 1.5.0, or on the first non-GET plugin request of a new isolate, if sooner: every
  * storefront Otta call is a POST, reads included),
  * so a tick that finds a different one stored is on that deploy's day. That assumes a
- * build that finishes: under EmDash 1.5.x a full index sync is about 139 D1 queries,
+ * build that finishes: under EmDash 1.5.x a full index sync is about 140 D1 queries,
  * past Workers Free's 50 an invocation, so on Free it never does (DEPLOYMENT.md §5,
  * "EmDash's index sync cannot finish on Workers Free"; #692). A layout change on Free
  * then means a store on Workers Paid for the build, not a held day.

@@ -8,13 +8,14 @@
  * whose isolation was `WHERE id = ? AND customer_id = ?` on every write, a
  * `customer_sessions` table keyed by a UNIQUE `token_hash`, and a
  * `login_challenges` table with **no** constraint bounding rows per address. The
- * same guarantees are reassembled out of five documents:
+ * same guarantees are reassembled out of six documents:
  *
  * | Document | What it is |
  * |---|---|
  * | `customers/{customerId}` | the aggregate: identity fields plus the embedded `addresses` |
  * | `customer_emails/{emailLower}` | the email-uniqueness claim, and the fast path from an address to its account |
  * | `sessions/{tokenHash}` | one session, keyed by the hash of a token that is never stored |
+ * | `session_revocations/{customerId}` | the customer's bulk-revoke generation (issue #827) |
  * | `login_challenges/{challengeId}` | one magic-link challenge; single-use via `consumedAt` |
  * | `login_challenge_claims/{emailLower}` | the per-address active-challenge slots — the throttle, as a claim |
  *
@@ -63,6 +64,8 @@ export const CUSTOMERS_COLLECTION = "customers";
 export const CUSTOMER_EMAILS_COLLECTION = "customer_emails";
 /** Collection name: one session per token HASH. The token itself is never stored. */
 export const SESSIONS_COLLECTION = "sessions";
+/** Collection name: one bulk-revoke watermark per customer id. Reached by id alone. */
+export const SESSION_REVOCATIONS_COLLECTION = "session_revocations";
 /** Collection name: one magic-link challenge per challenge id. */
 export const LOGIN_CHALLENGES_COLLECTION = "login_challenges";
 /** Collection name: the per-address active-challenge slots — the throttle claim.
@@ -112,11 +115,16 @@ export interface IdentityCollectionIndexDeclaration {
  *   challenges, so an index here would be a read contract for a query nobody
  *   issues.
  * - `login_challenge_claims` is reached by document id alone and declares nothing.
+ * - `session_revocations` is reached by customer id alone and declares nothing.
+ *   Bulk revoke writes this one document; `validate` reads it. A per-session
+ *   loop would blow Workers Free's query budget for a customer with many
+ *   sessions, and the document store has no multi-row update (ADR-0019).
  */
 export const IDENTITY_COLLECTIONS: Readonly<Record<string, IdentityCollectionIndexDeclaration>> = {
 	[CUSTOMERS_COLLECTION]: { indexes: ["emailLower"] },
 	[CUSTOMER_EMAILS_COLLECTION]: { indexes: ["emailLower"] },
 	[SESSIONS_COLLECTION]: { indexes: ["customerId"] },
+	[SESSION_REVOCATIONS_COLLECTION]: {},
 	[LOGIN_CHALLENGES_COLLECTION]: { indexes: ["consumed", "expiresAt"] },
 	[LOGIN_CHALLENGE_CLAIMS_COLLECTION]: {},
 };
@@ -305,11 +313,46 @@ export interface SessionDoc {
 	readonly expiresAt: string;
 	/** Set when revoked; `null` while live (or merely expired). */
 	readonly revokedAt: string | null;
+	/** The customer's bulk-revoke generation at mint time. Absent on older
+	 *  documents, which read as 0 — the generation before any bulk revoke. */
+	readonly generation: number;
+}
+
+/**
+ * The customer's bulk-revoke watermark. One document, written by compare-and-set.
+ * A session whose `generation` is behind this one is revoked, unless its token
+ * hash is {@link SessionRevocationDoc.exceptTokenHash}.
+ */
+export interface SessionRevocationDoc {
+	readonly customerId: string;
+	readonly generation: number;
+	readonly revokedAt: string;
+	readonly exceptTokenHash: string | null;
 }
 
 /** Fill in what a partial document may not carry. */
 export function normalizeSessionDoc(doc: SessionDoc): SessionDoc {
-	return { ...doc, revokedAt: doc.revokedAt ?? null };
+	return { ...doc, revokedAt: doc.revokedAt ?? null, generation: doc.generation ?? 0 };
+}
+
+export function normalizeSessionRevocationDoc(doc: SessionRevocationDoc): SessionRevocationDoc {
+	return {
+		customerId: doc.customerId,
+		generation: doc.generation ?? 0,
+		revokedAt: doc.revokedAt,
+		exceptTokenHash: doc.exceptTokenHash ?? null,
+	};
+}
+
+/** Whether a live session is still honoured after a bulk revoke. */
+export function sessionHonoursRevocation(
+	session: SessionDoc,
+	tokenHash: string,
+	revocation: SessionRevocationDoc | null,
+): boolean {
+	if (revocation === null) return true;
+	if (session.generation === revocation.generation) return true;
+	return revocation.exceptTokenHash !== null && tokenHash === revocation.exceptTokenHash;
 }
 
 /**
@@ -326,9 +369,21 @@ export function toSessionSummary(doc: SessionDoc): SessionSummary {
 	};
 }
 
-/** Whether a session document authenticates at `nowIso` — `validate`'s answer. */
+/** Whether a session document authenticates at `nowIso` — `validate`'s answer
+ *  before the bulk-revoke watermark is applied. */
 export function isLiveSession(doc: SessionDoc, nowIso: string): boolean {
 	return doc.revokedAt === null && doc.expiresAt > nowIso;
+}
+
+/** Overlay the bulk-revoke watermark onto a history row's `revokedAt`. */
+export function revokedAtForSummary(
+	session: SessionDoc,
+	tokenHash: string,
+	revocation: SessionRevocationDoc | null,
+): string | null {
+	if (session.revokedAt !== null) return session.revokedAt;
+	if (sessionHonoursRevocation(session, tokenHash, revocation)) return null;
+	return revocation?.revokedAt ?? null;
 }
 
 /** The newest-first history order the port documents: `createdAt DESC, id DESC`. */

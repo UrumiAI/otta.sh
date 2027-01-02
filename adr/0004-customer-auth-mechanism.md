@@ -191,3 +191,26 @@ the link's 15 minutes. A site must treat every plugin with email hooks, and its 
 trusted code (ADR-0031 §Consequences). EmDash's dev console provider prints and keeps the text
 (dev only). The 3 s cap, the throttle and the generic answer are unchanged. The sign-in email's
 store name now falls back to the EmDash site name (the From address is the provider's).
+
+## Amended 2027-01-02 — a customer and the merchant can end every session at once
+
+Issue #827. Magic-link sign-in has no password change to hang "end the other sessions" on, so
+the equivalent controls are **sign out of all devices** for the customer and **end all
+sessions** for the merchant.
+
+- **`SessionStore.revokeAllForCustomer`** ends every live session of one customer. An optional
+  `exceptToken` keeps that one live session of the same customer; the storefront and the admin
+  do not use it — both controls end every session, including the one that asked.
+- **The document store has no multi-row update** (ADR-0019). Bulk revoke writes one
+  `session_revocations/{customerId}` watermark and bumps its generation. Sessions minted
+  afterwards carry the new generation; older ones fail `validate`. A per-session write loop
+  would blow Workers Free's query budget for a customer with many sessions.
+- **`validate` stays the sole authority.** After a bulk revoke, a copied cookie stops working
+  on the next request. `listForCustomer` overlays the watermark onto `revokedAt` so the admin
+  session list shows the sessions as ended.
+- **The customer** posts `/account/logout-everywhere` from the account area. The site
+  middleware refuses a cross-site POST (ADR-0006). The customer is resolved from the session
+  cookie, never from a caller-named id.
+- **The merchant** ends all sessions from the order's customer panel, or through the admin MCP
+  tool `orders_end_customer_sessions`. The customer is resolved from the order, never from a
+  caller-named id. A guest order has no account and is refused.

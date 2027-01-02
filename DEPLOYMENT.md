@@ -1381,8 +1381,8 @@ the composites `(couponId, holdsUse)`, `(orderId, holdsUse)` and `(idempotencyKe
 Before it, releasing an order's coupon uses (on its cancellation or expiry, or one redemption by
 id) read every redemption in the store: with 300 other redemptions on Miniflare D1, 307 rows read
 per lookup, against 1 after. The count stays at 50 indexes, but EmDash 1.5.x checks tracked index
-NAMES, so a fully indexed `0.2.0` store pays the full re-sync on its first request (145 queries:
-the 139 above plus dropping and untracking the three old indexes). On Workers Paid that finishes
+NAMES, so a fully indexed `0.2.0` store pays the full re-sync on its first request (146 queries:
+the 140 above plus dropping and untracking the three old indexes). On Workers Paid that finishes
 once and the check is one query again. **On Workers Free it never converges:** the sync reaches
 `coupon_redemptions` only at about its 74th query, the 50-query cap cuts it off first every
 time, nothing it tracks changes, and every Otta request of every new isolate (all of them are
@@ -1422,8 +1422,8 @@ every scheduled tick (twice a tick) until a check succeeds. The check is one D1 
 when `_plugin_indexes` already tracks every index Otta declares** and none it no longer declares.
 Otherwise EmDash re-syncs **every** collection the plugin declares: one `SELECT` per collection,
 then a `CREATE INDEX IF NOT EXISTS` and an upsert into `_plugin_indexes` per index, existing ones
-included. For Otta's 38 collections and 50 indexes that is **139 D1 queries** (142 with the MCP
-add-on's audit log; 141 for a release that adds one index, 139 for one that drops one), against
+included. For Otta's 39 collections and 50 indexes that is **140 D1 queries** (143 with the MCP
+add-on's audit log; 142 for a release that adds one index, 140 for one that drops one), against
 Workers Free's cap of 50 per invocation, which the sync shares with whatever the invocation ran
 before it. On Free the sync is cut off at or before the 50th query each time and starts again from
 the first collection on the next attempt, so it never finishes: every state-changing Otta request

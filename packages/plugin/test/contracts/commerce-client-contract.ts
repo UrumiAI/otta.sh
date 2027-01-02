@@ -1851,6 +1851,23 @@ export function storefrontCommerceClientContract(tier: CommerceClientTier): void
 			});
 		});
 
+		test("logoutEverywhere ends every session of that customer, including a copied cookie", async () => {
+			const first = await tier.arrange.session("id-logout-all@example.test");
+			const second = await tier.arrange.session("id-logout-all@example.test");
+			expect(await client.listMyOrders(first.bearer)).toEqual({ ok: true, orders: [] });
+			expect(await client.listMyOrders(second.bearer)).toEqual({ ok: true, orders: [] });
+
+			await client.logoutEverywhere(first.bearer);
+			expect(await client.listMyOrders(first.bearer)).toEqual({
+				ok: false,
+				reason: "UNAUTHENTICATED",
+			});
+			expect(await client.listMyOrders(second.bearer)).toEqual({
+				ok: false,
+				reason: "UNAUTHENTICATED",
+			});
+		});
+
 		test("an unknown bearer is UNAUTHENTICATED on every method that takes one", async () => {
 			const forged = "not-a-session-token";
 			expect(await client.listMyOrders(forged)).toEqual({
